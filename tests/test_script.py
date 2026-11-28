@@ -286,7 +286,8 @@ void draw(int frame) {
         example = pathlib.Path(__file__).resolve().parents[1] / "examples/scripts/cloud_flight.as"
         shots = []
         for at in (0, 150, 299):
-            self.run_cli("still", "cloud-flight", "--script", example, "--at", at, "--png", f"f{at}.png")
+            # A full-size 3D still: under software GL (Mesa llvmpipe, CI's Linux job) one takes minutes.
+            self.run_cli("still", "cloud-flight", "--script", example, "--at", at, "--png", f"f{at}.png", timeout=240)
             shots.append((self.cwd / f"f{at}.png").read_bytes())
         self.assertEqual(len(set(shots)), 3)
 
@@ -334,7 +335,7 @@ void draw(int frame) { g3d::draw("{\\"water\\":{\\"reflections\\":\\"mirror\\"}}
         example = pathlib.Path(__file__).resolve().parents[1] / "examples/scripts/lake_reflections.as"
         shots = []
         for at in (0, 120, 239):
-            self.run_cli("still", "lake-reflections", "--script", example, "--at", at, "--png", f"l{at}.png")
+            self.run_cli("still", "lake-reflections", "--script", example, "--at", at, "--png", f"l{at}.png", timeout=240)
             shots.append((self.cwd / f"l{at}.png").read_bytes())
         self.assertEqual(len(set(shots)), 3)
 

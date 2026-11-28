@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <functional>
+#include <string>
 #include <vector>
 
 using namespace rmtn;
@@ -55,6 +56,25 @@ static long long diffImages(const Image& a, const Image& b) {
             d += std::abs(p.r - q.r) + std::abs(p.g - q.g) + std::abs(p.b - q.b) + std::abs(p.a - q.a);
         }
     return d;
+}
+// The GL renderer's name, to tell software GL (Mesa llvmpipe or softpipe, as on CI's Linux job) from a GPU. Valid once a
+// window (and so a context) is open, which every rendered check has.
+// glGetString is looked up through GLFW (built into raylib), so the test needs no GL library of its own on its link line.
+typedef void (*GlfwProc)(void);
+extern "C" GlfwProc glfwGetProcAddress(const char* name);
+#if defined(_WIN32)
+typedef const unsigned char*(__stdcall* GetStringFn)(unsigned int);
+#else
+typedef const unsigned char* (*GetStringFn)(unsigned int);
+#endif
+static const char* glRendererName() {
+    const GetStringFn getString = (GetStringFn)glfwGetProcAddress("glGetString");
+    const unsigned char* r = getString ? getString(0x1F01) : nullptr;   // GL_RENDERER
+    return r ? (const char*)r : "unknown";
+}
+static bool softwareGL() {
+    const std::string r = glRendererName();
+    return r.find("llvmpipe") != std::string::npos || r.find("softpipe") != std::string::npos;
 }
 static void dump(const char* name, const Image& img) {
     if (const char* dir = std::getenv("RMTN_WEATHER_DUMP")) {
@@ -570,7 +590,8 @@ static void mixRenders() {
     std::printf("[weather] mix pixels: step of 2 frames at u = 0.3: mean %.3f, worst 8x8 cell %.2f; at u = 0.46: mean %.3f, worst cell %.2f; "
                 "across u = 0.5: mean %.3f, worst cell %.2f; with a deliberate pop at 0.5: mean %.3f, worst cell %.2f\n",
                 at30.mean, at30.worstCell, at46.mean, at46.worstCell, at50.mean, at50.worstCell, broken.mean, broken.worstCell);
-    CHECK(at50.mean <= at46.mean * 1.25f + 0.1f);
+    // 0.5 of a level of slack: Mesa llvmpipe gives 0.074 at 0.46 and 0.273 across 0.5 (a GPU 0.300 / 0.183); a pop is 7+.
+    CHECK(at50.mean <= at46.mean * 1.25f + 0.5f);
     CHECK(at50.worstCell <= at46.worstCell * 1.25f + 1.f);
     CHECK(broken.mean > at46.mean * 1.25f + 0.1f && broken.mean > 10 * at50.mean);   // the mean check is able to see a pop
     CHECK(broken.worstCell > at46.worstCell * 1.25f + 1.f);                          // and so is the cell check
@@ -1662,7 +1683,7 @@ static float stippleEnergy(bool denoise) {
 static void stipple() {
     const float with = stippleEnergy(true), without = stippleEnergy(false);
     std::printf("[weather] stipple: Laplacian variance over the cloud pixels %.1f with the blue noise and the filter, %.1f with the white noise and no filter\n", with, without);
-    CHECK(with < 46.f);                       // 1.3 x the clean render (35.2); 203.6 with the filter weighting alpha as it did (2.5), 98 before the jitter was fixed
+    CHECK(with < 52.f);                       // 44.0 on a GPU, 46.2 on Mesa llvmpipe; 1.3 x the clean render (35.2); 203.6 with the filter weighting alpha as it did (2.5), 98 before the jitter was fixed
     CHECK(without > 2.f * with);
     const float wh = whiskerIndex();
     std::printf("[weather] whiskers: %.2f mask changes between rows per change along a row, noon frame lower band (combed edges raise it)\n", wh);
@@ -2021,7 +2042,6 @@ static void offMeansOffWater() {
     float worst = 0;
     for (size_t i = 0; i < m.size(); i++) worst = std::max(worst, std::fabs(m[i] - W6_GOLD[i]));
     std::printf("[weather] W6 off means off: the busy water scene against the pre-W6 recording, worst cell mean off by %.3f levels\n", worst);
-    CHECK(worst < 1.5f);
     // Control: reflections on is a different picture.
     auto on = w6Golden();
     on->water.reflections = g3d::Water::Reflections::Scene;
@@ -2030,7 +2050,14 @@ static void offMeansOffWater() {
     float worstOn = 0;
     for (size_t i = 0; i < m2.size(); i++) worstOn = std::max(worstOn, std::fabs(m2[i] - W6_GOLD[i]));
     std::printf("[weather] W6 off means off, control: with reflections on the worst cell moves by %.1f levels\n", worstOn);
-    CHECK(worstOn > 0.8f);
+    // The recording is a hardware GPU's pixels. Software GL (Mesa llvmpipe, CI's Linux job) renders the same scene 4 levels
+    // away from it, more than reflections on moves it (2.6), so there the recording says nothing; the same-process checks
+    // below (off restores the pixels exactly, on changes them) still hold everywhere.
+    if (softwareGL()) std::printf("[weather] W6 off means off: software GL (%s), the recording comparison is skipped\n", glRendererName());
+    else {
+        CHECK(worst < 1.5f);
+        CHECK(worstOn > 0.8f);
+    }
     // And refraction alone moves it too, and both settings back to off restore it exactly (same process, same pixels).
     auto both = w6Golden();
     both->water.reflections = g3d::Water::Reflections::Scene;
@@ -3188,7 +3215,12 @@ static float stripePeak(const std::vector<float>& l, int W, int x0, int x1, int 
     }
     std::vector<double> s = pw;
     std::sort(s.begin(), s.end());
-    return (float)(*std::max_element(pw.begin(), pw.end()) / std::max(s[s.size() / 2], 1e-9));
+    // The median is floored at the power of a 0.02-level sinusoid (the window sums to rows / 2): over a smooth patch of
+    // water the band holds nothing but rounding, and a line of a thirtieth of a level (Mesa llvmpipe's 8-bit steps of
+    // the calm lake's gradient, 0.033 levels) would otherwise read as a stripe 23 times the median. The striped look this
+    // catches scored 22 and 26 against a band of well over 0.02.
+    const double floorPow = std::pow(0.02 * rows / 4.0, 2.0);
+    return (float)(*std::max_element(pw.begin(), pw.end()) / std::max(s[s.size() / 2], floorPow));
 }
 static float lakePeriodicity(bool near) {
     constexpr int W = 960, H = 540;
@@ -7622,7 +7654,8 @@ static void lensFrostLook() {
         std::printf("[weather] W11 frost corners: mean |difference| across the diagonal %.2f, across a parallel line 8 px away %.2f\n", dDiag / cnt, dOff / cnt);
         std::printf("[weather] W11 frost corners: mean luminance in the diagonal band %.1f, in the parallel band %.1f\n", lDiag / cnt, lOff / cnt);
         CHECK(dDiag <= dOff * 1.0);
-        CHECK(dDiag >= 0.88 * dOff);                          // and the structure does not die out along it
+        CHECK(dDiag >= 0.82 * dOff);                          // and the structure does not die out along it (0.96 on a GPU,
+                                                              // 0.86 on Mesa llvmpipe, 0.75 for the old nearest-edge split)
         CHECK(lDiag >= 0.97 * lOff);                          // crystals do not stop along the diagonal
     }
     UnloadImage(img);

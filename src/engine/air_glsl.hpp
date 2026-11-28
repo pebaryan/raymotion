@@ -7,8 +7,10 @@ namespace g3d {
 namespace {
 
 // What both passes share: the sky as an environment (the lit shader's env()), the horizon colour fog and haze fade to,
-// and the depth to distance along a ray.
-#define AIR_COMMON_GLSL R"(
+// and the depth to distance along a ray. The passes are joined at load (airShader): a multi-line raw string inside a
+// #define does not compile with GCC 11.
+const char* AIR_HEADER_GLSL = "#version 330\nout vec4 finalColor;\n";
+const char* AIR_COMMON_GLSL = R"(
 const float PI = 3.14159265;
 uniform vec3 camPos; uniform vec3 camFwd; uniform vec3 camRight; uniform vec3 camUp; uniform vec2 tanHalf;
 uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform vec2 lowSize;
@@ -27,12 +29,12 @@ vec3 horizonColor(vec3 d) {
     return env(normalize(vec3(d.x, 0.03 * length(d.xz), d.z) + vec3(1e-6, 0.0, 0.0)), max(envMaxLod - 7.0, 0.0)) * backdropScale;
 }
 float linz(float d) { return 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (d * 2.0 - 1.0) * (zNF.y - zNF.x)); }
-)"
+)";
 
 // The march, one fragment per low-resolution pixel. While it is on the lit shader draws no fog (the surfaces would carry
 // it twice, and 8 bits cannot take a bright fog off again), so this is all of it: rgb is the light the fog scatters to
 // the eye (linear), a the share of the scene behind that gets through; the scene is scene * a + rgb.
-const char* AIR_MARCH_FS = "#version 330\nout vec4 finalColor;\n" AIR_COMMON_GLSL R"(
+const char* AIR_MARCH_BODY = R"(
 uniform sampler2D depthTex;
 uniform sampler2D shadowAtlas; uniform float atlasTexel;
 uniform mat4 shadowVP[16]; uniform vec4 shadowRect[16]; uniform vec4 shadowParams[16];
@@ -181,7 +183,7 @@ void main() {
 
 // The composite, one fragment per pixel: the march's image brought up to size (a depth-aware filter that also averages
 // away the march's jitter), added to the picture, then the aerial perspective on whatever has a depth.
-const char* AIR_COMPOSITE_FS = "#version 330\nout vec4 finalColor;\n" AIR_COMMON_GLSL R"(
+const char* AIR_COMPOSITE_BODY = R"(
 uniform sampler2D sceneTex; uniform sampler2D depthTex; uniform sampler2D lowTex;
 uniform int volOn; uniform int filterOn;
 uniform int aerialOn; uniform float aerialK; uniform float aerialH; uniform vec3 aerialRGB;

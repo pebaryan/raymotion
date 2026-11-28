@@ -744,7 +744,9 @@ vec4 waterSurface() {
         float fm = oceanFoam * smoothstep(0.42, 0.58, vnoise(oceanP * 0.035 * msc) * 0.65 + vnoise(oceanP * 0.083 * msc + 7.3) * 0.35);
         float soft = clamp(foot * 1.2, 0.0, 0.7);                              // from afar the edge is a gradient, not a cut-out
         float fx = fm * (0.35 + 1.3 * n) + 0.35 * (fm - 0.5) * nf1, fw = fwidth(fx) * 1.5;   // edge width follows the pixel: anti-aliased
-        if (oceanStorm > 0.0) fx *= mix(1.0, 0.3 + 1.4 * (vnoise(oceanP * 1.3 + 3.7) * 0.6 + vnoise(oceanP * 3.1 + 1.1) * 0.4), oceanStorm * (1.0 - smoothstep(0.2, 1.0, foot)));   // a gale: the whitecaps break into small patches (the mean is kept)
+        // a gale: the whitecaps break into small patches (the mean is kept). The fine octave fades out with the pixel's
+        // footprint as the foam's own octaves do (nf1..nf3), or the edges it cuts are sharper than fw allows for: stairs.
+        if (oceanStorm > 0.0) fx *= mix(1.0, 0.3 + 1.4 * (vnoise(oceanP * 1.3 + 3.7) * 0.6 + mix(0.5, vnoise(oceanP * 3.1 + 1.1), 1.0 - smoothstep(0.06, 0.24, foot)) * 0.4), oceanStorm * (1.0 - smoothstep(0.2, 1.0, foot)));
         foamA = waterFoam * mix(0.9, 0.55, soft) * smoothstep(0.2 - 0.15 * soft - fw, 0.5 + 0.6 * soft + fw, fx);
         if (oceanSpray > 0.0 || oceanStorm > 0.0) {
             vec2 wd = oceanWind, cw = vec2(-wd.y, wd.x);
@@ -5064,8 +5066,9 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
              int vx, int vyGL, int vw, int vh, bool vol, bool aerial) {
     AirGpu& g = gpu.air;
     if (!g.comp.id) {
-        g.march = LoadShaderFromMemory(nullptr, AIR_MARCH_FS);
-        g.comp = LoadShaderFromMemory(nullptr, AIR_COMPOSITE_FS);
+        const std::string common = std::string(AIR_HEADER_GLSL) + AIR_COMMON_GLSL;
+        g.march = LoadShaderFromMemory(nullptr, (common + AIR_MARCH_BODY).c_str());
+        g.comp = LoadShaderFromMemory(nullptr, (common + AIR_COMPOSITE_BODY).c_str());
         if (!IsShaderValid(g.march) || !IsShaderValid(g.comp)) throw std::runtime_error("g3d: volumetric light shader compilation failed");
     }
     const Volumetric& v = s.volumetric;

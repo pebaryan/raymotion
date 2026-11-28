@@ -485,7 +485,8 @@ variance (`oceanSkyLod`, up to 5), which is also what a rough sea mirrors. The f
 anti-aliased rather than a stair of map texels. What remains: faint rings in the pits of the 3x crop, and the foam of a short-fetch sea is
 held down less than the law says. Test `oceanArtefacts` reads a 3 m storm view: the dark water's mean Laplacian (3.79 against 4.23 with
 the sky at full resolution, bound 4.0) and the share of foam edges crossed with at most one in-between pixel (1.0 % against 2.1 %,
-bound 1.5 %).
+bound 1.5 %). A gale's break-up of the whitecaps fades its fine octave with the footprint like the foam's own octaves; unfaded it
+cut edges sharper than the anti-aliasing allowed for (1.5 % on a GPU, 1.9 % under Mesa llvmpipe; 1.1 % now).
 
 Debug read-outs for tests (`Scene::ground.debug`): 3 draws the foam alone, 4 packs the surface height into two bytes.
 

@@ -285,7 +285,8 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
       add_test(NAME script_rendering COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_script.py" "$<TARGET_FILE:raymotion_script>" --gl)
       set_tests_properties(script_runtime PROPERTIES TIMEOUT 120)
-      set_tests_properties(script_rendering PROPERTIES TIMEOUT 180 LABELS gl)
+      # 900 s, as the weather test: the 3D stills take minutes each under CI's software GL (Mesa llvmpipe).
+      set_tests_properties(script_rendering PROPERTIES TIMEOUT 900 LABELS gl)
     endif()
   endif()
   if(RAYMOTION_SCRIPTING AND NOT Python3_Interpreter_FOUND)
