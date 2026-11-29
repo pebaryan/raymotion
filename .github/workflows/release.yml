@@ -62,9 +62,10 @@ jobs:
       - name: Test
         env:
           LIBGL_ALWAYS_SOFTWARE: "1"
-        # scene3d is left out: under 22.04's Mesa it runs for well over an hour (14 min on
-        # 24.04), and CI already runs it on every change that reaches main.
-        run: xvfb-run -a -s "-screen 0 1920x1080x24" ctest --test-dir build --output-on-failure -E "^scene3d$"
+        # scene3d, weather and script_rendering are left out: under 22.04's Mesa (llvmpipe on
+        # LLVM 15) scene3d runs well over an hour, weather 7.8 h and script_rendering 43 min
+        # (14 min, 277 s and 328 s on 24.04). CI runs all three on every change that reaches main.
+        run: xvfb-run -a -s "-screen 0 1920x1080x24" ctest --test-dir build --output-on-failure -E "^(scene3d|weather|script_rendering)$"
       - name: Package
         run: bash tools/package-unix.sh build "$VERSION" linux-x64 dist
       - name: Smoke test the package
