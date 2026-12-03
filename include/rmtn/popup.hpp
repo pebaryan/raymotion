@@ -92,6 +92,9 @@ public:
         float tabA = 0.012f, tabB = 0.012f;
         float supportWidth = 0;             // 0: full width; > 0: a floating layer, walls and tabs only this wide at each end
         std::vector<std::vector<Vector2>> windows;   // holes in the top: (x along the span from x0, s along the top from its first fold)
+        std::vector<Vector2> outline;       // optional: the whole strip's outline (u along the span from x0, v from the first tab's free edge) instead of a rectangle,
+                                            // e.g. a wall cut to a silhouette; the folds still cross it at tabA, wall, top
+        float tabAU = -1, tabBU = -1;       // with an outline: the u where tab A and tab B are found (< 0: the middle of the span)
         std::function<void(Sheet&)> dress;
     };
     // Pull tab: a strip that slides out of the fixed page's front edge, and through a link turns a flap on a pivot.

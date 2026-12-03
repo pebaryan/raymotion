@@ -377,7 +377,10 @@ void buildStep(PopupCard& c, PopupCard::Impl::Part& pt) {
     pt.Wd = st.x1 - st.x0; pt.tA = st.tabA; pt.L1 = st.wall; pt.L2 = st.top; pt.tB = st.tabB;
     const double Wd = pt.Wd, v1 = pt.tA, v2_ = v1 + pt.L1, v3 = v2_ + pt.L2, vend = v3 + pt.tB;
     auto s = newSheet(c.partThickness, kPalette[(c.partCount() + 2) % 6], BLANK);
-    if (st.supportWidth > 0) {
+    if (!st.outline.empty()) {
+        s->outline = st.outline;
+        s->invalidate();
+    } else if (st.supportWidth > 0) {
         const double w = st.supportWidth;
         if (2 * w >= Wd) refuse("Step supportWidth must be less than half the span");
         const double e = 3e-4;                 // the top starts a hair beyond the fold, so no outline edge lies on a fold line
@@ -396,10 +399,11 @@ void buildStep(PopupCard& c, PopupCard::Impl::Part& pt) {
     for (double v : { v1, v2_, v3 }) s->addFold(v2(-ov, v), v2(Wd + ov, v), 0);
     if (st.dress) st.dress(*s);
     const double uMid = st.supportWidth > 0 ? st.supportWidth / 2 : Wd / 2;
+    const double uA = st.tabAU >= 0 ? st.tabAU : uMid, uB = st.tabBU >= 0 ? st.tabBU : uMid;
     settle(*s, -1);
-    s->root = s->panelAt(v2(uMid, v1 / 2));
+    s->root = s->panelAt(v2(uA, v1 / 2));
     pt.tabAPanel = s->root;
-    pt.tabBPanel = s->panelAt(v2(uMid, v3 + pt.tB / 2));
+    pt.tabBPanel = s->panelAt(v2(uB, v3 + pt.tB / 2));
     if (s->panelCount() < 4 || pt.tabAPanel < 0 || pt.tabBPanel < 0)
         refuse("Step did not cut into its panels (check the supports and windows)");
     pt.sheets = { s };
@@ -730,7 +734,7 @@ void PopupCard::pose(float openDegrees) {
                 Sheet& ps = *pt.sheets[0];
                 const double um = std::min(0.003, pt.Wd * 0.25), hh = 0.002;
                 const double vt = pt.tA + pt.L1 + pt.L2 * 0.5, vw = pt.tA + pt.L1 * 0.5;
-                auto plane = [&](int panel, double vm, const Fr& old, V& onPlane) {
+                auto plane = [&](int panel, double um, double vm, const Fr& old, V& onPlane) {
                     const Vector2 q0 = v2(um, vm);
                     const V a0 = toV(point((int)i, 0, panel, q0, 0)), a1 = toV(point((int)i, 0, panel, v2(um + hh, vm), 0)), a2 = toV(point((int)i, 0, panel, v2(um, vm + hh), 0));
                     V n = norm(cross(a1 - a0, a2 - a0));
@@ -738,9 +742,10 @@ void PopupCard::pose(float openDegrees) {
                     onPlane = a0 + n * (Tq / 2);
                     return n;
                 };
-                const int pTop = ps.panelAt(v2(um, vt)), pWall = ps.panelAt(v2(um, vw));
+                const double umA = pt.s.tabAU >= 0 ? pt.s.tabAU : um, umB = pt.s.tabBU >= 0 ? pt.s.tabBU : um;
+                const int pTop = ps.panelAt(v2(umB, vt)), pWall = ps.panelAt(v2(umA, vw));
                 V oT, oW;
-                const V nT = plane(pTop, vt, pt.surf[0], oT), nW = plane(pWall, vw, pt.surf[1], oW);
+                const V nT = plane(pTop, umB, vt, pt.surf[0], oT), nW = plane(pWall, umA, vw, pt.surf[1], oW);
                 // the corner: on both planes and in the plane through the old corner perpendicular to the spine
                 const double d1 = dot(nT, oT), d2 = dot(nW, oW), d3 = dot(e, r.P1);
                 const double det = dot(nT, cross(nW, e));

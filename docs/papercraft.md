@@ -1,8 +1,38 @@
 # Papercraft
 
-Paper that folds: sheets with printed sides that fold along lines, then (in later 0.15 items) pop-up
-cards, a paper look and models assembled from a net. This page covers what exists. The plan is
-`docs/papercraft-plan.md`.
+Paper that folds: sheets with printed sides that fold along lines, a paper look, pop-up cards, models
+that unfold to a net and fold back up, rigid origami with loops, and four ready-made prefabs. This is
+the whole page; the design notes are `docs/papercraft-plan.md`.
+
+**Contents.** [Which one do I use](#which-one-do-i-use) | [Concepts](#concepts) |
+[Folding sheets](#folding-sheets) | [Paper look](#paper-look) | [Pop-up cards](#pop-up-cards) |
+[Papercraft models](#papercraft-models) | [Loops: rigid origami](#loops-rigid-origami) |
+[Prefabs](#prefabs) | [Limits](#limits-in-one-place) | [Tests](#tests-and-examples)
+
+## Which one do I use
+
+| You want | Use | Header | Example |
+|---|---|---|---|
+| a flat printed sheet that folds along lines (a cube net, a die, a letter) | `g3d::Sheet` | `paper.hpp` | `folding_box.as`, `paper_sampler.as` |
+| a card that opens and things stand up | `g3d::PopupCard` | `popup.hpp` | `popup_card.as` |
+| a low-poly model that unfolds into a net and folds up | `g3d::unfold`, `PaperNet` | `papercraft.hpp` | `papercraft_model.as` |
+| the paper look on any mesh, no folding | `g3d::addPapercraftMesh` | `papercraft.hpp` | `papercraft_model.as` |
+| a pattern with vertices where 4+ creases meet (Miura, waterbomb, quarters) | `Sheet` with `drive` | `paper.hpp` | `origami.as` |
+| a card, house, box or crane without building it | `g3d::prefab::*` | `paper_prefabs.hpp` | `paper_prefabs.as` |
+
+## Concepts
+
+* **Everything is a pure function of its numbers.** A fold angle, `open`, `assemble`, `close` or `flap`
+  goes in; the mesh comes out. Nothing carries over from the last frame, so a frame renders the same
+  alone or in a sequence.
+* **Rigid panels, hinge maths.** Paper is folded, not bent: panels stay flat and exact, and each pose is
+  solved from the hinge lines. (`curl` is the one exception, and only on a leaf panel.)
+* **Positive angle = valley.** 0 is flat, +90 lifts the far side up, -90 sends it down.
+* **Front and back.** The front faces +y; sheet (u, v) is object (x, z); the back is seen by turning the
+  sheet like a page.
+* **Paper has thickness**, so a folded or glued thing closes to about one thickness, not to zero; the
+  limits are stated per feature below.
+* **Scripts rebuild the scene each frame**, so every feature caches its topology and prints by key.
 
 ## Folding sheets
 
@@ -45,10 +75,11 @@ change it). It is mapped in sheet coordinates, so art lines up across folds.
 
 The sheet is triangulated, the triangles are split along the folds, and triangles that share an edge
 join into one panel unless the edge is a fold. These are refused with a message that names the fold
-(`std::invalid_argument` from `panelCount()`, `addSheet`, any query): a fold that ends inside a
-panel, a fold that crosses nothing, a loop (two folds that join the same panels, as two crossing
-creases do), panels cut apart with nothing joining them, a self-crossing outline. P1 hinges must form
-a tree.
+(`std::invalid_argument` from `panelCount()`, `addSheet`, any query): a fold that crosses nothing, panels
+cut apart with nothing joining them, a self-crossing outline, and a fold that ends inside a panel
+at a spot that is not a vertex. A fold may end strictly inside the sheet where it meets another
+fold: that point becomes a vertex (see "Loops: rigid origami"). Where the creases form a tree the
+fold angles alone pose the sheet; where they form loops you name the driving folds.
 
 Topology (panels and hinges) is built on first use and kept; the builders (`rect`, `addFold`,
 `addCut`, `addHole`) reset it, and `invalidate()` does after editing a field by hand. Fold angles are
@@ -247,11 +278,6 @@ built and as wanted, with the surface), `pageFrame(which)`, `surfacesOf(part)`, 
 pull tab. Tests: `tests/paper_tests.cpp` (glue edges within 0.1 mm over 1596 samples at 0..180; panels rigid to 1e-5 m;
 nothing through pages; pull tab against the closed form; refusals; a render at 90 and tab speckle).
 
-### What is not here yet
-
-**P1 limit:** the creases must form a tree, so a crease pattern with a cycle is refused (fold in half, then in
-half again; origami vertices). Consistent cycles are planned (the origami crane prefab in P5 needs them). An accordion of parallel folds gives
-the same quarter-size stack.
 
 ## Papercraft models
 
@@ -378,3 +404,119 @@ its base on the seam and no tab on a fold; 6 panels for a cube; byte-equal layou
 with the mesh at assemble 1 (dot > 0.99); purity in `assemble`; the thick-paper closing numbers above; refusals; and, with a GL window, the
 assembled cube from three views with no background pixel inside its silhouette, and the look's seams (ink 0 against 0.8).
 The clash detector is tested directly on flat triangles (overlap, one shared corner, a corner on an edge, a shared edge, apart), and the layout stage is run with `splitOverlaps = false` to count overlapping face pairs: 0 with the split on for every mesh, 12 on the rocket and 1 on the L when it is off.
+
+## Loops: rigid origami
+
+Where creases meet at an interior vertex (four or more, as in a Miura-ori, a waterbomb base or a sheet
+folded in quarters) the hinges form loops: the panels round the vertex must close up, so the fold angles
+cannot be set one by one. `Sheet` solves them. You name the **driving folds** and set their angles; the
+engine solves the other angles on every loop so that every vertex closes.
+
+    auto s = std::make_shared<g3d::Sheet>();
+    s->rect(0, 0, 0.2f, 0.2f);
+    // ... addFold for each crease; give every crease a Fold::crease of Valley or Mountain ...
+    s->drive = { zigzagFold };                    // the folds you set; one per degree of freedom
+    s->up = [=](int t, g3d::Sheet& s) { s.fold(zigzagFold).angle = 170.0f * smooth(t / 90.0f); };
+    // s->closureError() is the worst loop gap in metres; s->hasLoops(), s->hingeCount(), s->hingeOnLoop(h)
+
+* **Drivers.** `Sheet::drive` lists the driving folds. A pattern with a single degree of freedom per vertex
+  (a Miura patch) needs one driver; the waterbomb base needs its four midlines (equal angles, in one stage).
+  `Sheet::driveStage` (parallel to `drive`; default all 0) orders them: drivers of one stage move together
+  from flat, then the next stage runs. The 4 x 90 degree vertex (a sheet folded in quarters) has two
+  independent families, so it is driven in two stages (line 1 to 180, then line 2).
+* **Assignment.** Every crease on a loop that is not driven needs `Fold::crease = Valley` or `Mountain`; it picks the
+  branch the solve starts on (a flat vertex has two folded branches).
+* **Assignment picks the branch, and is checked.** Flat is a bifurcation point: several motions leave it. The first step
+  of each stage starts every crease at rest on its assigned sign (valley +, mountain -), trying a fixed set of deterministic
+  seeds, and takes the first motion in which every such crease moves on its sign. If the pattern closes only with a crease
+  turning the other way, the solve is refused ("the mountain/valley assignment does not match any way this pattern folds
+  from flat: fold N would have to turn the other way") instead of folding on a wrong branch. A Miura-ori needs its rows
+  assigned from vertex to vertex (valley where i + j is even in `origami.as`; zigzag columns alternate valley and mountain);
+  a mirrored assignment is the other chirality and is refused for this cell.
+* **Pure in t.** Every solve starts from the flat sheet and walks to the driver angles in steps of about 3
+  degrees, from a fixed seed; nothing is kept from the previous frame except a cache keyed by the driver angles
+  alone. A frame rendered alone equals the same frame in a sequence (the purity test: 0 degrees, 0 matrix
+  difference).
+* **Closure.** `closureError()` reports the largest gap of a loop's closing hinge, in metres. Loops are
+  closed with thin hinges (no thickness offset) so they close exactly; keep the drivers below about 170 degrees,
+  because layers coincide near a flat-folded state.
+* **Vertices.** A fold may end strictly inside the sheet where it meets other folds; that point becomes a
+  vertex. A single fold that crosses others, or that ends at a T, must run between vertices: `splitAtVertices()`
+  cuts such folds into pieces (it returns how many it cut; call it before the first query).
+* **Refusals** name the cause: no `drive` on a pattern with loops; a loop fold with no assignment; a pattern
+  that does not close at the driver angles (the message gives the loop and its gap, and what to check); a fold with
+  several hinges that lies on a loop and was not split.
+
+Measured (`raymotion_paper_tests`): a degree-4 vertex with sectors 70, 110, 110, 70 closes to 9e-15 m over a
+sweep of the up crease from 5 to 170 degrees and matches the spherical closed form to 2e-5 degrees; a 3 x 3 Miura-ori
+swept to 175 degrees closes to 8e-16 m, with no panel stretched by more than 1.9e-8 m, and folds to 38 percent of the flat
+footprint; at 40, 90 and 140 degrees every one of its 12 creases is on its assigned sign and none is flat (the smallest is 14.6 degrees), the zigzag columns have equal angles to 1.5e-5 degrees and the straight creases match the spherical closed form to 2.3e-5 degrees; a sheet folded in quarters covers exactly a quarter of its area; the waterbomb base closes to 7e-15 m with
+its diagonals reaching 95 degrees.
+
+Script: `Sheet.addDrive(fold, stage = 0)`, `clearDrive()`, `splitAtVertices()`, `closureError()`, `hasLoops()`, with
+`setCrease(fold, 1 valley | 2 mountain)`; `examples/scripts/origami.as` folds a Miura patch and a waterbomb base.
+
+## Prefabs
+
+`include/rmtn/paper_prefabs.hpp`: four plain factories in `g3d::prefab`. Each builds the object, prints it and returns it;
+you pose it from its numbers each frame, as with the underlying type.
+
+| Prefab | C++ | Script | Posed by |
+|---|---|---|---|
+| greeting card | `prefab::greetingCard(GreetingCardOptions)` returns a `PopupCard`; `g3d::addPopupCard` | `Scene3D.addGreetingCard(width, depth, title, message, popup, open)` | `open` 0..180 |
+| paper house | `prefab::paperHouse(PaperHouseOptions)` returns a `PaperNet`; `g3d::addPaperNet` | `Scene3D.addPaperHouse(scale, assemble)` | `assemble` 0..1 |
+| paper box | `prefab::paperBox(PaperBoxOptions)`, `prefab::addPaperBox` | `Scene3D.addPaperBox(width, depth, height, close, rgba)` | `close` 0..1 |
+| origami crane | `prefab::origamiCrane(OrigamiCraneOptions)`, `prefab::addOrigamiCrane` | `Scene3D.addOrigamiCrane(size, flap)` | `flap` degrees |
+
+    auto card  = g3d::prefab::greetingCard({});                 // a heart that stands up as the card opens
+    card->open = 100;  g3d::addPopupCard(*scene, card);
+    auto crane = g3d::prefab::origamiCrane({});  crane->flap = 30;
+    g3d::prefab::addOrigamiCrane(*scene, crane);
+
+    Object3D@ crane = world.addOrigamiCrane(0.22f, 30.0f);      // script
+    crane.position(0.4f, 0.0f, 0.0f);
+
+* **Greeting card**: a printed cover on the turning page's back, the message inside, and one pop-up glued across the
+  spine: a parallel-fold step whose wall is cut to a heart (`GreetingCardOptions::Popup::Heart`), a step printed HELLO (`Hello`) or
+  none. The wall stays parallel to the spine, so the heart faces straight out of the card at every open angle and reads from
+  the front; it is about 40% of the page height, bright red with a lighter highlight on each lobe. It is built with
+  `Step::outline`, the strip's whole outline instead of a rectangle (with `tabAU` and `tabBU` saying where tab A and tab B are
+  found): the lobe tops are the two hinges to the narrow top, so two small stubs show above the lobes. Glue lines meet to
+  1e-8 m over 0..180 degrees in the tests.
+* **Paper house**: the papercraft house mesh (`PaperMesh::house()`) unfolded to a net with glue tabs: 13 faces, 2 pieces, 16
+  tabs; the corners meet within 0.72 thicknesses at `assemble` 1.
+* **Paper box**: a cross-shaped net (bottom, four walls, lid). `close` turns the walls first and then the lid; at 1 the lid
+  meets the front wall's top edge to 0.6 mm and the walls are vertical. Pure in `close`.
+* **Origami crane**: honest scope. It is **not folded from a square**: a real crane needs petal and reverse folds with
+  layers, which rigid hinges cannot do. The prefab is the finished model, posed from hinges: one sheet of ten rigid panels.
+  The body is two kites meeting at a keel (narrow at the bottom, widest at the neck and tail roots); the neck and the tail
+  are long thin triangles (two layers each, folded up together at about 60 degrees from the roots and splaying outward);
+  the head is a small triangle turned down by a slanted crease at the neck's tip (a flat fold within the neck's plane, so
+  `OrigamiCraneOptions::headSkew` slants that crease); the wings are two large triangles hinged on the body's top edges,
+  and `flap` is their fold angle (0 = continuing the body planes, 50 = well spread). One colour outside (the sheet's back),
+  a slightly lighter colour inside the wings. Every panel is rigid (stretch 3e-8 m) and it has no loops. The side-view test
+  checks orientation: neck and tail tips outward of the body on opposite sides and standing clear of it, the head lower
+  than the neck's tip, the wings above the body's ridge, no hole in the body. The loop solver is shown by the Miura and
+  waterbomb examples, not used here.
+
+## Limits in one place
+
+* A loop pattern needs `drive` and a crease assignment; keep drivers below about 170 degrees; at most 64 driving folds and
+  256 folds from a script.
+* A fold that ends inside the sheet must end at another fold (a vertex); a fold with several hinges on a loop must be
+  split (`splitAtVertices`).
+* A trapped fold: a crease crossing nothing, a self-crossing outline, panels cut apart.
+* `curl` only on a leaf panel or a lone panel. The contact shadow only works on a horizontal surface.
+* Pop-up cards: see "Mechanisms" for what each can reach; a v-fold glued on anything but a step is refused; the nest is one level.
+* Paper models: at most 4000 triangles; non-manifold edges refused; glued corners close to within 2 thicknesses.
+* Thick paper never closes exactly; loops close exactly only because they use thin hinges.
+* The crane prefab is a posed model, not a folding sequence.
+* Script prefab calls are bounded: `addGreetingCard` 0.05..2 m wide and 0.04..2 m deep, texts of 64 and 128 characters;
+  `addPaperHouse` scale 0.05..100; `addPaperBox` sizes 0.01..5 m; `addOrigamiCrane` size 0.01..5 m, flap -60..120 degrees.
+
+## Tests and examples
+
+`tests/paper_tests.cpp` covers each part above; the loop numbers are printed under `[loop]` and the prefab numbers under
+`[prefab]`. The prefab silhouette check renders the crane from the side and requires the neck and tail columns above the
+body, the head below the neck tip, the wings above the ridge and no background pixel inside the body block. Examples: `examples/scripts/folding_box.as`,
+`paper_sampler.as`, `popup_card.as`, `papercraft_model.as`, `origami.as`, `paper_prefabs.as`.

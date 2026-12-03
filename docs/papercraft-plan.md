@@ -9,6 +9,10 @@ from scratch and reuses none of it.
 Release order: 0.15 papercraft and sprite stacks, then zooming from space to street, speaking
 characters, and audio and subtitles.
 
+**Status (2026-12-03): P0 to P5 done.** P0 sprite stacks `b7048b1`; P1 folding sheets `c9c62e6`; P2 the paper look `a21dd49`;
+P3 pop-up cards `ebacde5`; P4 models from meshes `00076e5`; P5 rigid origami with loops, the four prefabs, scripting, examples and
+the complete docs page: this commit. The crane is the finished model posed from hinges (no loops), not a folding sequence.
+
 ## Why the reel attempt failed
 
 Rendered on 2026-12-03 (frames 60, 300 and 560):

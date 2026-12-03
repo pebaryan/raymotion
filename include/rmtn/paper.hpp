@@ -68,9 +68,48 @@ public:
         float give[6] = { 0, 0, 0, 0, 0, 0 };           // the hinge gives a little: a shift (u, h, v metres) and a turn (rotation vector, radians, about the fold line start) of the child, applied before the fold. Pop-up cards use it so a glued tab sits exactly on its page; the bridge strip stretches to match
     };
     // Fold lines. A line splits the panels it crosses; it must run from edge to edge (the outline,
-    // a hole or a cut): ends hidden inside a panel are an error, and so are folds that join the
-    // same panels twice (a loop). Ends may overshoot the sheet.
+    // a hole or a cut) or end where other folds meet it (a vertex of a crease pattern); a fold that
+    // dead-ends inside a panel is an error. Ends may overshoot the sheet. Folds that join the same panels
+    // twice make a LOOP: see "Loops" below.
     std::vector<Fold> folds;
+
+    // ------------------------------------------------------------ loops (rigid origami)
+    // A crease pattern with loops (an interior vertex where four or more creases meet, a sheet
+    // folded in quarters, a Miura-ori patch, a waterbomb base) cannot be posed by walking a tree of
+    // hinges: the angles of the creases round a vertex depend on each other. Such a sheet lists its
+    // DRIVING folds in `drive` and sets their `angle` per frame like any fold; the angles of every other
+    // fold that lies on a loop are SOLVED so that every loop closes (the rotations about the creases of
+    // each vertex compose to the identity) and written back into `fold(i).angle`. Folds that lie on no loop
+    // (a tab, a neck) keep the angle you give them.
+    //   * One driving fold per degree of freedom: a single flat-foldable degree-4 vertex, a Miura-ori patch and
+    //     a waterbomb base have one. With fewer drivers than the pattern has degrees of freedom the solve takes
+    //     the smallest change; with more drivers than it has, the pattern is refused ("does not close").
+    //   * The creases need a mountain / valley assignment in `Fold::crease` (Valley or Mountain; not Auto) so
+    //     the solve starts on the right branch; the driving folds take their sign from their angle.
+    //   * Each crease between two vertices is one fold: a fold that passes through a vertex joins several pairs of
+    //     panels with one angle, which no loop can have. splitAtVertices() cuts such a fold apart.
+    //   * The solve is a pure function of the driving angles: it starts every frame from the flat sheet and follows the
+    //     drivers up to their value in steps of a few degrees (Gauss-Newton with damping on the loop closures), with no
+    //     memory of the previous frame.
+    //   * Hinges are thin (their offset from the mid-plane is 0) so that loops close exactly; the layers of a sheet folded
+    //     (nearly) flat therefore touch. Keep the driving angles below about 170 degrees.
+    // An inconsistent pattern (one whose loops cannot close at the driving angles, such as a degree-3 vertex, or a
+    // vertex whose sectors are not flat-foldable driven to flat) is refused with std::invalid_argument naming the loop.
+    std::vector<int> drive;
+    std::vector<int> driveStage;                        // optional, parallel to `drive`: drivers with the same stage move together, stages one after another (default all 0). A square folded in half and then in half again drives line 1 in stage 0 and line 2 in stage 1
+    bool hasLoops();                                    // the crease pattern has a loop
+    // Cuts every fold at the points where other folds cross it or end on it (inside the sheet), so each crease between
+    // two vertices is its own fold. New pieces follow their original in the list, with its angle and crease; returns how
+    // many folds were added. Call it before setting angles, `drive` or `crease` (indices change).
+    int splitAtVertices();
+    // How far the loops are from closing at the current angles, metres: the largest distance between where a hinge that
+    // closes a loop puts a panel and where the rest of the loop puts it (0 for a sheet with no loops). Solves first.
+    float closureError();
+    int hingeCount();                                   // hinges: one per pair of panels a fold separates
+    int hingeFold(int hinge);                           // the fold of a hinge
+    int hingeLeft(int hinge);                           // the panels either side (left = the +normal side of a -> b)
+    int hingeRight(int hinge);
+    bool hingeOnLoop(int hinge);                        // lies on a loop (its angle is solved unless its fold is driven)
 
     float thickness = 0.0003f;      // paper, metres: 0.3 mm suits a scene in metres seen within ~10 m
                                     // (0 = a single face, no edges)
@@ -204,9 +243,11 @@ public:
 private:
     std::shared_ptr<const SheetLayout> layout_;
     int treeRoot_ = -2;
-    std::vector<int> parent_, parentFold_, order_;
+    std::vector<int> parent_, parentFold_, parentHinge_, order_;
     std::vector<char> childIsLeft_;
+    std::vector<double> loopKey_, loopRad_;             // the last loop solve: its driving angles and every hinge's angle (radians)
     void ensureTree();
+    const std::vector<double>* loopAngles();            // null when the sheet has no loops
 };
 using SheetPtr = std::shared_ptr<Sheet>;
 

@@ -1993,8 +1993,488 @@ static void craftLookSeams() {
     CHECK(diff > 150 && dark > 100);
 }
 
+// ------------------------------------------------------------------ loops: rigid origami (P5)
+static const double kRad = 3.14159265358979323846 / 180.0;
+
+// A degree-4 flat-foldable vertex on a 0.2 m square: crease directions east (a), 90-delta (up), west (b) and 270+delta (down), so
+// the sectors are 90-delta, 90+delta, 90+delta, 90-delta degrees (Kawasaki: opposite sectors add to 180). Each crease runs from
+// the vertex to the edge of the square and is its own fold.
+struct Vertex4 { SheetPtr s; int a = 0, up = 1, b = 2, down = 3; };
+static Vertex4 vertex4(float delta, Sheet::Crease ca, Sheet::Crease cb) {
+    Vertex4 v;
+    v.s = std::make_shared<Sheet>();
+    v.s->rect(0, 0, 0.2f, 0.2f);
+    const float deg[4] = { 0, 90 - delta, 180, 270 + delta };
+    const Sheet::Crease kind[4] = { ca, Sheet::Crease::Valley, cb, Sheet::Crease::Valley };
+    for (int k = 0; k < 4; k++) {
+        const double dx = std::cos(deg[k] * kRad), dy = std::sin(deg[k] * kRad);
+        double t = 1e9;
+        if (dx > 1e-9) t = std::min(t, 0.1 / dx); else if (dx < -1e-9) t = std::min(t, 0.1 / -dx);
+        if (dy > 1e-9) t = std::min(t, 0.1 / dy); else if (dy < -1e-9) t = std::min(t, 0.1 / -dy);
+        v.s->addFold({ 0.1f, 0.1f }, { (float)(0.1 + dx * t), (float)(0.1 + dy * t) }, 0);
+        v.s->fold(k).crease = kind[k];
+    }
+    v.s->drive = { v.up };
+    return v;
+}
+// The fold angles of the Miura vertex by spherical trigonometry: the up crease is folded by rhoUp; the triangle (a, up, b) has the
+// sides s1 = 90-delta and s2 = 90+delta and the angle 180 - rhoUp at `up`; the dihedral angle at a crease is twice the triangle's
+// angle there, because the vertex is mirror symmetric about the plane through a and b. Fold = 180 - dihedral.
+static void miuraClosedForm(double delta, double rhoUpDeg, double& rhoA, double& rhoB) {
+    const double s1 = (90 - delta) * kRad, s2 = (90 + delta) * kRad, C = (180 - rhoUpDeg) * kRad;
+    const double cd = std::cos(s1) * std::cos(s2) + std::sin(s1) * std::sin(s2) * std::cos(C), d = std::acos(cd);
+    const double A = std::acos((std::cos(s2) - std::cos(s1) * cd) / (std::sin(s1) * std::sin(d)));
+    const double B = std::acos((std::cos(s1) - std::cos(s2) * cd) / (std::sin(s2) * std::sin(d)));
+    rhoA = 180 - 2 * A / kRad;
+    rhoB = 180 - 2 * B / kRad;
+}
+
+static float panelStretch(Sheet& s) {                // the largest change of any two corners of a panel's triangles: rigid = 0
+    float worst = 0;
+    for (int p = 0; p < s.panelCount(); p++) {
+        const std::vector<Vector2> tri = s.panelTriangles(p);
+        for (size_t i = 0; i + 2 < tri.size(); i += 3)
+            for (int e = 0; e < 3; e++) {
+                const Vector2 a = tri[i + (size_t)e], b = tri[i + (size_t)((e + 1) % 3)];
+                const float flat = std::hypot(a.x - b.x, a.y - b.y);
+                worst = std::max(worst, std::fabs(dist3(s.point(p, a), s.point(p, b)) - flat));
+            }
+    }
+    return worst;
+}
+
+static void loopVertex4() {
+    const float delta = 20;
+    // Both assignments of the two collinear creases are tried: one of them is the Miura vertex (a valley, b mountain, or the other
+    // way round, according to the handedness of the sheet), the other is not a motion of this vertex.
+    int found = 0;
+    for (int variant = 0; variant < 2; variant++) {
+        Vertex4 v = vertex4(delta, variant ? Sheet::Crease::Valley : Sheet::Crease::Mountain, variant ? Sheet::Crease::Mountain : Sheet::Crease::Valley);
+        Sheet& s = *v.s;
+        double worstClosure = 0, worstRel = 0, worstOrdered = 0, worstDown = 0, worstStretch = 0;
+        bool ok = true;
+        try {
+            for (float rho = 5; rho <= 170; rho += 5) {
+                s.fold(v.up).angle = rho;
+                worstClosure = std::max<double>(worstClosure, s.closureError());
+                double ca, cb;
+                miuraClosedForm(delta, rho, ca, cb);
+                const double ra = s.fold(v.a).angle, rb = s.fold(v.b).angle;
+                // the solver's pair must be the closed form's pair, either way round
+                const double e1 = std::fabs(ra - ca) + std::fabs(rb - cb), e2 = std::fabs(ra - cb) + std::fabs(rb - ca);
+                worstRel = std::max(worstRel, std::min(e1, e2));
+                worstOrdered = std::max(worstOrdered, e1);
+                worstDown = std::max<double>(worstDown, std::fabs(s.fold(v.down).angle - rho));
+                worstStretch = std::max<double>(worstStretch, panelStretch(s));
+            }
+        } catch (const std::invalid_argument& e) { ok = false; std::printf("[loop] variant %d: %s\n", variant, e.what()); }
+        if (!ok) continue;
+        std::printf("[loop] Miura vertex (sectors 70 110 110 70), variant %d, up crease swept 5..170: closure %.3g m, fold angles vs the spherical closed form %.3g deg, down crease = up crease within %.3g deg, panel stretch %.3g m\n",
+                    variant, worstClosure, worstRel, worstDown, worstStretch);
+        std::printf("[loop]   in the closed form's own order: off by %.3g deg (the other variant is the mirror pair)\n", worstOrdered);
+        if (worstOrdered < 1e-3) found++;
+        // (the refused variant prints its reason above)
+        {
+            CHECK(worstClosure < 1e-6);
+            CHECK(worstRel < 1e-3);
+            CHECK(worstDown < 1e-4);
+            CHECK(worstStretch < 1e-6);
+        }
+    }
+    CHECK(found == 1);               // exactly one assignment of a and b is the Miura vertex; the other is refused as an assignment that is no motion
+}
+
+static void loopQuarters() {
+    // A square folded in half, then in half again. The vertex is a 90-degree degree-4 vertex: the half-fold line turns by 180 first, then
+    // the second line folds the doubled sheet. Two drivers, in order, give exactly that path.
+    for (int variant = 0; variant < 4; variant++) {
+        auto s = strip(0.4f, 0.4f);
+        s->addFold({ 0.2f, -1 }, { 0.2f, 2 }, 0);        // line 1, u = 0.2
+        s->addFold({ -1, 0.2f }, { 2, 0.2f }, 0);        // line 2, v = 0.2
+        CHECK(s->splitAtVertices() == 2);
+        if (variant == 0) { CHECK(s->folds.size() == 4); }
+        // folds now: line 1 upper (0), line 1 lower (1), line 2 left (2), line 2 right (3), in some order; find them by their ends
+        int l1[2] = { -1, -1 }, l2[2] = { -1, -1 };
+        for (int i = 0; i < 4; i++) { const Sheet::Fold& f = s->fold(i); if (std::fabs(f.a.x - f.b.x) < 1e-6f) l1[l1[0] < 0 ? 0 : 1] = i; else l2[l2[0] < 0 ? 0 : 1] = i; }
+        for (int i : { l1[0], l2[0] }) s->fold(i).crease = Sheet::Crease::Valley;
+        s->fold(l1[1]).crease = (variant & 1) ? Sheet::Crease::Mountain : Sheet::Crease::Valley;
+        s->fold(l2[1]).crease = (variant & 2) ? Sheet::Crease::Mountain : Sheet::Crease::Valley;
+        s->drive = { l1[0], l2[0] };
+        s->driveStage = { 0, 1 };
+        s->fold(l1[0]).angle = 180;
+        s->fold(l2[0]).angle = 180;
+        bool ok = true;
+        float closure = 0, stretch = 0;
+        try { closure = s->closureError(); stretch = panelStretch(*s); } catch (const std::invalid_argument& e) { ok = false; if (variant == 0) std::printf("[loop] quarters variant %d refused: %s\n", variant, e.what()); }
+        if (!ok) continue;
+        std::printf("[loop] quarters (variant %d): line 1 turned 180 then line 2 turned 180: angles %.2f %.2f %.2f %.2f, closure %.3g m, stretch %.3g m\n",
+                    variant, s->fold(l1[0]).angle, s->fold(l1[1]).angle, s->fold(l2[0]).angle, s->fold(l2[1]).angle, closure, stretch);
+        CHECK(closure < 1e-6f);
+        CHECK(stretch < 1e-6f);
+        const SheetMesh mesh = sheetMesh(*s);
+        float x0 = 1e9f, x1 = -1e9f, z0 = 1e9f, z1 = -1e9f;
+        for (size_t i = 0; i < mesh.front.position.size() / 3; i++) {
+            x0 = std::min(x0, mesh.front.position[3 * i]); x1 = std::max(x1, mesh.front.position[3 * i]);
+            z0 = std::min(z0, mesh.front.position[3 * i + 2]); z1 = std::max(z1, mesh.front.position[3 * i + 2]);
+        }
+        const float foot = (x1 - x0) * (z1 - z0);
+        std::printf("[loop]   the folded quarters cover %.4f of %.4f m^2 (a quarter)\n", foot, 0.4f * 0.4f);
+        CHECK(std::fabs(foot / (0.4f * 0.4f) - 0.25f) < 0.02f);
+        return;
+    }
+    std::fprintf(stderr, "FAIL: no assignment of the quarters pattern closed\n");
+    failures++;
+}
+
+// A Miura-ori patch of nx x ny cells: parallelograms with the zigzag creases running along v and straight rows along u.
+struct Miura { SheetPtr s; int zig = -1; std::vector<int> zigs; };
+static Miura miuraPatch(int nx, int ny, float a, float b, float shift, bool rowsAlternate) {
+    Miura m;
+    m.s = std::make_shared<Sheet>();
+    auto X = [&](int i, int j) { return i * a + ((j & 1) ? shift : 0.0f); };
+    m.s->outline.clear();
+    for (int i = 0; i <= nx; i++) m.s->outline.push_back({ X(i, 0), 0 });
+    for (int j = 1; j <= ny; j++) m.s->outline.push_back({ X(nx, j), j * b });
+    for (int i = nx - 1; i >= 0; i--) m.s->outline.push_back({ X(i, ny), ny * b });
+    for (int j = ny - 1; j >= 1; j--) m.s->outline.push_back({ X(0, j), j * b });
+    m.s->invalidate();
+    for (int i = 1; i < nx; i++)                         // the zigzag columns: all one kind, columns alternate
+        for (int j = 0; j < ny; j++) {
+            const int f = m.s->addFold({ X(i, j), j * b }, { X(i, j + 1), (j + 1) * b }, 0);
+            m.s->fold(f).crease = (i & 1) ? Sheet::Crease::Valley : Sheet::Crease::Mountain;
+            m.zigs.push_back(f);
+            if (m.zig < 0) m.zig = f;
+        }
+    for (int j = 1; j < ny; j++)                         // the straight rows: kinds alternate along the row
+        for (int i = 0; i < nx; i++) {
+            const int f = m.s->addFold({ X(i, j), j * b }, { X(i + 1, j), j * b }, 0);
+            const bool odd = rowsAlternate ? (((i + j) & 1) == 0) : ((i & 1) != 0);   // alternating: valley where i + j is even (the mechanism needs it)
+            m.s->fold(f).crease = odd ? Sheet::Crease::Valley : Sheet::Crease::Mountain;
+        }
+    m.s->drive = { m.zig };
+    return m;
+}
+
+static void loopMiura() {
+    // 3 x 3 cells: 16 vertices, 4 interior (degree 4), 12 creases, 9 panels.
+    for (int rows = 0; rows < 2; rows++) {
+        Miura m = miuraPatch(3, 3, 0.05f, 0.04f, 0.015f, rows != 0);
+        Sheet& s = *m.s;
+        bool ok = true;
+        float worstClosure = 0, worstStretch = 0;
+        float angle = 0;
+        try {
+            CHECK(s.panelCount() == 9);
+            CHECK(s.hasLoops());
+            for (float rho : { 20.0f, 60.0f, 100.0f, 140.0f, 165.0f, 175.0f }) {
+                s.fold(m.zig).angle = rho;
+                worstClosure = std::max(worstClosure, s.closureError());
+                worstStretch = std::max(worstStretch, panelStretch(s));
+                angle = rho;
+            }
+        } catch (const std::invalid_argument& e) { ok = false; std::printf("[loop] Miura 3x3, alternating rows %d: %s\n", rows, e.what()); }
+        if (!ok) continue;
+        // nearly flat folded: the patch is a stack: its footprint is far smaller than the flat sheet
+        const SheetMesh mesh = sheetMesh(s);
+        float x0 = 1e9f, x1 = -1e9f, z0 = 1e9f, z1 = -1e9f;
+        for (size_t i = 0; i < mesh.front.position.size() / 3; i++) {
+            x0 = std::min(x0, mesh.front.position[3 * i]); x1 = std::max(x1, mesh.front.position[3 * i]);
+            z0 = std::min(z0, mesh.front.position[3 * i + 2]); z1 = std::max(z1, mesh.front.position[3 * i + 2]);
+        }
+        const float flatArea = (3 * 0.05f) * (3 * 0.04f), foot = (x1 - x0) * (z1 - z0);
+        std::printf("[loop] Miura 3x3 (rows alternate %d): zigzag crease swept to %.0f: worst closure %.3g m, panel stretch %.3g m, footprint %.1f%% of the flat sheet\n",
+                    rows, angle, worstClosure, worstStretch, 100 * foot / flatArea);
+        CHECK(worstClosure < 1e-6f);
+        CHECK(worstStretch < 1e-6f);
+        CHECK(foot < 0.5f * flatArea);
+        return;
+    }
+    std::fprintf(stderr, "FAIL: the Miura patch did not close with either row assignment\n");
+    failures++;
+}
+
+// A Miura-ori is a one-degree-of-freedom mechanism: every crease moves at once, each with its assigned sign, and the zigzag columns have
+// equal angles. Flat is a bifurcation point; the solve must take the branch of the assignment, not a degenerate one (one column up, the
+// rest flat). Each interior vertex is checked against the spherical closed form (sectors 90-d, 90+d, 90+d, 90-d, d = 90 - atan(b / shift)).
+static void loopMiuraBranch() {
+    const int nx = 3, ny = 3;
+    const float a = 0.05f, b = 0.04f, shift = 0.015f;
+    Miura m = miuraPatch(nx, ny, a, b, shift, true);
+    Sheet& s = *m.s;
+    const double delta = 90 - std::atan2((double)b, (double)shift) / kRad;
+    double worstZig = 0, worstPair = 0, minAbs = 1e9;
+    int wrongSign = 0, checked = 0;
+    for (float rho : { 40.0f, 90.0f, 140.0f }) {
+        s.fold(m.zig).angle = rho;
+        s.closureError();
+        for (size_t z = 0; z < m.zigs.size(); z++) {                   // columns alternate kind
+            const int col = (int)z / ny + 1;
+            const double ang = s.fold(m.zigs[z]).angle, want = (col & 1) ? 1 : -1;
+            if (ang * want <= 0) wrongSign++;
+            minAbs = std::min(minAbs, std::fabs(ang));
+            worstZig = std::max(worstZig, std::fabs(std::fabs(ang) - rho));
+            checked++;
+        }
+        for (int j = 1; j < ny; j++)
+            for (int i = 0; i < nx; i++) {
+                const int f = (int)m.zigs.size() + (j - 1) * nx + i;
+                const double ang = s.fold(f).angle, want = ((i + j) & 1) ? -1 : 1;
+                if (ang * want <= 0) wrongSign++;
+                minAbs = std::min(minAbs, std::fabs(ang));
+                checked++;
+            }
+        for (int j = 1; j < ny; j++)                                    // the four interior vertices against the closed form
+            for (int i = 1; i < nx; i++) {
+                const int fl = (int)m.zigs.size() + (j - 1) * nx + (i - 1), fr = fl + 1;
+                double ca, cb;
+                miuraClosedForm(delta, rho, ca, cb);
+                ca = std::fabs(ca); cb = std::fabs(cb);
+                const double ra = std::fabs(s.fold(fl).angle), rb = std::fabs(s.fold(fr).angle);
+                worstPair = std::max(worstPair, std::min(std::fabs(ra - ca) + std::fabs(rb - cb), std::fabs(ra - cb) + std::fabs(rb - ca)));
+            }
+    }
+    std::printf("[loop] Miura 3x3 branch (drive %d, 90 and 140): %d creases checked, %d on the wrong sign, smallest |angle| %.2f deg, zigzag columns equal within %.3g deg, row creases vs the closed form %.3g deg\n",
+                40, checked, wrongSign, minAbs, worstZig, worstPair);
+    CHECK(wrongSign == 0);
+    CHECK(minAbs > 1.0);
+    CHECK(worstZig < 1e-4);
+    CHECK(worstPair < 1e-4);            // 1e-4 deg = 1.7e-6 rad of angle; the relation is the spherical closed form
+}
+
+static void loopWaterbomb() {
+    auto s = strip(0.4f, 0.4f);
+    const Vector2 c{ 0.2f, 0.2f };
+    const Vector2 corner[4] = { { 0, 0 }, { 0.4f, 0 }, { 0.4f, 0.4f }, { 0, 0.4f } }, mid[4] = { { 0.2f, 0 }, { 0.4f, 0.2f }, { 0.2f, 0.4f }, { 0, 0.2f } };
+    for (int k = 0; k < 4; k++) {
+        const int d = s->addFold(c, corner[k], 0), m = s->addFold(c, mid[k], 0);
+        s->fold(d).crease = Sheet::Crease::Mountain;
+        s->fold(m).crease = Sheet::Crease::Valley;
+        s->drive.push_back(m);
+    }
+    float worst = 0, stretch = 0, diagMax = 0;
+    for (float rho : { 30.0f, 90.0f, 150.0f, 170.0f }) {
+        for (int i : s->drive) s->fold(i).angle = rho;
+        worst = std::max(worst, s->closureError());
+        stretch = std::max(stretch, panelStretch(*s));
+        for (int k = 0; k < 4; k++) {
+            diagMax = std::max(diagMax, std::fabs(s->fold(2 * k).angle));
+            if (!(s->fold(2 * k).angle < -1.0f && s->fold(2 * k + 1).angle > 1.0f)) { std::fprintf(stderr, "FAIL: waterbomb crease pair %d not on its sign at midlines %.0f: diagonal %.2f, midline %.2f\n", k, rho, s->fold(2 * k).angle, s->fold(2 * k + 1).angle); failures++; }
+        }
+        std::printf("[loop]   waterbomb midlines %.0f: diagonals %.1f %.1f %.1f %.1f\n", rho, s->fold(0).angle, s->fold(2).angle, s->fold(4).angle, s->fold(6).angle);
+    }
+    std::printf("[loop] waterbomb base (degree-8 vertex, 4 midlines driven to 170): closure %.3g m, stretch %.3g m, diagonal creases reach %.1f deg\n", worst, stretch, diagMax);
+    CHECK(worst < 1e-6f);
+    CHECK(stretch < 1e-6f);
+    CHECK(diagMax > 60);
+}
+
+static void loopRefusals() {
+    auto expectError = [](SheetPtr s, const char* word, std::function<void()> go) {
+        try { go(); }
+        catch (const std::invalid_argument& e) {
+            const bool ok = std::string(e.what()).find(word) != std::string::npos;
+            std::printf("[loop] refused (\"%s\"): %s\n", word, e.what());
+            CHECK(ok);
+            return;
+        }
+        std::fprintf(stderr, "FAIL: expected an error containing \"%s\"\n", word);
+        failures++;
+    };
+    {   // loops, and nobody says which fold drives
+        Vertex4 v = vertex4(20, Sheet::Crease::Valley, Sheet::Crease::Mountain);
+        v.s->drive.clear();
+        expectError(v.s, "drive", [&] { v.s->closureError(); });
+    }
+    {   // a crease on a loop with no mountain/valley assignment
+        Vertex4 v = vertex4(20, Sheet::Crease::Auto, Sheet::Crease::Mountain);
+        v.s->fold(v.up).angle = 40;
+        expectError(v.s, "assignment", [&] { v.s->closureError(); });
+    }
+    {   // a vertex whose sectors are not flat-foldable cannot be driven flat: 100, 60, 100, 100 (a degree-4 vertex with a short sector): the creases
+        // will fold, but two drivers make it overdetermined
+        Vertex4 v = vertex4(20, Sheet::Crease::Valley, Sheet::Crease::Mountain);
+        v.s->drive = { v.up, v.a };
+        v.s->fold(v.up).angle = 120;
+        v.s->fold(v.a).angle = 90;
+        expectError(v.s, "does not close", [&] { v.s->closureError(); });
+    }
+    {   // a vertex of degree 3 (three creases where the paper has only three sectors) is rigid: it cannot fold
+        auto s = strip(0.2f, 0.2f);
+        const float deg[3] = { 0, 120, 240 };
+        for (int k = 0; k < 3; k++) {
+            const double dx = std::cos(deg[k] * kRad), dy = std::sin(deg[k] * kRad);
+            const double t = 0.1 / std::max(std::fabs(dx), std::fabs(dy));
+            s->addFold({ 0.1f, 0.1f }, { (float)(0.1 + dx * t), (float)(0.1 + dy * t) }, 0);
+            s->fold(k).crease = Sheet::Crease::Valley;
+        }
+        s->drive = { 0 };
+        s->fold(0).angle = 60;
+        expectError(s, "does not close", [&] { s->closureError(); });
+    }
+    {   // a fold that crosses another, left whole in a pattern with loops
+        auto s = strip(1, 1);
+        s->addFold({ 0.5f, -1 }, { 0.5f, 2 }, 0);
+        s->addFold({ -1, 0.5f }, { 2, 0.5f }, 0);
+        expectError(s, "splitAtVertices", [&] { s->panelCount(); });
+    }
+}
+
+// Frame N from nothing equals frame N after other frames: the solve starts from the flat sheet every time.
+static void loopPure() {
+    Miura a = miuraPatch(3, 3, 0.05f, 0.04f, 0.015f, true), b = miuraPatch(3, 3, 0.05f, 0.04f, 0.015f, true);
+    a.s->fold(a.zig).angle = 120;
+    std::vector<float> clean;
+    a.s->closureError();
+    for (int i = 0; i < (int)a.s->folds.size(); i++) clean.push_back(a.s->fold(i).angle);
+    for (float r : { 30.0f, 160.0f, 5.0f, 90.0f, 140.0f, 120.0f }) { b.s->fold(b.zig).angle = r; b.s->closureError(); }
+    float worst = 0;
+    for (int i = 0; i < (int)b.s->folds.size(); i++) worst = std::max(worst, std::fabs(b.s->fold(i).angle - clean[(size_t)i]));
+    const Matrix m0 = a.s->panelMatrix(4), m1 = b.s->panelMatrix(4);
+    const float dm = std::fabs(m0.m12 - m1.m12) + std::fabs(m0.m13 - m1.m13) + std::fabs(m0.m14 - m1.m14) + std::fabs(m0.m0 - m1.m0) + std::fabs(m0.m5 - m1.m5);
+    std::printf("[loop] purity: Miura at 120 degrees alone vs after 6 other frames: worst fold-angle difference %.3g deg, matrix difference %.3g\n", worst, dm);
+    CHECK(worst == 0);
+    CHECK(dm == 0);
+}
+
+static void loopTests() {
+    loopVertex4();
+    loopQuarters();
+    loopMiura();
+    loopMiuraBranch();
+    loopWaterbomb();
+    loopRefusals();
+    loopPure();
+}
+
+static void prefabCard() {
+// ------------------------------------------------------------------ prefabs (P5)
+    auto card = g3d::prefab::greetingCard({});
+    float worst = 0;
+    for (float a = 0; a <= 180; a += 30) {
+        card->pose(a);
+        for (int part = 0; part < card->partCount(); part++)
+            for (const PopupCard::GlueEdge& e : card->glueEdges(part))
+                worst = std::max(worst, std::max(dist3(e.a, e.wantA), dist3(e.b, e.wantB)));
+    }
+    std::printf("[prefab] greeting card (heart): worst glue-edge error over 0..180 in 30 deg steps %.3g m (limit 1e-4)\n", worst);
+    CHECK(card->partCount() == 1);
+    CHECK(worst < 1e-4f);
+    g3d::prefab::GreetingCardOptions o;
+    o.popup = g3d::prefab::GreetingCardOptions::Popup::Hello;
+    auto card2 = g3d::prefab::greetingCard(o);
+    float worst2 = 0;
+    for (float a = 0; a <= 180; a += 30) {
+        card2->pose(a);
+        for (const PopupCard::GlueEdge& e : card2->glueEdges(0)) worst2 = std::max(worst2, std::max(dist3(e.a, e.wantA), dist3(e.b, e.wantB)));
+    }
+    std::printf("[prefab] greeting card (HELLO step): worst glue-edge error %.3g m\n", worst2);
+    CHECK(worst2 < 1e-4f);
+}
+
+static void prefabHouse() {
+    auto house = g3d::prefab::paperHouse({});
+    house->pose(1);
+    const float err = house->closingError();
+    house->pose(0);
+    std::printf("[prefab] paper house: %d faces, %d pieces, %d tabs, corners match within %.3g m (%.2f thicknesses; limit 2)\n",
+                (int)house->faces.size(), (int)house->pieces.size(), house->tabCount(), err, err / house->thickness);
+    CHECK(house->faces.size() > 8);
+    CHECK(err < 2 * house->thickness);
+}
+
+static void prefabBox() {
+    auto box = g3d::prefab::paperBox({});
+    Sheet& s = *box->sheet;
+    box->close = 0; box->pose();
+    float flat = 0;
+    for (int p = 0; p < s.panelCount(); p++) flat = std::max(flat, std::fabs(s.normal(p).y - 1));
+    box->close = 1; box->pose();
+    const float w = box->width, d = box->depth, h = box->height;
+    // the lid's far edge meets the front wall's top edge; the walls stand up; the lid lies flat above the bottom
+    const Vector3 lidFar = s.point(box->lid, { w / 2, -h - d }), frontTop = s.point(box->front, { w / 2, d + h });
+    const float edge = dist3(lidFar, frontTop);
+    const Vector3 lidMid = s.point(box->lid, { w / 2, -h - d / 2 }), floorMid = s.point(box->bottom, { w / 2, d / 2 });
+    const float wallsUp = std::fabs(s.normal(box->back).y) + std::fabs(s.normal(box->front).y) + std::fabs(s.normal(box->left).y) + std::fabs(s.normal(box->right).y);
+    std::printf("[prefab] paper box: flat at 0 (normals within %.3g of up); closed: lid far edge %.3g m from the front wall's top edge, lid %.4f above the floor (height %.2f), walls vertical (%.3g)\n",
+                flat, edge, lidMid.y - floorMid.y, h, wallsUp);
+    CHECK(flat < 1e-5f);
+    CHECK(edge < 3e-3f);
+    CHECK(std::fabs(lidMid.y - floorMid.y - h) < 2e-3f);
+    CHECK(wallsUp < 1e-4f);
+}
+
+static void prefabCrane() {
+    auto crane = g3d::prefab::origamiCrane({});
+    Sheet& s = *crane->sheet;
+    float worst = 0, loops = crane->closure();
+    for (float f : { 0.0f, 30.0f, 60.0f, 90.0f }) { crane->flap = f; crane->pose(); worst = std::max(worst, panelStretch(s)); }
+    std::printf("[prefab] crane: %d panels, %d hinges, panel stretch over the flap sweep %.3g m, loop closure %.3g m (no loops: %d)\n",
+                s.panelCount(), s.hingeCount(), worst, (double)loops, (int)!s.hasLoops());
+    CHECK(worst < 1e-6f);
+    CHECK(loops == 0);
+}
+
+// A crane seen from the side (and three-quarter): the silhouette reads as a bird, and the body has no holes.
+struct Sil { int x0 = 1 << 30, x1 = -1, y0 = 1 << 30, y1 = -1; };
+static bool isBg(Color c) { return std::abs(c.r - 16) < 14 && std::abs(c.g - 24) < 14 && std::abs(c.b - 32) < 14; }
+static Image craneImage(std::shared_ptr<g3d::prefab::OrigamiCrane> crane, Vector3 eye, Vector3 target, float yaw) {
+    Stage st(480, 270);
+    st.scene->camera.position = eye; st.scene->camera.target = target; st.scene->camera.fov = 26;
+    st.scene->lights.push_back(Light::directional({ 2, 5, 4 }, WHITE, 1.1f, false));
+    st.scene->lights.push_back(Light::directional({ -1, 2, 6 }, WHITE, 0.8f, false));
+    st.scene->ambient = 0.7f;
+    Object3D* o = g3d::prefab::addOrigamiCrane(*st.scene, crane);
+    o->rotation.y = yaw;
+    return st.at(1);
+}
+static void prefabCraneRender() {
+    auto crane = g3d::prefab::origamiCrane({});
+    crane->flap = 25;
+    Image side = craneImage(crane, { 0, 0.09f, 0.62f }, { 0, 0.09f, 0 }, 0);
+    ExportImage(side, "out/paper/crane-side.png");
+    Image quarter = craneImage(crane, { 0.40f, 0.26f, 0.40f }, { 0, 0.09f, 0 }, 0);
+    ExportImage(quarter, "out/paper/crane-34.png");
+    Sil s;
+    for (int y = 0; y < side.height; y++) for (int x = 0; x < side.width; x++)
+        if (!isBg(GetImageColor(side, x, y))) { s.x0 = std::min(s.x0, x); s.x1 = std::max(s.x1, x); s.y0 = std::min(s.y0, y); s.y1 = std::max(s.y1, y); }
+    std::printf("[prefab] crane side silhouette: x %d..%d, y %d..%d\n", s.x0, s.x1, s.y0, s.y1);
+    {   // the silhouette of a crane, with orientation: the neck and tail tips outward of the body on opposite sides and above it, the head
+        // lower than the neck's tip, the wings above the body's ridge, and a solid body
+        const int W0 = s.x1 - s.x0 + 1, H0 = s.y1 - s.y0 + 1;
+        auto inkAt = [&](int x, int y) { return !isBg(GetImageColor(side, x, y)); };
+        auto topAt = [&](int xa, int xb) { int top = s.y1; for (int x = xa; x <= xb; x++) for (int y = s.y0; y <= s.y1; y++) if (inkAt(x, y)) { top = std::min(top, y); break; } return (float)(s.y1 - top) / (float)H0; };
+        // the body: the extent of the ink in a band just above the keel, where only the body is
+        int bx0 = 1 << 30, bx1 = -1;
+        for (int y = s.y1 - (int)(0.12f * H0); y <= s.y1 - (int)(0.04f * H0); y++) for (int x = s.x0; x <= s.x1; x++) if (inkAt(x, y)) { bx0 = std::min(bx0, x); bx1 = std::max(bx1, x); }
+        const float ridge = 0.45f * (float)H0 / (float)H0;                          // the body's ridge is about this fraction of the whole height below the wings
+        (void)ridge;
+        const int band = std::max(3, W0 / 60);
+        float headRow = 0; int headN = 0;                                           // the ink in the leftmost columns: the head
+        for (int x = s.x0; x < s.x0 + band; x++) for (int y = s.y0; y <= s.y1; y++) if (inkAt(x, y)) { headRow += (float)(s.y1 - y) / (float)H0; headN++; }
+        headRow = headN ? headRow / headN : 0;
+        const float neckTop = topAt(s.x0, s.x0 + 3 * W0 / 10), tailTop = topAt(s.x1 - W0 / 10, s.x1), wingTop = topAt(s.x0 + 4 * W0 / 10, s.x0 + 3 * W0 / 4);
+        const float neckOut = (float)(bx0 - s.x0) / (float)W0, tailOut = (float)(s.x1 - bx1) / (float)W0;
+        int holes = 0, inside = 0;
+        for (int y = s.y1 - (int)(0.25f * H0); y <= s.y1 - (int)(0.12f * H0); y++)
+            for (int x = s.x0 + 4 * W0 / 10; x <= s.x0 + 6 * W0 / 10; x++) { inside++; holes += isBg(GetImageColor(side, x, y)); }
+        std::printf("[prefab] crane side: neck tip %.2f of the height and %.2f of the width outward of the body, head %.2f (below the neck tip by %.2f), tail tip %.2f and %.2f outward, wings %.2f; holes in the body block %d of %d\n",
+                    neckTop, neckOut, headRow, neckTop - headRow, tailTop, tailOut, wingTop, holes, inside);
+        CHECK(neckOut > 0.10f && tailOut > 0.10f);       // both tips lie outward of the body, on opposite sides
+        CHECK(neckTop > 0.60f && tailTop > 0.50f);       // and stand up clear of it
+        CHECK(neckTop - headRow > 0.04f);                // the head is bent down: lower than the neck's tip
+        CHECK(wingTop > 0.65f);                            // the wings stand well above the body's ridge (the ridge is about 0.4 of the height)
+        CHECK(holes == 0 && inside > 200);
+    }
+    UnloadImage(side); UnloadImage(quarter);
+}
+
 int main() try {
     SetTraceLogLevel(LOG_WARNING);
+    loopTests();
+    prefabCard();
+    prefabHouse();
+    prefabBox();
+    prefabCrane();
     craftMatchesMesh();
     craftNoOverlap();
     craftTabs();
@@ -2034,6 +2514,7 @@ int main() try {
         return failures ? 1 : 77;
     }
     std::filesystem::create_directories("out/paper");
+    prefabCraneRender();
     craftCubeRender();
     craftLookSeams();
     popupRender();

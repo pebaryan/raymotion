@@ -355,6 +355,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   glue tab per cut edge (planar faces merged, overlaps split into more pieces, pieces packed), lies on a desk and folds up into the
   solid from one number, `assemble`, within 0.1 mm of the mesh; plus a papercraft look (flat facets, inked seams, imperfection from
   a seed) for any mesh. `examples/scripts/papercraft_model.as` folds a fox up and turns it.
+* Rigid origami and paper prefabs (`docs/papercraft.md`): a crease pattern with vertices where four or more creases meet
+  (Miura-ori, waterbomb base, a sheet folded in quarters) folds from the driving folds you set, the other angles solved so every
+  vertex closes (pure in `t`, closure error reported); plus `g3d::prefab::greetingCard`, `paperHouse`, `paperBox` and
+  `origamiCrane`, each one call from C++ or a script. `examples/scripts/origami.as` and `paper_prefabs.as`.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,

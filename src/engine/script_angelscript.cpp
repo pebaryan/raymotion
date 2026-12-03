@@ -2,6 +2,7 @@
 #include "rmtn/paper.hpp"
 #include "rmtn/popup.hpp"
 #include "rmtn/papercraft.hpp"
+#include "rmtn/paper_prefabs.hpp"
 #include "rmtn/lens.hpp"
 #include "rmtn/weather_prefabs.hpp"
 #include "rmtn/anim.hpp"
@@ -1476,6 +1477,12 @@ struct ScriptSheet {
     void drawFront(const std::string& f){drawSide(f,false);}
     void drawBack(const std::string& f){drawSide(f,true);}
     float backX(float u){return guard([&]{return value->backX(u);});}
+    // Rigid origami (patterns with loops): name the driving folds (stage 0 move together, later stages after), cut folds apart at their vertices, read the closure error.
+    void addDrive(int fold,int stage){foldIndex(fold);if(stage<0||stage>16)throw std::runtime_error("Sheet drive stage must be within 0..16");if(value->drive.size()>=64)throw std::runtime_error("Sheet is limited to 64 driving folds");value->drive.push_back(fold);value->driveStage.resize(value->drive.size()-1,0);value->driveStage.push_back(stage);}
+    void clearDrive(){value->drive.clear();value->driveStage.clear();}
+    int splitAtVertices(){if(value->folds.size()>256)throw std::runtime_error("Sheet is limited to 256 folds");const int n=value->splitAtVertices();if(value->folds.size()>256)throw std::runtime_error("Sheet is limited to 256 folds");return n;}
+    float closureError(){return guard([&]{return value->closureError();});}
+    bool hasLoops(){return guard([&]{return value->hasLoops();});}
     int panelCount(){return guard([&]{return value->panelCount();});}
     int panelAt(float u,float v){return guard([&]{return value->panelAt({u,v});});}
     float panelArea(int p){return guard([&]{return value->panelArea(p);});}
@@ -1629,6 +1636,19 @@ if(!model)throw std::runtime_error("Scene3D.addPapercraftMesh needs a valid Pape
 if(!sheet||!sheet->value)throw std::runtime_error("Scene3D.addSheet needs a valid Sheet"); auto* o=new ScriptObject3D(); o->owner=value; try{o->value=g3d::addSheet(*value,sheet->value);}catch(const std::invalid_argument& e){delete o;throw std::runtime_error(e.what());} return o; }
     ScriptObject3D* addPopupCard(ScriptPopupCard* card){
 if(!card||!card->value)throw std::runtime_error("Scene3D.addPopupCard needs a valid PopupCard"); auto* o=new ScriptObject3D(); o->owner=value; try{o->value=g3d::addPopupCard(*value,card->value);}catch(const std::invalid_argument& e){delete o;throw std::runtime_error(e.what());}catch(const std::runtime_error& e){delete o;throw;} return o; }
+    // Papercraft prefabs (docs/papercraft.md, "Prefabs"): each builds the object, poses it from the numbers given and adds it.
+    ScriptObject3D* addGreetingCard(float width,float depth,const std::string& title,const std::string& message,int popup,float open){
+if(!std::isfinite(width)||!std::isfinite(depth)||width<0.05f||depth<0.04f||width>2||depth>2)throw std::runtime_error("addGreetingCard size must be within 0.05..2 m wide and 0.04..2 m deep"); if(popup<0||popup>2)throw std::runtime_error("addGreetingCard popup must be 0 heart, 1 HELLO step or 2 none"); if(title.size()>64||message.size()>128)throw std::runtime_error("addGreetingCard texts are limited to 64 and 128 characters");
+auto* o=new ScriptObject3D(); o->owner=value; try{g3d::prefab::GreetingCardOptions opt;opt.width=width;opt.depth=depth;opt.title=title;opt.message=message;opt.popup=(g3d::prefab::GreetingCardOptions::Popup)popup;opt.open=open;o->value=g3d::addPopupCard(*value,g3d::prefab::greetingCard(opt));}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    ScriptObject3D* addPaperHouse(float scale,float assemble){
+if(!std::isfinite(scale)||scale<0.05f||scale>100||!std::isfinite(assemble)||assemble<0||assemble>1)throw std::runtime_error("addPaperHouse needs a scale within 0.05..100 and assemble within 0..1");
+auto* o=new ScriptObject3D(); o->owner=value; try{g3d::prefab::PaperHouseOptions opt;opt.scale=scale;opt.assemble=assemble;o->value=g3d::addPaperNet(*value,g3d::prefab::paperHouse(opt));}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    ScriptObject3D* addPaperBox(float width,float depth,float height,float close,uint32_t rgba){
+if(!std::isfinite(width)||!std::isfinite(depth)||!std::isfinite(height)||width<0.01f||depth<0.01f||height<0.01f||width>5||depth>5||height>5||!std::isfinite(close)||close<0||close>1)throw std::runtime_error("addPaperBox needs sizes within 0.01..5 m and close within 0..1");
+auto* o=new ScriptObject3D(); o->owner=value; try{g3d::prefab::PaperBoxOptions opt;opt.width=width;opt.depth=depth;opt.height=height;opt.close=close;opt.colour=scriptUnpackColor(rgba);auto b=g3d::prefab::paperBox(opt);b->close=close;b->pose();o->value=g3d::addSheet(*value,b->sheet);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    ScriptObject3D* addOrigamiCrane(float size,float flap){
+if(!std::isfinite(size)||size<0.01f||size>5||!std::isfinite(flap)||flap<-60||flap>120)throw std::runtime_error("addOrigamiCrane needs a size within 0.01..5 m and a flap within -60..120 degrees");
+auto* o=new ScriptObject3D(); o->owner=value; try{g3d::prefab::OrigamiCraneOptions opt;opt.size=size;opt.flap=flap;auto c=g3d::prefab::origamiCrane(opt);o->value=g3d::prefab::addOrigamiCrane(*value,c);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
     ScriptObject3D* addSpriteStack(ScriptSpriteStack* stack){
 if(!stack||!stack->value)throw std::runtime_error("Scene3D.addSpriteStack needs a valid SpriteStack"); auto* o=new ScriptObject3D(); o->owner=value; o->value=value->add(stack->value); return o; }
     ScriptObject3D* addModel(const std::string& file,ScriptMaterial3D* m){
@@ -7403,6 +7423,11 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("Sheet","void setPrintKey(const string &in key)",asMETHOD(ScriptSheet,setPrintKey),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","void setPrintPixelsPerMetre(float pixels)",asMETHOD(ScriptSheet,setPrintPixelsPerMetre),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","float backX(float u)",asMETHOD(ScriptSheet,backX),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void addDrive(int fold, int stage = 0)",asMETHOD(ScriptSheet,addDrive),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void clearDrive()",asMETHOD(ScriptSheet,clearDrive),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","int splitAtVertices()",asMETHOD(ScriptSheet,splitAtVertices),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","float closureError()",asMETHOD(ScriptSheet,closureError),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","bool hasLoops()",asMETHOD(ScriptSheet,hasLoops),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","int panelCount()",asMETHOD(ScriptSheet,panelCount),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","int panelAt(float u, float v)",asMETHOD(ScriptSheet,panelAt),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","float panelArea(int panel)",asMETHOD(ScriptSheet,panelArea),asCALL_THISCALL));
@@ -7433,6 +7458,10 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("PopupCard","void setPrintRect(int part, int sheet, float u0, float v0, float u1, float v1)",asMETHOD(ScriptPopupCard,setPrintRect),asCALL_THISCALL));
         check(e->RegisterObjectMethod("PopupCard","float point(int part, int sheet, int panel, float u, float v, int axis)",asMETHOD(ScriptPopupCard,point),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPopupCard(PopupCard@ card)",asMETHOD(ScriptScene3D,addPopupCard),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addGreetingCard(float width, float depth, const string &in title, const string &in message, int popup, float open)",asMETHOD(ScriptScene3D,addGreetingCard),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperHouse(float scale, float assemble)",asMETHOD(ScriptScene3D,addPaperHouse),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperBox(float width, float depth, float height, float close, uint rgba)",asMETHOD(ScriptScene3D,addPaperBox),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addOrigamiCrane(float size, float flap)",asMETHOD(ScriptScene3D,addOrigamiCrane),asCALL_THISCALL));
         check(e->RegisterObjectType("PaperModel",0,asOBJ_REF));
         check(e->RegisterObjectBehaviour("PaperModel",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptPaperModel,addRef),asCALL_THISCALL));
         check(e->RegisterObjectBehaviour("PaperModel",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptPaperModel,release),asCALL_THISCALL));

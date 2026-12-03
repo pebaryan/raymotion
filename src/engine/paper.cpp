@@ -243,6 +243,8 @@ struct SheetLayout {
     std::vector<std::vector<Tri>> panels;
     std::vector<double> area;
     std::vector<Hinge> hinges;
+    std::vector<char> loopHinge;                    // per hinge: it lies on a loop of panels (it is not a bridge of the hinge graph)
+    bool cyclic = false;                            // some hinge lies on a loop
     std::vector<FoldGeom> folds;
     double u0 = 0, v0 = 0, u1 = 0, v1 = 0;          // the outline's bounds
 };
@@ -330,6 +332,47 @@ std::shared_ptr<const SheetLayout> buildLayout(const Sheet& s) {
             if (!split) i++;
         }
     }
+    {   // A fold's end inside the sheet (a vertex where other folds meet it) must be a vertex of the triangulation, or
+        // the fold could not stop there. Insert each such end into the triangle (or the two) that holds it.
+        auto onBoundary = [&](P2 p) {
+            auto closeTo = [&](const std::vector<P2>& poly) {
+                for (size_t i = 0; i < poly.size(); i++) {
+                    const P2 a = poly[i], b = poly[(i + 1) % poly.size()];
+                    if (std::hypot(p.u - a.u, p.v - a.v) <= eps || onSegment(p, a, b, eps)) return true;
+                }
+                return false;
+            };
+            if (closeTo(outer)) return true;
+            for (const auto& h : holes) if (closeTo(h)) return true;
+            return false;
+        };
+        auto insertVertex = [&](P2 p) {
+            for (const Tri& t : tris)
+                for (int k = 0; k < 3; k++) if (std::hypot(p.u - t[(size_t)k].u, p.v - t[(size_t)k].v) <= 4 * eps) return;
+            std::vector<Tri> next;
+            for (const Tri& t : tris) {
+                int onEdge = -1;
+                for (int k = 0; k < 3 && onEdge < 0; k++) if (onSegment(p, t[(size_t)k], t[(size_t)((k + 1) % 3)], eps)) onEdge = k;
+                if (onEdge >= 0) {
+                    const P2 a = t[(size_t)onEdge], b = t[(size_t)((onEdge + 1) % 3)], c = t[(size_t)((onEdge + 2) % 3)];
+                    next.push_back({ a, p, c });
+                    next.push_back({ p, b, c });
+                    continue;
+                }
+                bool inside = true;
+                for (int k = 0; k < 3 && inside; k++) {
+                    const P2 a = t[(size_t)k], b = t[(size_t)((k + 1) % 3)];
+                    const double l = std::hypot(b.u - a.u, b.v - a.v);
+                    inside = l > 0 && area2(a, b, p) / l > eps;
+                }
+                if (inside) { next.push_back({ t[0], t[1], p }); next.push_back({ t[1], t[2], p }); next.push_back({ t[2], t[0], p }); }
+                else next.push_back(t);
+            }
+            tris = std::move(next);
+        };
+        for (const Sheet::Fold& fo : s.folds)
+            for (const Vector2 q : { fo.a, fo.b }) { const P2 p = toP2(q); if (!onBoundary(p)) insertVertex(p); }
+    }
     for (size_t i = 0; i < s.folds.size(); i++) {
         const Sheet::Fold& fo = s.folds[i];
         FoldGeom f;
@@ -391,9 +434,8 @@ std::shared_ptr<const SheetLayout> buildLayout(const Sheet& s) {
         for (const auto& h : L->hinges) dup |= h.fold == e.fold && h.left == left && h.right == right;
         if (dup) continue;
         if (left == right)
-            fail(fmt("fold %g does not separate the sheet: its panels are joined round the end of the fold (it must run from edge to edge: the outline, a hole or a cut)", e.fold));
-        if (!tree.join(left, right))
-            fail(fmt("fold %g closes a loop: panels %g and %g are already joined by other folds (folds must form a tree; a crease pattern with a loop cannot fold in P1)", e.fold, left, right));
+            fail(fmt("fold %g ends inside the sheet: its panels are joined round the end of the fold (a fold must run from edge to edge: the outline, a hole or a cut, or end where other folds meet it and close off a vertex)", e.fold));
+        tree.join(left, right);
         L->hinges.push_back({ e.fold, left, right });
         foldHinges[(size_t)e.fold]++;
     }
@@ -402,6 +444,26 @@ std::shared_ptr<const SheetLayout> buildLayout(const Sheet& s) {
     for (int i = 1; i < n; i++)
         if (tree.find(i) != tree.find(0))
             fail(fmt("panel %g is not joined to panel 0 by any fold: cuts or holes split the sheet into pieces (make the pieces separate sheets)", i));
+
+    // Loops: a hinge lies on a loop unless removing it disconnects the panels (a bridge). Only done when there are more hinges
+    // than a tree has, so the common sheet pays nothing.
+    L->loopHinge.assign(L->hinges.size(), 0);
+    if ((int)L->hinges.size() > n - 1) {
+        for (size_t h = 0; h < L->hinges.size(); h++) {
+            UnionFind rest((size_t)n);
+            for (size_t k = 0; k < L->hinges.size(); k++) if (k != h) rest.join(L->hinges[k].left, L->hinges[k].right);
+            L->loopHinge[h] = rest.find(L->hinges[h].left) == rest.find(L->hinges[h].right);
+            L->cyclic |= L->loopHinge[h] != 0;
+        }
+        // A fold with several hinges shares one angle between them, which no loop can ask for (the two halves of a crease
+        // that two layers cross are folded in opposite senses): the fold must be cut at its vertices.
+        for (size_t f = 0; f < L->folds.size(); f++) {
+            int count = 0, onLoop = 0;
+            for (size_t h = 0; h < L->hinges.size(); h++) if (L->hinges[h].fold == (int)f) { count++; onLoop += L->loopHinge[h] != 0; }
+            if (count > 1 && onLoop > 0)
+                fail(fmt("fold %g joins %g pairs of panels and lies on a loop of the crease pattern: a crease in a pattern with loops must run between two vertices (Sheet::splitAtVertices() cuts the folds apart)", (double)f, (double)count));
+        }
+    }
     return L;
 }
 
@@ -493,7 +555,7 @@ Sheet::Fold& Sheet::fold(int i) {
     if (i < 0 || i >= (int)folds.size()) throw std::out_of_range("Sheet: no fold " + std::to_string(i));
     return folds[(size_t)i];
 }
-void Sheet::invalidate() { layout_.reset(); treeRoot_ = -2; }
+void Sheet::invalidate() { layout_.reset(); treeRoot_ = -2; loopKey_.clear(); loopRad_.clear(); }
 
 std::shared_ptr<const SheetLayout> Sheet::layout() {
     if (!layout_) { layout_ = cachedLayout(*this); treeRoot_ = -2; }
@@ -538,6 +600,7 @@ void Sheet::ensureTree() {
     const size_t n = L->panels.size();
     parent_.assign(n, -1);
     parentFold_.assign(n, -1);
+    parentHinge_.assign(n, -1);
     childIsLeft_.assign(n, 0);
     order_.clear();
     std::vector<char> seen(n, 0);
@@ -552,6 +615,7 @@ void Sheet::ensureTree() {
             seen[(size_t)other] = 1;
             parent_[(size_t)other] = p;
             parentFold_[(size_t)other] = hg.fold;
+            parentHinge_[(size_t)other] = (int)h;
             childIsLeft_[(size_t)other] = other == hg.left;
             order_.push_back(other);
         }
@@ -563,15 +627,30 @@ int Sheet::panelFold(int panel) { ensureTree(); return parentFold_.at((size_t)pa
 
 float Sheet::hingeHeight(int i) {
     const float a = fold(i).angle;
+    if (layout()->cyclic) return 0.f;                   // thin hinges, so loops close exactly
     const float g = gap < 0 ? thickness : gap;
     return std::fabs(a) < 1e-6f ? 0.f : (a > 0 ? 1.f : -1.f) * (thickness + g) / 2;
 }
 
 namespace {
 // Every panel's transform at the current angles, in tree order.
+constexpr double kPi = 3.14159265358979323846;
+
+// The turn of a hinge: the child swings about the fold line (offset `h0` above the mid-plane) by `ang` radians.
+// S points from the fold line into the child; the axis is S x N, so a positive turn lifts S towards +N.
+Rig hingeTurn(const FoldGeom& f, bool childLeft, double ang, double h0) {
+    const double sgnSide = childLeft ? 1.0 : -1.0;
+    const double S[3] = { f.n.u * sgnSide, 0, f.n.v * sgnSide };
+    const double axis[3] = { -S[2], 0, S[0] };
+    const double pivot[3] = { f.a.u, h0, f.a.v };
+    return turnAbout(axis, pivot, ang);
+}
+
+// Every panel's transform at the current angles, in tree order. `loopRad` (a sheet with loops): the solved angle of every
+// hinge in radians, by hinge; the hinges are thin.
 std::vector<Rig> solveRigs(Sheet& s, const std::vector<int>& order, const std::vector<int>& parent,
-                           const std::vector<int>& parentFold, const std::vector<char>& childLeft,
-                           const SheetLayout& L) {
+                           const std::vector<int>& parentFold, const std::vector<int>& parentHinge, const std::vector<char>& childLeft,
+                           const SheetLayout& L, const std::vector<double>* loopRad = nullptr) {
     std::vector<Rig> rig(L.panels.size());
     const float g = s.gap < 0 ? s.thickness : s.gap;
     for (int p : order) {
@@ -583,14 +662,9 @@ std::vector<Rig> solveRigs(Sheet& s, const std::vector<int>& order, const std::v
         const int fi = parentFold[(size_t)p];
         const Sheet::Fold& fo = s.folds[(size_t)fi];
         const FoldGeom& f = L.folds[(size_t)fi];
-        const double ang = fo.angle * (3.14159265358979323846 / 180.0);
-        const double h0 = std::fabs(fo.angle) < 1e-6f ? 0.0 : (fo.angle > 0 ? 1 : -1) * (s.thickness + g) / 2.0;
-        // S points from the fold line into the child; the axis is S x N, so a positive turn lifts S towards +N.
-        const double sgnSide = childLeft[(size_t)p] ? 1.0 : -1.0;
-        const double S[3] = { f.n.u * sgnSide, 0, f.n.v * sgnSide };
-        const double axis[3] = { -S[2], 0, S[0] };
-        const double pivot[3] = { f.a.u, h0, f.a.v };
-        rig[(size_t)p] = mul(rig[(size_t)parent[(size_t)p]], turnAbout(axis, pivot, ang));
+        const double ang = loopRad ? (*loopRad)[(size_t)parentHinge[(size_t)p]] : fo.angle * (kPi / 180.0);
+        const double h0 = loopRad || std::fabs(fo.angle) < 1e-6f ? 0.0 : (fo.angle > 0 ? 1 : -1) * (s.thickness + g) / 2.0;
+        rig[(size_t)p] = mul(rig[(size_t)parent[(size_t)p]], hingeTurn(f, childLeft[(size_t)p] != 0, ang, h0));
         const float* gv = fo.give;
         if (gv[0] != 0 || gv[1] != 0 || gv[2] != 0 || gv[3] != 0 || gv[4] != 0 || gv[5] != 0) {   // the hinge gives: a small shift and turn of the child, in its flat frame
             Rig give;
@@ -602,12 +676,347 @@ std::vector<Rig> solveRigs(Sheet& s, const std::vector<int>& order, const std::v
     }
     return rig;
 }
+// ------------------------------------------------------------------ loops: rigid origami
+// The panels of a sheet with loops are posed by the hinge tree (a spanning tree of the hinge graph) with every hinge's angle
+// known; the hinges left out of the tree (chords) close the loops, and each demands that the panel it joins sits where the
+// tree puts it. The residual of a chord is the difference of the two rigid transforms of that panel (rotation entries and
+// translation / scale). Zero for every chord = every loop closed = the rotations about the creases of each vertex compose to
+// the identity.
+struct LoopCtx {
+    const SheetLayout* L = nullptr;
+    const std::vector<int>* order = nullptr;
+    const std::vector<int>* parent = nullptr;
+    const std::vector<int>* parentHinge = nullptr;
+    const std::vector<char>* childLeft = nullptr;
+    std::vector<int> chords;
+    double scale = 1;
+};
+
+std::vector<Rig> loopRigs(const LoopCtx& c, const std::vector<double>& rad) {
+    std::vector<Rig> rig(c.L->panels.size());
+    for (int p : *c.order) {
+        const int par = (*c.parent)[(size_t)p];
+        if (par < 0) continue;
+        const int h = (*c.parentHinge)[(size_t)p];
+        rig[(size_t)p] = mul(rig[(size_t)par], hingeTurn(c.L->folds[(size_t)c.L->hinges[(size_t)h].fold], (*c.childLeft)[(size_t)p] != 0, rad[(size_t)h], 0));
+    }
+    return rig;
+}
+
+void loopResidual(const LoopCtx& c, const std::vector<double>& rad, std::vector<double>& out) {
+    const std::vector<Rig> rig = loopRigs(c, rad);
+    out.clear();
+    for (int h : c.chords) {
+        const SheetLayout::Hinge& hg = c.L->hinges[(size_t)h];
+        const Rig via = mul(rig[(size_t)hg.left], hingeTurn(c.L->folds[(size_t)hg.fold], false, rad[(size_t)h], 0));
+        const Rig& want = rig[(size_t)hg.right];
+        for (int i = 0; i < 9; i++) out.push_back(via.m[i] - want.m[i]);
+        for (int i = 0; i < 3; i++) out.push_back((via.t[i] - want.t[i]) / c.scale);
+    }
+}
+
+double maxAbs(const std::vector<double>& v) { double m = 0; for (double x : v) m = std::max(m, std::fabs(x)); return m; }
+
+// Solves A x = b for a symmetric positive definite A (n x n, row-major) by Gaussian elimination with pivoting.
+bool solveLinear(std::vector<double> A, std::vector<double> b, size_t n, std::vector<double>& x) {
+    for (size_t i = 0; i < n; i++) {
+        size_t piv = i;
+        for (size_t r = i + 1; r < n; r++) if (std::fabs(A[r * n + i]) > std::fabs(A[piv * n + i])) piv = r;
+        if (std::fabs(A[piv * n + i]) < 1e-300) return false;
+        if (piv != i) { for (size_t k = 0; k < n; k++) std::swap(A[i * n + k], A[piv * n + k]); std::swap(b[i], b[piv]); }
+        for (size_t r = i + 1; r < n; r++) {
+            const double f = A[r * n + i] / A[i * n + i];
+            if (f == 0) continue;
+            for (size_t k = i; k < n; k++) A[r * n + k] -= f * A[i * n + k];
+            b[r] -= f * b[i];
+        }
+    }
+    x.assign(n, 0);
+    for (size_t i = n; i-- > 0;) {
+        double s = b[i];
+        for (size_t k = i + 1; k < n; k++) s -= A[i * n + k] * x[k];
+        x[i] = s / A[i * n + i];
+    }
+    return true;
+}
+
+// Damped Gauss-Newton (Levenberg-Marquardt) on the unknown hinge angles `x`, from the start `x`, until the residual is ~0.
+// Returns the largest residual entry reached.
+double loopSolve(const LoopCtx& c, std::vector<double> rad, const std::vector<int>& unk, std::vector<double>& x, int maxIter) {
+    const size_t n = unk.size();
+    std::vector<double> r, rn;
+    auto eval = [&](const std::vector<double>& xx, std::vector<double>& out) {
+        for (size_t i = 0; i < n; i++) rad[(size_t)unk[i]] = xx[i];
+        loopResidual(c, rad, out);
+    };
+    eval(x, r);
+    double cost = 0;
+    for (double v : r) cost += v * v;
+    double mu = 1e-6;
+    for (int it = 0; it < maxIter && n > 0; it++) {
+        if (maxAbs(r) < 1e-13) break;
+        const size_t m = r.size();
+        std::vector<double> J(m * n), plus, minus;
+        const double h = 1e-6;
+        for (size_t j = 0; j < n; j++) {
+            std::vector<double> xp = x, xm = x;
+            xp[j] += h; xm[j] -= h;
+            eval(xp, plus); eval(xm, minus);
+            for (size_t i = 0; i < m; i++) J[i * n + j] = (plus[i] - minus[i]) / (2 * h);
+        }
+        std::vector<double> A(n * n, 0), g(n, 0);
+        for (size_t i = 0; i < m; i++)
+            for (size_t a = 0; a < n; a++) {
+                const double ja = J[i * n + a];
+                if (ja == 0) continue;
+                g[a] -= ja * r[i];
+                for (size_t b = 0; b < n; b++) A[a * n + b] += ja * J[i * n + b];
+            }
+        bool accepted = false;
+        for (int tries = 0; tries < 14 && !accepted; tries++) {
+            std::vector<double> Ad = A, dx;
+            for (size_t a = 0; a < n; a++) Ad[a * n + a] += mu;
+            if (!solveLinear(Ad, g, n, dx)) { mu *= 10; continue; }
+            std::vector<double> xn = x;
+            for (size_t a = 0; a < n; a++) xn[a] += dx[a];
+            eval(xn, rn);
+            double cn = 0;
+            for (double v : rn) cn += v * v;
+            if (cn < cost) { x = xn; r = rn; cost = cn; mu = std::max(mu * 0.2, 1e-14); accepted = true; }
+            else mu *= 10;
+        }
+        if (!accepted) break;
+    }
+    return maxAbs(r);
+}
+
 }  // namespace
+
+const std::vector<double>* Sheet::loopAngles() {
+    const auto L = layout();
+    if (!L->cyclic) return nullptr;
+    ensureTree();
+    const int H = (int)L->hinges.size();
+    std::vector<char> driven((size_t)H, 0), isDrive(folds.size(), 0);
+    if (drive.empty()) fail("this crease pattern has loops: name the folds you drive in Sheet::drive (one per degree of freedom); the other creases on loops are solved");
+    for (int f : drive) {
+        if (f < 0 || f >= (int)folds.size()) fail(fmt("drive names fold %g, which does not exist", f));
+        isDrive[(size_t)f] = 1;
+    }
+    std::vector<double> key;
+    for (int f : drive) key.push_back(folds[(size_t)f].angle);
+    key.push_back((double)drive.size());
+    if (!loopRad_.empty() && loopKey_ == key && loopRad_.size() == (size_t)H) return &loopRad_;
+
+    std::vector<double> base((size_t)H, 0), sigma((size_t)H, 1);
+    std::vector<int> unk;
+    double dmax = 0;
+    for (int h = 0; h < H; h++) {
+        const int f = L->hinges[(size_t)h].fold;
+        base[(size_t)h] = folds[(size_t)f].angle * (kPi / 180.0);
+        driven[(size_t)h] = isDrive[(size_t)f];
+        if (L->loopHinge[(size_t)h] && !driven[(size_t)h]) {
+            const Crease cr = folds[(size_t)f].crease;
+            if (cr != Crease::Valley && cr != Crease::Mountain)
+                fail(fmt("fold %g lies on a loop and is not driven: give it a mountain or valley assignment (Fold::crease = Valley or Mountain) so the solve starts on the right branch", f));
+            sigma[(size_t)h] = cr == Crease::Valley ? 1 : -1;
+            unk.push_back(h);
+        } else if (driven[(size_t)h]) dmax = std::max(dmax, std::fabs(base[(size_t)h]));
+    }
+    LoopCtx c;
+    c.L = L.get(); c.order = &order_; c.parent = &parent_; c.parentHinge = &parentHinge_; c.childLeft = &childIsLeft_;
+    std::vector<char> inTree((size_t)H, 0);
+    for (int p : order_) if (parentHinge_[(size_t)p] >= 0) inTree[(size_t)parentHinge_[(size_t)p]] = 1;
+    for (int h = 0; h < H; h++) if (!inTree[(size_t)h]) c.chords.push_back(h);
+    c.scale = std::max({ L->u1 - L->u0, L->v1 - L->v0, 1e-6 });
+
+    (void)dmax;
+    std::vector<double> rad = base;
+    std::vector<double> x(unk.size(), 0);
+    double err = 0;
+    bool moved = false;
+    // Drivers with the same stage number move together; stages follow one after the other (default: all in stage 0). Each stage goes
+    // from 0 to its angles in steps of about 3 degrees while the earlier stages stay where they are: a path from the flat sheet that
+    // depends on the driving angles alone. (Two stages: first fold in half, then fold the doubled sheet.)
+    auto stageOf = [&](int f) { for (size_t i = 0; i < drive.size(); i++) if (drive[i] == f) return i < driveStage.size() ? driveStage[i] : 0; return 0; };
+    std::vector<int> stages;
+    for (int f : drive) { const int s = stageOf(f); if (std::find(stages.begin(), stages.end(), s) == stages.end()) stages.push_back(s); }
+    std::sort(stages.begin(), stages.end());
+    for (int stage : stages) {
+        double target = 0;
+        for (int h = 0; h < H; h++) if (driven[(size_t)h] && L->loopHinge[(size_t)h] && stageOf(L->hinges[(size_t)h].fold) == stage) target = std::max(target, std::fabs(base[(size_t)h]));
+        if (target < 1e-9) continue;
+        moved = true;
+        const int steps = std::max(1, (int)std::ceil(target * 180 / kPi / 3.0));
+        for (int k = 1; k <= steps; k++) {
+            const double lam = (double)k / steps;
+            std::vector<double> at = base;
+            for (int h = 0; h < H; h++) {
+                if (!driven[(size_t)h] || !L->loopHinge[(size_t)h]) continue;
+                const int s = stageOf(L->hinges[(size_t)h].fold);
+                at[(size_t)h] = s < stage ? base[(size_t)h] : s == stage ? base[(size_t)h] * lam : 0.0;
+            }
+            if (k == 1) {                                 // a bifurcation (the flat sheet, a flat fold): choose the branch of the M/V assignment
+                // Flat is where several branches meet, so the first step must start on the one the assignment names: every crease at rest
+                // moves with its assigned sign (valley +, mountain -). The seeds are deterministic (a fixed hash of the attempt and the
+                // crease), tried in turn; the first that closes with every kicked crease clear of zero and on its sign wins.
+                std::vector<double> x0 = x;
+                std::vector<size_t> rest;
+                for (size_t i = 0; i < unk.size(); i++) if (std::fabs(x0[i]) < 1e-6) rest.push_back(i);
+                bool good = false, haveWeak = false;
+                std::vector<double> bestX = x, weakX = x;
+                double bestErr = 1e9;
+                for (int attempt = 0; attempt < 48 && !good; attempt++) {
+                    std::vector<double> xs = x0;
+                    for (size_t i : rest) {
+                        uint64_t z = (uint64_t)(attempt + 1) * 0x9E3779B97F4A7C15ull + (uint64_t)(i + 1) * 0xBF58476D1CE4E5B9ull;
+                        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull; z = (z ^ (z >> 27)) * 0x94D049BB133111EBull; z ^= z >> 31;
+                        const double m = attempt == 0 ? 1.0 : 0.15 + 1.85 * ((double)(z >> 11) / 9007199254740992.0);
+                        xs[i] = sigma[(size_t)unk[i]] * lam * target * m;
+                    }
+                    const double e = loopSolve(c, at, unk, xs, 60);
+                    bool strict = true, weak = true;                 // strict: every kicked crease moved on its sign; weak: none went the wrong way (one may stay flat, as line 2 does while line 1 folds)
+                    for (size_t i : rest) {
+                        const double v = xs[i] * sigma[(size_t)unk[i]];
+                        if (v < 1e-4) strict = false;
+                        if (v < -1e-4) weak = false;
+                    }
+                    if (e < 1e-10 && strict) { x = xs; err = e; good = true; }
+                    else {
+                        if (e < 1e-10 && weak && !haveWeak) { haveWeak = true; weakX = xs; }
+                        if (e < bestErr) { bestErr = e; bestX = xs; }
+                    }
+                }
+                if (!good && haveWeak) { x = weakX; err = loopSolve(c, at, unk, x, k == steps ? 200 : 60); good = true; }
+                if (!good) {
+                    int bad = -1;
+                    for (size_t i : rest) if (bestX[i] * sigma[(size_t)unk[i]] < 1e-4) { bad = L->hinges[(size_t)unk[i]].fold; break; }
+                    if (bad >= 0 && bestErr < 1e-10)
+                        fail(fmt("the mountain/valley assignment does not match any way this pattern folds from flat: fold %g would have to turn the other way (or stay flat); a rigid pattern folds along one branch, so swap valley and mountain on the creases round the vertex (Maekawa: valleys minus mountains is 2 or -2) or check which side the driving fold folds to", bad));
+                    x = bestX; err = loopSolve(c, at, unk, x, k == steps ? 200 : 60);
+                }
+                else if (k == steps) err = loopSolve(c, at, unk, x, 200);
+            } else
+            err = loopSolve(c, at, unk, x, k == steps ? 200 : 60);
+        }
+    }
+    if (!moved) {
+        std::vector<double> r;
+        loopResidual(c, rad, r);
+        err = maxAbs(r);
+    }
+    for (size_t i = 0; i < unk.size(); i++) rad[(size_t)unk[i]] = x[i];
+    if (err > 1e-8) {
+        std::vector<double> r;
+        loopResidual(c, rad, r);
+        size_t worst = 0;
+        for (size_t i = 0; i < r.size(); i++) if (std::fabs(r[i]) > std::fabs(r[worst])) worst = i;
+        const SheetLayout::Hinge& hg = L->hinges[(size_t)c.chords[worst / 12]];
+        fail(fmt("the crease pattern does not close at these driving angles: the loop through fold %g (panels %g and %g) is off by %g (a vertex that cannot fold rigidly that far, or the wrong number of driving folds: check `drive`, the mountain/valley assignment and that every interior vertex has four or more creases)",
+                 (double)hg.fold, (double)hg.left, (double)hg.right, err));
+    }
+    for (size_t i = 0; i < unk.size(); i++) {           // the angle as a turn within -180..180 (the same rotation as the solver's)
+        double deg = std::fmod(x[i] * (180.0 / kPi), 360.0);
+        if (deg > 180) deg -= 360; else if (deg < -180) deg += 360;
+        folds[(size_t)L->hinges[(size_t)unk[i]].fold].angle = (float)deg;
+    }
+    loopKey_ = key;
+    loopRad_ = rad;
+    return &loopRad_;
+}
+
+bool Sheet::hasLoops() { return layout()->cyclic; }
+int Sheet::hingeCount() { return (int)layout()->hinges.size(); }
+int Sheet::hingeFold(int h) { const auto L = layout(); if (h < 0 || h >= (int)L->hinges.size()) throw std::out_of_range("Sheet: no hinge " + std::to_string(h)); return L->hinges[(size_t)h].fold; }
+int Sheet::hingeLeft(int h) { const auto L = layout(); if (h < 0 || h >= (int)L->hinges.size()) throw std::out_of_range("Sheet: no hinge " + std::to_string(h)); return L->hinges[(size_t)h].left; }
+int Sheet::hingeRight(int h) { const auto L = layout(); if (h < 0 || h >= (int)L->hinges.size()) throw std::out_of_range("Sheet: no hinge " + std::to_string(h)); return L->hinges[(size_t)h].right; }
+bool Sheet::hingeOnLoop(int h) { const auto L = layout(); if (h < 0 || h >= (int)L->hinges.size()) throw std::out_of_range("Sheet: no hinge " + std::to_string(h)); return L->loopHinge[(size_t)h] != 0; }
+
+float Sheet::closureError() {
+    const auto L = layout();
+    const std::vector<double>* rad = loopAngles();
+    if (!rad) return 0;
+    LoopCtx c;
+    c.L = L.get(); c.order = &order_; c.parent = &parent_; c.parentHinge = &parentHinge_; c.childLeft = &childIsLeft_;
+    std::vector<char> inTree(L->hinges.size(), 0);
+    for (int p : order_) if (parentHinge_[(size_t)p] >= 0) inTree[(size_t)parentHinge_[(size_t)p]] = 1;
+    const std::vector<Rig> rig = loopRigs(c, *rad);
+    double worst = 0;
+    for (size_t h = 0; h < L->hinges.size(); h++) {
+        if (inTree[h]) continue;
+        const SheetLayout::Hinge& hg = L->hinges[h];
+        const Rig via = mul(rig[(size_t)hg.left], hingeTurn(L->folds[(size_t)hg.fold], false, (*rad)[h], 0));
+        for (const Tri& t : L->panels[(size_t)hg.right])
+            for (const P2& p : t) {
+                const double in[3] = { p.u, 0, p.v };
+                double a[3], b[3];
+                via.apply(in, a);
+                rig[(size_t)hg.right].apply(in, b);
+                worst = std::max(worst, std::hypot(std::hypot(a[0] - b[0], a[1] - b[1]), a[2] - b[2]));
+            }
+    }
+    return (float)worst;
+}
+
+int Sheet::splitAtVertices() {
+    std::vector<P2> outer;
+    for (Vector2 p : outline) outer.push_back(toP2(p));
+    std::vector<std::vector<P2>> holeP;
+    for (const auto& h : holes) { std::vector<P2> q; for (Vector2 p : h) q.push_back(toP2(p)); holeP.push_back(std::move(q)); }
+    auto insideSheet = [&](P2 p) {
+        if (outer.size() < 3 || !inPoly(p, outer)) return false;
+        for (const auto& h : holeP) if (h.size() >= 3 && inPoly(p, h)) return false;
+        return true;
+    };
+    std::vector<Fold> out;
+    for (size_t i = 0; i < folds.size(); i++) {
+        const Fold& f = folds[i];
+        const P2 a = toP2(f.a);
+        const double du = (double)f.b.x - f.a.x, dv = (double)f.b.y - f.a.y, len = std::hypot(du, dv);
+        std::vector<double> cuts;
+        if (len > 0) {
+            const P2 dir{ du / len, dv / len };
+            for (size_t j = 0; j < folds.size(); j++) {
+                if (j == i) continue;
+                const P2 c = toP2(folds[j].a);
+                const double eu = (double)folds[j].b.x - folds[j].a.x, ev = (double)folds[j].b.y - folds[j].a.y, el = std::hypot(eu, ev);
+                if (el <= 0) continue;
+                const double den = dir.u * ev - dir.v * eu;
+                if (std::fabs(den) < 1e-12 * el) continue;                          // parallel
+                const double wu = c.u - a.u, wv = c.v - a.v;
+                const double s = (wu * ev - wv * eu) / den, t = (wu * dir.v - wv * dir.u) / den;   // a + dir s = c + e t
+                const double tm = t * el;
+                const double tol = 1e-7 * std::max(1.0, len);
+                if (tm < -tol || tm > el + tol || s <= tol || s >= len - tol) continue;
+                if (!insideSheet({ a.u + dir.u * s, a.v + dir.v * s })) continue;
+                cuts.push_back(s);
+            }
+            std::sort(cuts.begin(), cuts.end());
+            std::vector<double> merged;
+            for (double s : cuts) if (merged.empty() || s - merged.back() > 1e-7 * std::max(1.0, len)) merged.push_back(s);
+            cuts = merged;
+        }
+        double from = 0;
+        for (size_t k = 0; k <= cuts.size(); k++) {
+            const double to = k < cuts.size() ? cuts[k] : len;
+            Fold piece = f;
+            if (k > 0) piece.a = { (float)(a.u + (du / len) * from), (float)(a.v + (dv / len) * from) };
+            if (k < cuts.size()) piece.b = { (float)(a.u + (du / len) * to), (float)(a.v + (dv / len) * to) };
+            out.push_back(piece);
+            from = to;
+        }
+    }
+    const int added = (int)out.size() - (int)folds.size();
+    folds = std::move(out);
+    invalidate();
+    return added;
+}
 
 std::vector<Matrix> Sheet::panelMatrices() {
     ensureTree();
     const auto L = layout();
-    const auto rigs = solveRigs(*this, order_, parent_, parentFold_, childIsLeft_, *L);
+    const std::vector<double>* rad = loopAngles();
+    const auto rigs = solveRigs(*this, order_, parent_, parentFold_, parentHinge_, childIsLeft_, *L, rad);
     std::vector<Matrix> out;
     for (const Rig& r : rigs) out.push_back(toMatrix(r));
     return out;
@@ -718,8 +1127,13 @@ Vector3 Sheet::foldPoint(int i, float s, bool fromChild) {
     const Fold& fo = fold(i);
     int child = -1;
     for (int p = 0; p < (int)parent_.size() && child < 0; p++) if (parentFold_[(size_t)p] == i) child = p;
-    if (child < 0) throw std::invalid_argument("Sheet: fold " + std::to_string(i) + " hinges no panel");
     const Vector2 uv{ fo.a.x + (fo.b.x - fo.a.x) * s, fo.a.y + (fo.b.y - fo.a.y) * s };
+    if (child < 0) {                                    // a fold that closes a loop: the panels of its first hinge
+        const auto L = layout();
+        for (const SheetLayout::Hinge& hg : L->hinges)
+            if (hg.fold == i) return point(fromChild ? hg.right : hg.left, uv, hingeHeight(i));
+        throw std::invalid_argument("Sheet: fold " + std::to_string(i) + " hinges no panel");
+    }
     return point(fromChild ? child : parent_[(size_t)child], uv, hingeHeight(i));
 }
 
