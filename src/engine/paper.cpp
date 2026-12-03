@@ -200,15 +200,28 @@ std::vector<Tri> splitByFold(const std::vector<Tri>& tris, const FoldGeom& f, in
         }
         if (chord.size() != 2) fail(fmt("fold %g could not be intersected with the sheet", index));
         const double s0 = f.along(chord[0]), s1 = f.along(chord[1]);
+        // A chord that only touches the segment's end (it starts at the fold's end and runs on beyond it, as where a fold ends on
+        // a vertex whose neighbour face lies across its straight continuation) is not crossed by the fold: leave the triangle whole.
+        if (std::min(std::max(s0, s1), f.len) - std::max(std::min(s0, s1), 0.0) <= tol) {
+            bool atVertex = false;                                    // the touching end must be a corner of the triangle, not a point on its edge
+            for (const P2& c : chord) {
+                const double sc = f.along(c);
+                if (std::fabs(sc) > tol && std::fabs(sc - f.len) > tol) continue;
+                for (int i = 0; i < 3; i++) atVertex |= std::hypot(c.u - t[(size_t)i].u, c.v - t[(size_t)i].v) <= 4 * tol;
+            }
+            if (atVertex || (s0 < -tol && s1 < -tol) || (s0 > f.len + tol && s1 > f.len + tol)) { out.push_back(t); continue; }
+        }
         const bool in0 = s0 >= -tol && s0 <= f.len + tol, in1 = s1 >= -tol && s1 <= f.len + tol;
         if (!in0 && !in1) {
-            if ((s0 < -tol && s1 > f.len + tol) || (s1 < -tol && s0 > f.len + tol))
+            if ((s0 < -tol && s1 > f.len + tol) || (s1 < -tol && s0 > f.len + tol)) {
                 fail(fmt("fold %g ends inside the sheet (a fold line must run from edge to edge: the outline, a hole or a cut)", index));
+            }
             out.push_back(t);
             continue;
         }
-        if (in0 != in1)
+        if (in0 != in1) {
             fail(fmt("fold %g ends inside the sheet (a fold line must run from edge to edge: the outline, a hole or a cut)", index));
+        }
         std::vector<P2> up, down;
         for (int i = 0; i < 3; i++) {
             const int j = (i + 1) % 3;
@@ -289,6 +302,34 @@ std::shared_ptr<const SheetLayout> buildLayout(const Sheet& s) {
     if (std::fabs(sum - want) > 1e-6 * polyArea(outer) + 1e-12)
         fail("the outline cannot be triangulated (does it cross itself, or do holes and cuts overlap each other or leave the outline?)");
 
+    {   // No triangle edge may run through another vertex of the outline or a hole (ear clipping drops flat vertices): a hinge
+        // along such an edge would run past its fold. Split the triangles there.
+        std::vector<P2> pts = outer;
+        for (const auto& h : holes) pts.insert(pts.end(), h.begin(), h.end());
+        size_t splits = 0;
+        for (size_t i = 0; i < tris.size() && splits < 100000;) {
+            bool split = false;
+            for (int e = 0; e < 3 && !split; e++) {
+                const P2 a = tris[i][(size_t)e], b = tris[i][(size_t)((e + 1) % 3)], c = tris[i][(size_t)((e + 2) % 3)];
+                for (const P2& p : pts) {
+                    if (!onSegment(p, a, b, eps)) continue;
+                    const double dc = std::hypot(p.u - c.u, p.v - c.v);
+                    if (dc <= eps * 4) {                        // the third corner itself lies on the edge: a sliver without area, drop it (its neighbours then meet along a-p and p-b)
+                        tris.erase(tris.begin() + (long)i);
+                        split = true;
+                        splits++;
+                        break;
+                    }
+                    tris[i] = { a, p, c };
+                    tris.push_back({ p, b, c });
+                    split = true;
+                    splits++;
+                    break;
+                }
+            }
+            if (!split) i++;
+        }
+    }
     for (size_t i = 0; i < s.folds.size(); i++) {
         const Sheet::Fold& fo = s.folds[i];
         FoldGeom f;

@@ -351,6 +351,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   closing on top of the fixed one, with glued parts whose poses are solved in closed form from the open angle: a v-fold,
   a parallel-fold box, a floating layer, a pull tab (slider-crank), and a v-fold on a box. Every page and piece is a
   paper `Sheet`; impossible pieces are refused with a reason. `examples/scripts/popup_card.as` opens and closes one.
+* Papercraft models (`g3d::unfold`, `g3d::PaperNet`, `docs/papercraft.md`): a low-poly mesh unfolds into a printed net with one
+  glue tab per cut edge (planar faces merged, overlaps split into more pieces, pieces packed), lies on a desk and folds up into the
+  solid from one number, `assemble`, within 0.1 mm of the mesh; plus a papercraft look (flat facets, inked seams, imperfection from
+  a seed) for any mesh. `examples/scripts/papercraft_model.as` folds a fox up and turns it.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,

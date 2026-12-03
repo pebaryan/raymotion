@@ -249,6 +249,132 @@ nothing through pages; pull tab against the closed form; refusals; a render at 9
 
 ### What is not here yet
 
-Unfolding a mesh into a net (P4). **P1 limit:** the creases must form a tree, so a crease pattern with a cycle is refused (fold in half, then in
+**P1 limit:** the creases must form a tree, so a crease pattern with a cycle is refused (fold in half, then in
 half again; origami vertices). Consistent cycles are planned (the origami crane prefab in P5 needs them). An accordion of parallel folds gives
 the same quarter-size stack.
+
+## Papercraft models
+
+`unfold(mesh, options)` turns a closed (or open) low-poly mesh into a printed paper **net**, and the net folds back up into the
+solid from one number, `net->assemble` (0 = pieces lying flat on the desk, 1 = the model). Header `rmtn/papercraft.hpp`, source
+`src/engine/papercraft.cpp`. The unfolding is a plain CPU job (no GL); the pieces are P1 `Sheet`s, so everything in "Folding sheets"
+(thickness, hinges, print, paper look) applies to them.
+
+```cpp
+auto mesh = g3d::PaperMesh::fox();                          // or fromMesh(raylibMesh), box, prism, icosphere, lExtrusion, house, rocket
+g3d::UnfoldOptions o; o.stagger = 0.5f;                     // deepest folds first
+auto net = g3d::unfold(mesh, o);                            // cached: the same mesh and options give a copy of the same net
+net->up = [](int t, g3d::PaperNet& n) { n.assemble = smooth(t / 180.0f); };
+g3d::addPaperNet(*scene, net);                              // a group: one Sheet object per piece, posed every frame
+g3d::addPapercraftMesh(*scene, mesh, look);                 // the paper look on a mesh, no unfolding (below)
+```
+
+### What unfolding does
+
+1. **Weld** vertices by position, drop degenerate triangles, make the windings consistent (outward is counter-clockwise, decided by
+   the signed volume). A non-manifold edge (three or more triangles) is refused; an open mesh is accepted and its free edges stay
+   edges (no seam, no tab).
+2. **Merge planar faces.** Neighbouring triangles whose planes differ by less than `coplanarDegrees` (default 1) become one polygon
+   face, so a cube has 6 panels, not 12, and the non-convex L cap is one face of four triangles. A group whose outline is not one
+   simple loop falls back to single triangles.
+3. **Seams.** Faces meet along seams (a maximal straight run of mesh edges between the same two faces) with a fold angle = 180 -
+   dihedral, **mountain (negative) where the model is convex** seen from outside (so the print is the model's outside), valley where it
+   is concave.
+4. **Spanning tree.** A Kruskal tree keeps seams that are flat and short (weight 0.7 x flatness + 0.3 x shortness) and cuts sharp
+   or long ones, so a flat region stays in one piece. It is deterministic (ties break by index). The kept seams are the folds.
+5. **Lay flat.** The tree is laid across its seams, starting at the face whose normal is nearest `rootUp`. A face is tested against the
+   faces already laid in its piece (shrunk triangle-against-triangle overlap, plus a corner touching a corner or an edge, so an outline
+   can never pinch); if it clashes it **starts a new piece** and its seam becomes a cut. This catches overlaps robustly down to touching.
+6. **Tabs.** Every cut seam gets exactly one trapezoid glue tab (`tabWidth`, default 12 mm deep) on one of its two faces. The
+   placer tries widths from 100 % down to 10 % and slants from shallow to steep, on either side, and keeps the first that stays clear
+   of every face and earlier tab of its piece (0.1 mm or a twentieth of its depth). If nothing fits it uses the smallest. The tab folds
+   to lie on the **inside** of the neighbouring face, pushed a paper thickness behind it.
+7. **Pieces and packing.** Each piece's outline is chained from the faces' and tabs' boundary edges into one simple loop (an
+   outline that touches itself is refused, and cannot happen since the overlap test cuts those apart); folds are the tree seams and the
+   tab folds. Pieces are packed on shelves in rows no wider than `deskWidth` (0 = about square), `pieceGap` apart, centred on the origin.
+
+The fox is 57 faces from 102 triangles in 10 pieces with 61 tabs; the house is 13 faces in 2 pieces; the cube is one cross-and-flaps
+piece with 7 tabs.
+
+### Folding up
+
+Each fold's angle is `full angle x p`, with `p = assemble` for every fold, or, when `stagger` is above 0 (up to 0.9), a smoothed
+window per fold so the deepest folds close first and their parents after. A piece is carried from the desk to its place on the model by
+a rotation about its own origin that is also a function of `assemble` (an axis-angle scaled by the same number), so the root face of
+every piece sits **exactly at its model pose when assemble is 1**. With `floorAtZero` (default) each piece is lifted just enough that
+no panel's mid-plane goes below y = 0 on the way, so pieces do not sink into the desk. Everything is a pure function of `assemble`;
+nothing accumulates between frames.
+
+### Print
+
+The net is printed from the mesh: a **texture and UVs**, **vertex colours**, **flat per-triangle colours** (`triColor`), a **shader**
+`Color(p, n)` by position and outward normal (the house's windows, the rocket's stripes), or `baseColor`. The print is rasterised on the
+CPU into one image per piece and sits on the sheet's back, so the outside of the model is the printed side. Tabs are `tabColor`, the
+inside is `backColor`, the cut edge is `edgeColor`. The fold lines are drawn as dashed ink (`ink`) and fade out as the net folds up.
+
+### Queries
+
+`faces`, `seams`, `pieces`, `cutCount()`, `tabCount()`; `corner(face, k)` is where a face's corner is at the last `pose()`;
+`closingError()` is the largest disagreement between the places of one vertex over every face that shares it; `faceNormal(face)` is the
+outward normal at the last pose; `flatTriangles(face)` and `flatTab(seam)` are desk coordinates for overlap tests; `tabClosure(seam)`
+is how far apart a tab's seam ends are from the face glued to.
+
+### Thick paper
+
+With thickness 0 every assembled vertex lands within 0.1 mm of the mesh (the tests measure 0.0001 mm). Paper has thickness, so a net does not
+close exactly: each hinge sits (thickness + gap) / 2 off the mid-plane, and the panels either side of a **glued** seam are different
+chains of hinges. A net's sheets therefore use a **gap of 0.02 x thickness** (not the sheet default, one thickness), so a hinge is 0.51 t off
+the mid-plane instead of t; layers folded flat then rest 0.02 t apart, which does not z-fight because they are separate surfaces facing each
+other. At the sheet default the rocket's tab ends were 3.6 thicknesses off (1.08 mm at 0.3 mm paper): the tabs on its steep cone seams are
+glued to faces four hinges deep, and every hinge adds its offset. With the smaller gap, at 0.3 mm paper (0.5 mm paper gives the same
+thicknesses) over the cube, icosphere, hexprism, L, house, rocket and fox, the glued vertices meet within **0.59 to 1.24 paper
+thicknesses** (0.18 to 0.37 mm), not growing with the number of hinges on the path (the deepest chain is 8), and the tab ends are 0.03 to
+1.8 thicknesses from the face they glue to (0.55 mm at most, on the rocket; every other mesh is within 0.22 mm). The release limit is
+**2 thicknesses** for both.
+
+### Closed solids: the contact skirt and layer light are off
+
+A Sheet lying on the ground gets a **contact skirt** (`contactShadow`, a soft dark halo under it) and **`lightLayers`** (light passing
+through stacked sheets). On a closed model both would be wrong: the skirt belongs to the sheet's own y = 0 plane, and a solid would show
+it as a halo around itself where it stands; light through layers would brighten walls that are really opaque stacks. `addPaperNet`
+therefore sets `contactShadow = 0` and `lightLayers = false` on every piece's sheet. (Set them on `net->pieces[i].sheet` after
+`addPaperNet` if you want them on a flat net.)
+
+### The papercraft look
+
+`papercraftLook(mesh, look)` / `addPapercraftMesh(parent, mesh, look)` give any mesh the paper-model look without unfolding: **flat
+facets** (one flat normal per merged face), **visible seams** (ink ribbons along every face edge, `seamWidth` 1.2 mm varying +-35 %,
+`seamStrength`), optional **inner tabs** (`tabs`, small tabs lying just inside the surface; they show in the `gap`), and
+**deterministic imperfection** per `seed`: each face is offset along its normal (`jitter`), tilted (`tilt`, degrees) and bent along a
+diagonal (`bend`), all from a hash of (seed, face), never `rand()`. A `gap` pulls every face in towards its centre so the seams show
+the inside. The printed detail (a shader, texture or vertex colours) is sampled on sub-triangles of about 1.5 mm, so a door or window
+edge is crisp up close. The material is P2 paper (matte, fibre, light through it; `papercraftMaterial()`). The geometry is cached, so a
+script that rebuilds its scene each frame builds and uploads it once.
+
+### Limits and refusals
+
+`maxTriangles` (default 4000) is a hard limit: a larger mesh throws `std::invalid_argument` ("the limit is ..."), because the engine has
+no mesh simplifier, so reduce the mesh first. An empty mesh, a non-manifold edge and an outline that cannot be chained are refused with
+a message naming the cause. Unfolding a few thousand triangles takes well under a second and is cached (12 nets).
+
+### Script
+
+`g3d::paperModel(preset, scale)` makes a `PaperModel` handle (presets cube, box, prism, cylinder, icosphere, lshape, house, rocket,
+fox). Arbitrary meshes: `g3d::paperModelFile(file, scale)` loads any model file the scene can load (glTF/GLB, OBJ, ...), merges its meshes
+and takes each triangle's colour from its material's diffuse colour (draw callbacks only; the model must be low-poly, at most
+`maxTriangles`); `g3d::paperModelTriangles(xyz, scale)` takes the script's own triangles, nine numbers each, counter-clockwise seen from
+outside (the scripted geometry handles `g3d::box()` and friends keep their vertices on the GPU, so they cannot be unfolded: build the
+triangles in the script). `examples/scripts/papercraft_model.as` takes `{"file": "path/to/low-poly.obj"}` to unfold a file instead of the
+fox; the repository ships no low-poly model file, so the example has been tried on a 14-triangle OBJ hut (9 faces, 1 piece, 8 tabs).
+`Scene3D.addPaperNet(model)` adds the net posed from `model.setAssemble(x)`, `Scene3D.addPapercraftMesh(model, seed, seamStrength, gap,
+tabs)` adds the look. The example lays the fox out as a printed net on a desk, folds it up while the camera closes in, holds and turns it,
+with the papercraft house beside it. The keys are in `docs/scripting.md`.
+
+### Tests
+
+`tests/paper_tests.cpp` (`raymotion_paper_tests`): the assembled corners against the mesh at thickness 0 (cube, icosphere, hexprism,
+non-convex L, house, rocket, fox); no overlapping faces or tabs in the flat net, by every triangle pair; exactly one tab per cut seam with
+its base on the seam and no tab on a fold; 6 panels for a cube; byte-equal layout from two unfoldings; every face's outward normal agrees
+with the mesh at assemble 1 (dot > 0.99); purity in `assemble`; the thick-paper closing numbers above; refusals; and, with a GL window, the
+assembled cube from three views with no background pixel inside its silhouette, and the look's seams (ink 0 against 0.8).
+The clash detector is tested directly on flat triangles (overlap, one shared corner, a corner on an edge, a shared edge, apart), and the layout stage is run with `splitOverlaps = false` to count overlapping face pairs: 0 with the split on for every mesh, 12 on the rocket and 1 on the L when it is off.

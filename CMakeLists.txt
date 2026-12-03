@@ -77,6 +77,7 @@ add_library(rmtn_engine STATIC
   src/engine/paper.cpp
   src/engine/paper_look.cpp
   src/engine/popup.cpp
+  src/engine/papercraft.cpp
   src/engine/weather.cpp
   src/engine/waterbody.cpp
   src/engine/wake.cpp

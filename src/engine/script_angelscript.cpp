@@ -1,6 +1,7 @@
 #include "rmtn/script.hpp"
 #include "rmtn/paper.hpp"
 #include "rmtn/popup.hpp"
+#include "rmtn/papercraft.hpp"
 #include "rmtn/lens.hpp"
 #include "rmtn/weather_prefabs.hpp"
 #include "rmtn/anim.hpp"
@@ -1536,6 +1537,78 @@ struct ScriptPopupCard {
     float point(int part,int k,int panel,float u,float v,int axis){if(axis<0||axis>2)throw std::runtime_error("PopupCard.point axis must be 0, 1 or 2");finite(u,"point");finite(v,"point");return guard([&]{const Vector3 p=value->point(part,k,panel,{u,v});return axis==0?p.x:axis==1?p.y:p.z;});}
 };
 
+// Papercraft models (scripts): a PaperModel handle holds a mesh (a preset solid) and its unfolding options; Scene3D.addPaperNet unfolds it (cached)
+// and adds the net, posed from `assemble`; Scene3D.addPapercraftMesh adds the same solid as one mesh in the papercraft look. See docs/papercraft.md.
+struct ScriptPaperModel {
+    g3d::PaperMesh mesh; g3d::UnfoldOptions opt; float assemble=1; int refs=1; void addRef(){++refs;}
+    void release(){if(--refs==0)delete this;}
+    static void finite(float v,float lo,float hi,const char* what){if(!std::isfinite(v)||v<lo||v>hi)throw std::runtime_error(std::string("PaperModel ")+what+" must be within "+std::to_string(lo)+".."+std::to_string(hi));}
+    ScriptPaperModel()=default;
+    // Any model file the scene can load (glTF/GLB, OBJ, ...): every mesh is merged, each triangle takes its material's diffuse colour. Draw callbacks only.
+    static ScriptPaperModel* fromFile(const std::string& file,float scale){
+        auto& call=invocation();if(!call.drawing)throw std::runtime_error("paperModelFile is only available inside draw callbacks");
+        if(file.empty()||file.size()>512)throw std::runtime_error("paperModelFile needs a file name up to 512 characters");
+        finite(scale,0.001f,1000.0f,"scale");
+        auto* m=new ScriptPaperModel();
+        try{
+            auto asset=g3d::loadModel(file);Model& model=asset->model();
+            for(int i=0;i<model.meshCount;i++){
+                g3d::PaperMesh part=g3d::PaperMesh::fromMesh(model.meshes[i]);
+                Color c{236,230,214,255};const int mi=model.meshMaterial?model.meshMaterial[i]:-1;
+                if(mi>=0&&mi<model.materialCount&&model.materials[mi].maps)c=model.materials[mi].maps[MATERIAL_MAP_DIFFUSE].color;
+                const int base=(int)m->mesh.position.size();
+                m->mesh.position.insert(m->mesh.position.end(),part.position.begin(),part.position.end());
+                for(int ix:part.index)m->mesh.index.push_back(ix+base);
+                m->mesh.triColor.insert(m->mesh.triColor.end(),(size_t)part.triangleCount(),c);
+            }
+            if(m->mesh.position.empty())throw std::runtime_error("paperModelFile: the model has no triangles");
+            if(scale!=1.0f)m->mesh.scale(scale);
+        }catch(...){delete m;throw;}
+        return m;
+    }
+    // The script's own geometry: nine numbers per triangle (x y z, three corners, counter-clockwise seen from outside), up to 4000 triangles.
+    static ScriptPaperModel* fromTriangles(CScriptArray* xyz,float scale){
+        finite(scale,0.001f,1000.0f,"scale");
+        const auto v=scriptNumbers(xyz,36000);
+        if(v.empty()||v.size()%9)throw std::runtime_error("paperModelTriangles needs nine numbers per triangle");
+        auto* m=new ScriptPaperModel();
+        for(size_t i=0;i<v.size();i+=3){if(!std::isfinite(v[i])||!std::isfinite(v[i+1])||!std::isfinite(v[i+2])||std::fabs(v[i])>1e6||std::fabs(v[i+1])>1e6||std::fabs(v[i+2])>1e6){delete m;throw std::runtime_error("paperModelTriangles: vertices must be finite and within 1e6");}
+            m->mesh.position.push_back({(float)v[i],(float)v[i+1],(float)v[i+2]});m->mesh.index.push_back((int)(i/3));}
+        if(scale!=1.0f)m->mesh.scale(scale);
+        return m;
+    }
+    explicit ScriptPaperModel(const std::string& preset,float scale){
+        finite(scale,0.01f,100.0f,"scale");
+        if(preset=="cube")mesh=g3d::PaperMesh::box(0.1f,0.1f,0.1f);
+        else if(preset=="box")mesh=g3d::PaperMesh::box(0.16f,0.08f,0.1f);
+        else if(preset=="prism")mesh=g3d::PaperMesh::prism(6,0.05f,0.09f);
+        else if(preset=="cylinder")mesh=g3d::PaperMesh::prism(16,0.04f,0.1f);
+        else if(preset=="icosphere")mesh=g3d::PaperMesh::icosphere(0.06f,0);
+        else if(preset=="lshape")mesh=g3d::PaperMesh::lExtrusion(0.12f,0.06f);
+        else if(preset=="house")mesh=g3d::PaperMesh::house();
+        else if(preset=="rocket")mesh=g3d::PaperMesh::rocket();
+        else if(preset=="fox")mesh=g3d::PaperMesh::fox();
+        else throw std::runtime_error("PaperModel preset must be cube, box, prism, cylinder, icosphere, lshape, house, rocket or fox");
+        if(scale!=1.0f)mesh.scale(scale);
+    }
+    g3d::PaperNetPtr net(){try{return g3d::unfold(mesh,opt);}catch(const std::invalid_argument& e){throw std::runtime_error(e.what());}}
+    void setAssemble(float a){finite(a,0.0f,1.0f,"assemble");assemble=a;}
+    float getAssemble()const{return assemble;}
+    void setStagger(float s){finite(s,0.0f,0.9f,"stagger");opt.stagger=s;}
+    void setThickness(float t){finite(t,0.00001f,0.01f,"thickness");opt.thickness=t;}
+    void setTabWidth(float w){finite(w,0.002f,0.1f,"tab width");opt.tabWidth=w;}
+    void setPieceGap(float g){finite(g,0.0f,0.5f,"piece gap");opt.pieceGap=g;}
+    void setDeskWidth(float w){finite(w,0.0f,10.0f,"desk width");opt.deskWidth=w;}
+    void setColors(unsigned tab,unsigned back,unsigned edge){opt.tabColor=scriptUnpackColor(tab);opt.backColor=scriptUnpackColor(back);opt.edgeColor=scriptUnpackColor(edge);}
+    void setBaseColor(unsigned rgba){mesh.baseColor=scriptUnpackColor(rgba);}
+    void setFoldInk(bool on){opt.ink=on;}
+    int faceCount(){return (int)net()->faces.size();}
+    int pieceCount(){return (int)net()->pieces.size();}
+    int tabCount(){return net()->tabCount();}
+    int cutCount(){return net()->cutCount();}
+    // The glued corners' largest disagreement at assemble = 1, metres (0.0003 m paper: about 2-3 thicknesses).
+    float closingError(){auto n=net();n->pose(1.0f);return n->closingError();}
+};
 struct ScriptScene3D {
     std::shared_ptr<g3d::Scene> value=std::make_shared<g3d::Scene>(); int refs=1; void addRef(){
 ++refs; }
@@ -1548,6 +1621,10 @@ if(!g||!g->value)throw std::runtime_error("3D scene add needs geometry"); auto* 
 ); return o; }
     ScriptObject3D* addCharacter(const std::string& characterJson,int fps); ScriptObject3D* addSkinnedCharacter(const std::string& characterJson,ScriptRigSkin* skin,int fps);    ScriptObject3D* addGroup(){
 auto* o=new ScriptObject3D(); o->owner=value; o->value=value->add(); return o; }
+    ScriptObject3D* addPaperNet(ScriptPaperModel* model){
+if(!model)throw std::runtime_error("Scene3D.addPaperNet needs a valid PaperModel"); auto* o=new ScriptObject3D(); o->owner=value; try{auto n=model->net();n->assemble=model->assemble;o->value=g3d::addPaperNet(*value,n);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    ScriptObject3D* addPapercraftMesh(ScriptPaperModel* model,unsigned seed,float seamStrength,float gap,bool tabs){
+if(!model)throw std::runtime_error("Scene3D.addPapercraftMesh needs a valid PaperModel"); ScriptPaperModel::finite(seamStrength,0.0f,1.0f,"seam strength");ScriptPaperModel::finite(gap,0.0f,0.01f,"gap"); auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperLook look;look.seed=seed;look.seamStrength=seamStrength;look.gap=gap;look.tabs=tabs;look.thickness=model->opt.thickness;look.coplanarDegrees=model->opt.coplanarDegrees;o->value=g3d::addPapercraftMesh(*value,model->mesh,look);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
     ScriptObject3D* addSheet(ScriptSheet* sheet){
 if(!sheet||!sheet->value)throw std::runtime_error("Scene3D.addSheet needs a valid Sheet"); auto* o=new ScriptObject3D(); o->owner=value; try{o->value=g3d::addSheet(*value,sheet->value);}catch(const std::invalid_argument& e){delete o;throw std::runtime_error(e.what());} return o; }
     ScriptObject3D* addPopupCard(ScriptPopupCard* card){
@@ -7356,7 +7433,27 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("PopupCard","void setPrintRect(int part, int sheet, float u0, float v0, float u1, float v1)",asMETHOD(ScriptPopupCard,setPrintRect),asCALL_THISCALL));
         check(e->RegisterObjectMethod("PopupCard","float point(int part, int sheet, int panel, float u, float v, int axis)",asMETHOD(ScriptPopupCard,point),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPopupCard(PopupCard@ card)",asMETHOD(ScriptScene3D,addPopupCard),asCALL_THISCALL));
-        check(e->SetDefaultNamespace("g3d"));check(e->RegisterGlobalFunction("Sheet@ sheet()",asFUNCTION(+[](){return new ScriptSheet();}),asCALL_CDECL));check(e->RegisterGlobalFunction("PopupCard@ popupCard()",asFUNCTION(+[](){return new ScriptPopupCard();}),asCALL_CDECL));check(e->RegisterGlobalFunction("Scene3D@ scene()",asFUNCTION(scriptG3dScene),asCALL_CDECL));check(e->RegisterGlobalFunction("Material3D@ material()",asFUNCTION(scriptG3dMaterial),asCALL_CDECL));check(e->RegisterGlobalFunction("void lookRotation(float forwardX, float forwardY, float forwardZ, array<float> &out eulerXYZ, float upX = 0, float upY = 1, float upZ = 0)",asFUNCTION(scriptG3dLookRotation),asCALL_CDECL));check(e->RegisterGlobalFunction("void prefabKinds(const string &in type, array<string> &out kinds)",asFUNCTION(scriptG3dPrefabKinds),asCALL_CDECL));        check(e->RegisterGlobalFunction("Geometry3D@ box(float w = 1, float h = 1, float d = 1)",asFUNCTION(scriptGeometryBox),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ sphere(float radius = 1, int rings = 32, int slices = 48)",asFUNCTION(scriptGeometrySphere),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ plane(float w = 1, float d = 1, int resX = 1, int resZ = 1)",asFUNCTION(scriptGeometryPlane),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ cylinder(float radius = 0.5, float height = 1, int slices = 48)",asFUNCTION(scriptGeometryCylinder),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ cone(float radius = 0.5, float height = 1, int slices = 48)",asFUNCTION(scriptGeometryCone),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ torus(float radius, float tube, int radialSegments = 64, int sides = 24)",asFUNCTION(scriptGeometryTorus),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ knot(float radius, float tube, int tubularSegments = 256, int radialSegments = 24, int p = 2, int q = 3)",asFUNCTION(scriptGeometryKnot),asCALL_CDECL));        check(e->RegisterGlobalFunction("Geometry3D@ triangles(const string &in cacheKey, const array<float> &in xyz)",asFUNCTION(scriptGeometryTrianglesNoNormals),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ triangles(const string &in cacheKey, const array<float> &in xyz, const array<float> &in normals)",asFUNCTION(scriptGeometryTriangles),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ triangles(const string &in cacheKey, const array<float> &in xyz, const array<float> &in normals, const array<float> &in uv)",asFUNCTION(scriptGeometryTrianglesTextured),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ meshData(const string &in cacheKey, const array<float> &in xyz, const array<float> &in normals, const array<float> &in uv, const array<float> &in uv2, const array<float> &in tangents, const array<uint> &in colorsRgba, int boneCount, const array<uint> &in boneIndices, const array<float> &in boneWeights, const array<uint> &in indices)",asFUNCTION(scriptGeometryMeshData),asCALL_CDECL));        check(e->RegisterGlobalFunction("void draw(const string &in sceneJson, int frame, float x, float y, float w, float h)", asFUNCTION(invoke<Scene3DDraw>), asCALL_GENERIC));        check(e->RegisterGlobalFunction("string thunderCues(const string &in sceneJson, int frames, float fps)", asFUNCTION(scriptThunderCues), asCALL_CDECL));        check(e->RegisterGlobalFunction("float surfaceHeight(const string &in sceneJson, float x, float z, double seconds)", asFUNCTION(scriptSurfaceHeight), asCALL_CDECL));        check(e->RegisterGlobalFunction("string groundState(const string &in sceneJson, double seconds)", asFUNCTION(scriptGroundState), asCALL_CDECL));        check(e->RegisterGlobalFunction("void geometryData(const string &in geometryJson, array<float> &inout xyzVertices, array<float> &inout xyzNormals)",asFUNCTION(invoke<G3DGeometryData>),asCALL_GENERIC));        check(e->SetDefaultNamespace("d3"));
+        check(e->RegisterObjectType("PaperModel",0,asOBJ_REF));
+        check(e->RegisterObjectBehaviour("PaperModel",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptPaperModel,addRef),asCALL_THISCALL));
+        check(e->RegisterObjectBehaviour("PaperModel",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptPaperModel,release),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setAssemble(float amount)",asMETHOD(ScriptPaperModel,setAssemble),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","float assemble() const",asMETHOD(ScriptPaperModel,getAssemble),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setStagger(float stagger)",asMETHOD(ScriptPaperModel,setStagger),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setThickness(float metres)",asMETHOD(ScriptPaperModel,setThickness),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setTabWidth(float metres)",asMETHOD(ScriptPaperModel,setTabWidth),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setPieceGap(float metres)",asMETHOD(ScriptPaperModel,setPieceGap),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setDeskWidth(float metres)",asMETHOD(ScriptPaperModel,setDeskWidth),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setColors(uint tabRgba, uint insideRgba, uint cutEdgeRgba)",asMETHOD(ScriptPaperModel,setColors),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setBaseColor(uint rgba)",asMETHOD(ScriptPaperModel,setBaseColor),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","void setFoldInk(bool on)",asMETHOD(ScriptPaperModel,setFoldInk),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","int faceCount()",asMETHOD(ScriptPaperModel,faceCount),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","int pieceCount()",asMETHOD(ScriptPaperModel,pieceCount),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","int tabCount()",asMETHOD(ScriptPaperModel,tabCount),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","int cutCount()",asMETHOD(ScriptPaperModel,cutCount),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("PaperModel","float closingError()",asMETHOD(ScriptPaperModel,closingError),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperNet(PaperModel@ model)",asMETHOD(ScriptScene3D,addPaperNet),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addPapercraftMesh(PaperModel@ model, uint seed, float seamStrength, float gap, bool tabs)",asMETHOD(ScriptScene3D,addPapercraftMesh),asCALL_THISCALL));
+        check(e->SetDefaultNamespace("g3d"));check(e->RegisterGlobalFunction("Sheet@ sheet()",asFUNCTION(+[](){return new ScriptSheet();}),asCALL_CDECL));check(e->RegisterGlobalFunction("PopupCard@ popupCard()",asFUNCTION(+[](){return new ScriptPopupCard();}),asCALL_CDECL));check(e->RegisterGlobalFunction("PaperModel@ paperModel(const string &in preset, float scale = 1)",asFUNCTION(+[](const std::string& p,float s){return new ScriptPaperModel(p,s);}),asCALL_CDECL));check(e->RegisterGlobalFunction("PaperModel@ paperModelFile(const string &in file, float scale = 1)",asFUNCTION(+[](const std::string& f,float s){return ScriptPaperModel::fromFile(f,s);}),asCALL_CDECL));check(e->RegisterGlobalFunction("PaperModel@ paperModelTriangles(const array<float> &in xyz, float scale = 1)",asFUNCTION(+[](CScriptArray* a,float s){return ScriptPaperModel::fromTriangles(a,s);}),asCALL_CDECL));check(e->RegisterGlobalFunction("Scene3D@ scene()",asFUNCTION(scriptG3dScene),asCALL_CDECL));check(e->RegisterGlobalFunction("Material3D@ material()",asFUNCTION(scriptG3dMaterial),asCALL_CDECL));check(e->RegisterGlobalFunction("void lookRotation(float forwardX, float forwardY, float forwardZ, array<float> &out eulerXYZ, float upX = 0, float upY = 1, float upZ = 0)",asFUNCTION(scriptG3dLookRotation),asCALL_CDECL));check(e->RegisterGlobalFunction("void prefabKinds(const string &in type, array<string> &out kinds)",asFUNCTION(scriptG3dPrefabKinds),asCALL_CDECL));        check(e->RegisterGlobalFunction("Geometry3D@ box(float w = 1, float h = 1, float d = 1)",asFUNCTION(scriptGeometryBox),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ sphere(float radius = 1, int rings = 32, int slices = 48)",asFUNCTION(scriptGeometrySphere),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ plane(float w = 1, float d = 1, int resX = 1, int resZ = 1)",asFUNCTION(scriptGeometryPlane),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ cylinder(float radius = 0.5, float height = 1, int slices = 48)",asFUNCTION(scriptGeometryCylinder),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ cone(float radius = 0.5, float height = 1, int slices = 48)",asFUNCTION(scriptGeometryCone),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ torus(float radius, float tube, int radialSegments = 64, int sides = 24)",asFUNCTION(scriptGeometryTorus),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ knot(float radius, float tube, int tubularSegments = 256, int radialSegments = 24, int p = 2, int q = 3)",asFUNCTION(scriptGeometryKnot),asCALL_CDECL));        check(e->RegisterGlobalFunction("Geometry3D@ triangles(const string &in cacheKey, const array<float> &in xyz)",asFUNCTION(scriptGeometryTrianglesNoNormals),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ triangles(const string &in cacheKey, const array<float> &in xyz, const array<float> &in normals)",asFUNCTION(scriptGeometryTriangles),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ triangles(const string &in cacheKey, const array<float> &in xyz, const array<float> &in normals, const array<float> &in uv)",asFUNCTION(scriptGeometryTrianglesTextured),asCALL_CDECL));check(e->RegisterGlobalFunction("Geometry3D@ meshData(const string &in cacheKey, const array<float> &in xyz, const array<float> &in normals, const array<float> &in uv, const array<float> &in uv2, const array<float> &in tangents, const array<uint> &in colorsRgba, int boneCount, const array<uint> &in boneIndices, const array<float> &in boneWeights, const array<uint> &in indices)",asFUNCTION(scriptGeometryMeshData),asCALL_CDECL));        check(e->RegisterGlobalFunction("void draw(const string &in sceneJson, int frame, float x, float y, float w, float h)", asFUNCTION(invoke<Scene3DDraw>), asCALL_GENERIC));        check(e->RegisterGlobalFunction("string thunderCues(const string &in sceneJson, int frames, float fps)", asFUNCTION(scriptThunderCues), asCALL_CDECL));        check(e->RegisterGlobalFunction("float surfaceHeight(const string &in sceneJson, float x, float z, double seconds)", asFUNCTION(scriptSurfaceHeight), asCALL_CDECL));        check(e->RegisterGlobalFunction("string groundState(const string &in sceneJson, double seconds)", asFUNCTION(scriptGroundState), asCALL_CDECL));        check(e->RegisterGlobalFunction("void geometryData(const string &in geometryJson, array<float> &inout xyzVertices, array<float> &inout xyzNormals)",asFUNCTION(invoke<G3DGeometryData>),asCALL_GENERIC));        check(e->SetDefaultNamespace("d3"));
 check(e->RegisterObjectType("D3Mesh",0,asOBJ_REF));check(e->RegisterObjectBehaviour("D3Mesh",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptD3Mesh,addRef),asCALL_THISCALL));check(e->RegisterObjectBehaviour("D3Mesh",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptD3Mesh,release),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Mesh","int faceCount() const",asMETHOD(ScriptD3Mesh,faceCount),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Mesh","uint faceColor(int face) const",asMETHOD(ScriptD3Mesh,faceColor),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Mesh","void faceColor(int face, uint color)",asMETHOD(ScriptD3Mesh,setFaceColor),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Mesh","void faceVertex(int face, int vertex, array<float> &out xyz) const",asMETHOD(ScriptD3Mesh,faceVertex),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Mesh","void faceVertex(int face, int vertex, float x, float y, float z)",asMETHOD(ScriptD3Mesh,setFaceVertex),asCALL_THISCALL));
 check(e->RegisterObjectType("D3Camera",0,asOBJ_REF));check(e->RegisterObjectBehaviour("D3Camera",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptD3Camera,addRef),asCALL_THISCALL));check(e->RegisterObjectBehaviour("D3Camera",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptD3Camera,release),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Camera","void state(array<float> &out values) const",asMETHOD(ScriptD3Camera,state),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Camera","void set(float eyeX, float eyeY, float eyeZ, float lookX, float lookY, float lookZ, float fovDegrees)",asMETHOD(ScriptD3Camera,set),asCALL_THISCALL));
 check(e->RegisterObjectType("D3Options",0,asOBJ_REF));check(e->RegisterObjectBehaviour("D3Options",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptD3Options,addRef),asCALL_THISCALL));check(e->RegisterObjectBehaviour("D3Options",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptD3Options,release),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Options","void key(uint color)",asMETHOD(ScriptD3Options,key),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Options","void lighting(float ambient, float diffuse, float specular)",asMETHOD(ScriptD3Options,lighting),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Options","void rainbow(bool enabled)",asMETHOD(ScriptD3Options,rainbow),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Options","void alpha(int value)",asMETHOD(ScriptD3Options,alpha),asCALL_THISCALL));check(e->RegisterObjectMethod("D3Options","void wire(bool enabled)",asMETHOD(ScriptD3Options,wire),asCALL_THISCALL));

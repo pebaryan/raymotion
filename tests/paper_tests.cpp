@@ -1605,8 +1605,406 @@ static void popupRender() {
     CHECK(diff == 0);
 }
 
+// ------------------------------------------------------------------ papercraft models (P4)
+struct CraftMesh { const char* name; PaperMesh mesh; bool convexSolid; };
+
+static std::vector<CraftMesh> craftMeshes() {
+    std::vector<CraftMesh> v;
+    v.push_back({ "cube", PaperMesh::box(0.1f, 0.1f, 0.1f), true });
+    v.push_back({ "icosphere", PaperMesh::icosphere(0.06f, 0), true });
+    v.push_back({ "hexprism", PaperMesh::prism(6, 0.05f, 0.09f), true });
+    v.push_back({ "L-extrusion", PaperMesh::lExtrusion(0.12f, 0.06f), false });
+    v.push_back({ "house", PaperMesh::house(), false });
+    v.push_back({ "rocket", PaperMesh::rocket(), false });
+    v.push_back({ "fox", PaperMesh::fox(), false });
+    return v;
+}
+
+struct Tri2d { double x[3], y[3]; };
+static bool tri2Overlap(const Tri2d& a, const Tri2d& b, double eps) {          // interiors overlap by more than eps along every axis
+    for (int k = 0; k < 2; k++) {
+        const Tri2d& s = k ? b : a;
+        for (int i = 0; i < 3; i++) {
+            const int j = (i + 1) % 3;
+            const double ex = s.x[j] - s.x[i], ey = s.y[j] - s.y[i], l = std::hypot(ex, ey);
+            if (l < 1e-15) continue;
+            const double nx = -ey / l, ny = ex / l;
+            double a0 = 1e300, a1 = -1e300, b0 = 1e300, b1 = -1e300;
+            for (int q = 0; q < 3; q++) {
+                const double da = a.x[q] * nx + a.y[q] * ny, db = b.x[q] * nx + b.y[q] * ny;
+                a0 = std::min(a0, da); a1 = std::max(a1, da); b0 = std::min(b0, db); b1 = std::max(b1, db);
+            }
+            if (a1 <= b0 + eps || b1 <= a0 + eps) return false;
+        }
+    }
+    return true;
+}
+
+// Every flat triangle of the net (desk coordinates) with the face it belongs to (-1 - seam for a tab's two triangles).
+struct FlatTri { Tri2d t; int owner; };
+static std::vector<FlatTri> flatTriangles(PaperNet& n, bool withTabs) {
+    std::vector<FlatTri> out;
+    for (size_t f = 0; f < n.faces.size(); f++) {
+        const auto p = n.flatTriangles((int)f);
+        for (size_t i = 0; i + 2 < p.size(); i += 3) out.push_back({ { { p[i].x, p[i + 1].x, p[i + 2].x }, { p[i].y, p[i + 1].y, p[i + 2].y } }, (int)f });
+    }
+    if (withTabs)
+        for (size_t s = 0; s < n.seams.size(); s++) {
+            const auto p = n.flatTab((int)s);
+            if (p.size() != 4) continue;
+            out.push_back({ { { p[0].x, p[1].x, p[2].x }, { p[0].y, p[1].y, p[2].y } }, -1 - (int)s });
+            out.push_back({ { { p[0].x, p[2].x, p[3].x }, { p[0].y, p[2].y, p[3].y } }, -1 - (int)s });
+        }
+    return out;
+}
+
+static UnfoldOptions craftOpt(float thickness) {
+    UnfoldOptions o;
+    o.thickness = thickness;
+    o.floorAtZero = false;
+    return o;
+}
+
+static void craftMatchesMesh() {
+    for (auto& cm : craftMeshes()) {
+        auto n = unfold(cm.mesh, craftOpt(0));
+        n->pose(1);
+        float worst = 0;
+        for (size_t f = 0; f < n->faces.size(); f++)
+            for (size_t k = 0; k < n->faces[f].corners.size(); k++)
+                worst = std::max(worst, dist3(n->corner((int)f, (int)k), n->vertex[(size_t)n->faces[f].corners[k]]));
+        // the welded vertices are the mesh's
+        float off = 0;
+        for (Vector3 v : n->vertex) {
+            float best = 1e9f;
+            for (Vector3 p : cm.mesh.position) best = std::min(best, dist3(v, p));
+            off = std::max(off, best);
+        }
+        std::printf("[craft] %-12s %3zu faces from %3d triangles in %zu piece(s), %d cut seams, %d tabs: assembled corners are %.5f mm from the mesh (welded vertices %.5f mm from its own), closing error %.5f mm\n",
+                    cm.name, n->faces.size(), cm.mesh.triangleCount(), n->pieces.size(), n->cutCount(), n->tabCount(), worst * 1000, off * 1000, n->closingError() * 1000);
+        CHECK(worst < 0.0001f);                  // 0.1 mm
+        CHECK(off < 1e-6f);
+    }
+}
+
+static void craftNoOverlap() {
+    for (auto& cm : craftMeshes()) {
+        auto n = unfold(cm.mesh, craftOpt(0.0003f));
+        const auto tris = flatTriangles(*n, true);
+        int pairs = 0, faceOver = 0, tabOver = 0;
+        double deepest = 0;
+        for (size_t i = 0; i < tris.size(); i++)
+            for (size_t j = i + 1; j < tris.size(); j++) {
+                const FlatTri &a = tris[i], &b = tris[j];
+                if (a.owner == b.owner) continue;                           // inside one face (or one tab) triangles share edges
+                if (std::max({ a.t.x[0], a.t.x[1], a.t.x[2] }) < std::min({ b.t.x[0], b.t.x[1], b.t.x[2] }) - 1e-6) continue;
+                if (std::max({ b.t.x[0], b.t.x[1], b.t.x[2] }) < std::min({ a.t.x[0], a.t.x[1], a.t.x[2] }) - 1e-6) continue;
+                pairs++;
+                if (tri2Overlap(a.t, b.t, 1e-6)) {                           // overlapping by more than a micrometre
+                    (a.owner < 0 || b.owner < 0 ? tabOver : faceOver)++;
+                    deepest = 1;
+                }
+            }
+        // the sheets themselves: each piece has one panel per face and per tab
+        bool panelsOk = true;
+        for (auto& p : n->pieces) {
+            int tabs = 0;
+            for (auto& s : n->seams) if (s.tabFace >= 0 && n->faces[(size_t)s.tabFace].piece == (int)(&p - &n->pieces[0])) tabs++;
+            panelsOk &= p.sheet->panelCount() == (int)p.faces.size() + tabs;
+        }
+        std::printf("[craft] %-12s flat layout: %zu triangles incl. tabs, %d candidate pairs tested, %d face overlaps, %d tab overlaps, panels = faces + tabs: %s\n", cm.name, tris.size(), pairs, faceOver, tabOver, panelsOk ? "yes" : "NO");
+        (void)deepest;
+        CHECK(faceOver == 0);
+        CHECK(tabOver == 0);
+        CHECK(panelsOk);
+    }
+}
+
+static void craftTabs() {
+    for (auto& cm : craftMeshes()) {
+        auto n = unfold(cm.mesh, craftOpt(0.0003f));
+        int cut = 0, tabs = 0, tabOnFold = 0, missing = 0, twice = 0, baseOff = 0;
+        float minDepth = 1, maxDepth = 0;
+        for (size_t s = 0; s < n->seams.size(); s++) {
+            const auto& sm = n->seams[s];
+            const bool isCut = sm.cut && sm.b >= 0;
+            if (isCut) cut++;
+            if (sm.tabFace >= 0) { tabs++; if (!isCut) tabOnFold++; minDepth = std::min(minDepth, sm.tabDepth); maxDepth = std::max(maxDepth, sm.tabDepth); }
+            if (isCut && sm.tabFace < 0) missing++;
+            if (sm.tabFace >= 0) {                                           // the tab's base is the seam, on the face that carries it
+                const auto& face = n->faces[(size_t)sm.tabFace];
+                const bool fwd = sm.tabFace == sm.a;
+                const int S = fwd ? sm.run.front() : sm.run.back(), E = fwd ? sm.run.back() : sm.run.front();
+                Vector2 ps{}, pe{};
+                for (size_t k = 0; k < face.corners.size(); k++) { if (face.corners[k] == S) ps = face.flat[k]; if (face.corners[k] == E) pe = face.flat[k]; }
+                if (Vector2Distance(ps, sm.tab[0]) > 2e-6f || Vector2Distance(pe, sm.tab[3]) > 2e-6f) baseOff++;
+            }
+        }
+        // exactly one tab per cut seam: no seam carries two (a seam has one tabFace by construction), and the sheet has one tab fold each
+        int tabFolds = 0;
+        for (auto& p : n->pieces) tabFolds += (int)p.sheet->folds.size();
+        int treeSeams = 0;
+        for (auto& sm : n->seams) if (!sm.cut) treeSeams++;
+        twice = tabFolds - treeSeams - tabs;
+        std::printf("[craft] %-12s %d cut seams, %d tabs (%d missing, %d on a fold, %d bases off their seam, %d extra tab folds), tab depth %.1f..%.1f mm\n",
+                    cm.name, cut, tabs, missing, tabOnFold, baseOff, twice, minDepth * 1000, maxDepth * 1000);
+        CHECK(tabs == cut);
+        CHECK(missing == 0 && tabOnFold == 0 && baseOff == 0 && twice == 0);
+        CHECK(minDepth > 0.0008f);
+    }
+}
+
+static void craftCoplanar() {
+    auto cube = unfold(PaperMesh::box(0.1f, 0.1f, 0.1f), craftOpt(0));
+    int quads = 0;
+    for (auto& f : cube->faces) quads += f.corners.size() == 4 && f.triangles.size() == 2;
+    size_t panels = 0;
+    for (auto& p : cube->pieces) panels += (size_t)p.sheet->panelCount();
+    std::printf("[craft] cube: %zu faces (%d of them quads of two triangles), %zu panels in %zu piece(s) with %d tabs; a cube net has 6 panels + tabs\n",
+                cube->faces.size(), quads, panels, cube->pieces.size(), cube->tabCount());
+    CHECK(cube->faces.size() == 6 && quads == 6);
+    CHECK(cube->pieces.size() == 1 && panels == 6 + (size_t)cube->tabCount());
+    auto l = unfold(PaperMesh::lExtrusion(0.12f, 0.06f), craftOpt(0));
+    size_t big = 0;
+    for (auto& f : l->faces) big = std::max(big, f.triangles.size());
+    std::printf("[craft] L-extrusion: %zu faces; the non-convex L cap is one face of %zu triangles\n", l->faces.size(), big);
+    CHECK(l->faces.size() == 8 && big == 4);
+}
+
+static bool sameNet(const PaperNet& a, const PaperNet& b) {
+    if (a.faces.size() != b.faces.size() || a.seams.size() != b.seams.size() || a.pieces.size() != b.pieces.size()) return false;
+    for (size_t i = 0; i < a.faces.size(); i++) {
+        if (a.faces[i].flat.size() != b.faces[i].flat.size() || a.faces[i].piece != b.faces[i].piece) return false;
+        if (std::memcmp(a.faces[i].flat.data(), b.faces[i].flat.data(), a.faces[i].flat.size() * sizeof(Vector2))) return false;
+    }
+    for (size_t i = 0; i < a.seams.size(); i++) {
+        const auto &p = a.seams[i], &q = b.seams[i];
+        if (p.cut != q.cut || p.tabFace != q.tabFace || p.angle != q.angle || p.tab.size() != q.tab.size()) return false;
+        if (std::memcmp(p.tab.data(), q.tab.data(), p.tab.size() * sizeof(Vector2))) return false;
+    }
+    for (size_t i = 0; i < a.pieces.size(); i++) {
+        if (std::memcmp(&a.pieces[i].offset, &b.pieces[i].offset, sizeof(Vector2))) return false;
+        if (a.pieces[i].sheet->outline.size() != b.pieces[i].sheet->outline.size()) return false;
+        if (std::memcmp(a.pieces[i].sheet->outline.data(), b.pieces[i].sheet->outline.data(), a.pieces[i].sheet->outline.size() * sizeof(Vector2))) return false;
+    }
+    return true;
+}
+
+static void craftDeterministic() {
+    for (auto& cm : craftMeshes()) {
+        auto a = unfoldUncached(cm.mesh, craftOpt(0.0003f));
+        auto b = unfoldUncached(cm.mesh, craftOpt(0.0003f));
+        const bool same = sameNet(*a, *b);
+        std::printf("[craft] %-12s unfolded twice (no cache): byte-equal layout %s\n", cm.name, same ? "yes" : "NO");
+        CHECK(same);
+    }
+}
+
+static void craftNormals() {
+    for (auto& cm : craftMeshes()) {
+        auto n = unfold(cm.mesh, craftOpt(0));
+        n->pose(1);
+        float worst = 1;
+        int backwards = 0;
+        Vector3 centre{ 0, 0, 0 };
+        for (Vector3 v : n->vertex) centre = Vector3Add(centre, Vector3Scale(v, 1.0f / (float)n->vertex.size()));
+        for (size_t f = 0; f < n->faces.size(); f++) {
+            const Vector3 got = n->faceNormal((int)f), want = n->faces[f].normal;
+            worst = std::min(worst, Vector3DotProduct(got, want));
+            if (cm.convexSolid) {                                                 // independent: outward on a convex solid points away from its centre
+                Vector3 c{ 0, 0, 0 };
+                for (int k : n->faces[f].corners) c = Vector3Add(c, Vector3Scale(n->vertex[(size_t)k], 1.0f / (float)n->faces[f].corners.size()));
+                if (Vector3DotProduct(got, Vector3Subtract(c, centre)) <= 0) backwards++;
+            }
+        }
+        std::printf("[craft] %-12s at assemble = 1 the smallest dot of a panel's front normal with the mesh's outward normal is %.5f%s\n", cm.name, worst,
+                    cm.convexSolid ? (backwards ? " (and some point inward!)" : ", all pointing away from the centre") : "");
+        CHECK(worst > 0.99f);
+        CHECK(backwards == 0);
+    }
+}
+
+static void craftPure() {
+    auto n = unfold(PaperMesh::house(), craftOpt(0.0003f));
+    n->pose(1);
+    std::vector<Vector3> first;
+    for (size_t f = 0; f < n->faces.size(); f++) first.push_back(n->corner((int)f, 0));
+    for (float s : { 0.0f, 0.37f, 0.8f, 0.12f }) n->pose(s);
+    n->pose(1);
+    float worst = 0;
+    for (size_t f = 0; f < n->faces.size(); f++) worst = std::max(worst, dist3(first[f], n->corner((int)f, 0)));
+    std::printf("[craft] house: assemble 1, then 0 / 0.37 / 0.8 / 0.12, then 1 again: corners differ by %.3g\n", worst);
+    CHECK(worst == 0);
+}
+
+static void craftThick() {
+    for (float t : { 0.0003f, 0.0005f }) {
+        for (auto& cm : craftMeshes()) {
+            auto n = unfold(cm.mesh, craftOpt(t));
+            n->pose(1);
+            float tabWorst = 0;
+            for (size_t s = 0; s < n->seams.size(); s++) tabWorst = std::max(tabWorst, n->tabClosure((int)s));
+            int deepest = 0;
+            for (auto& f : n->faces) deepest = std::max(deepest, f.depth);
+            const float close = n->closingError();
+            std::printf("[craft] %-12s thickness %.1f mm, deepest hinge chain %d: glued vertices meet within %.2f mm (%.2f paper thicknesses), tab bases %.2f mm from the face they glue to\n",
+                        cm.name, t * 1000, deepest, close * 1000, close / t, tabWorst * 1000);
+            CHECK(close <= 2.0f * t);                       // measured 0.59..1.24 thicknesses: does not grow with the hinge chain
+            CHECK(tabWorst <= 2.0f * t);                    // measured 0.03..1.8 thicknesses
+        }
+    }
+}
+
+// The clash detector on flat triangles known to clash (and one that only touches along an edge), then the layout stage with the split off
+// and on: the counted overlaps must be > 0 without the split and 0 with it.
+static void craftClash() {
+    auto T = [](float x0, float y0, float x1, float y1, float x2, float y2, Vector2* o) { o[0] = { x0, y0 }; o[1] = { x1, y1 }; o[2] = { x2, y2 }; };
+    Vector2 a[3], b[3];
+    T(0, 0, 4, 0, 0, 4, a);
+    T(1, 1, 5, 1, 1, 5, b);
+    const PaperClash overlap = paperClash(a, b);
+    T(4, 0, 8, 0, 4, 4, b);                                  // one corner (4,0) in common
+    const PaperClash pinch = paperClash(a, b);
+    T(2, 2, 6, 2, 6, 6, b);                                  // corner (2,2) lies on a's hypotenuse
+    const PaperClash onEdge = paperClash(a, b);
+    T(4, 0, 0, 4, 4, 4, b);                                  // shares the whole hypotenuse
+    const PaperClash edge = paperClash(a, b);
+    T(5, 5, 9, 5, 5, 9, b);                                  // apart
+    const PaperClash apart = paperClash(a, b);
+    std::printf("[craft] clash detector: overlap %d, one shared corner %d, corner on an edge %d, shared edge %d, apart %d (1 / 2 / 3 / 0 / 0 wanted)\n",
+                (int)overlap, (int)pinch, (int)onEdge, (int)edge, (int)apart);
+    CHECK(overlap == PaperClash::Overlap && pinch == PaperClash::CornerTouch && onEdge == PaperClash::CornerOnEdge);
+    CHECK(edge == PaperClash::None && apart == PaperClash::None);
+    for (auto& cm : craftMeshes()) {
+        UnfoldOptions off = craftOpt(0), on = craftOpt(0);
+        off.splitOverlaps = false;
+        const int without = layoutOverlaps(cm.mesh, off), with = layoutOverlaps(cm.mesh, on);
+        std::printf("[craft] %-12s overlapping face pairs in the layout: %d with the split off, %d with it on\n", cm.name, without, with);
+        CHECK(with == 0);
+        if (std::string(cm.name) == "rocket" || std::string(cm.name) == "L-extrusion") CHECK(without > 0);
+    }
+}
+
+static void craftRefusals() {
+    PaperMesh big = PaperMesh::icosphere(0.05f, 2);
+    UnfoldOptions o = craftOpt(0);
+    o.maxTriangles = 100;
+    bool refused = false;
+    try { unfold(big, o); } catch (const std::invalid_argument& e) { refused = std::string(e.what()).find("limit") != std::string::npos; std::printf("[craft] %d triangles over a limit of 100: %s\n", big.triangleCount(), e.what()); }
+    CHECK(refused);
+    PaperMesh open = PaperMesh::box(0.1f, 0.1f, 0.1f);
+    open.index.resize(open.index.size() - 6);                                   // a box with its top missing still unfolds (a free edge is not a seam)
+    bool fine = true;
+    try { auto n = unfold(open, craftOpt(0)); n->pose(1); } catch (const std::exception&) { fine = false; }
+    CHECK(fine);
+    PaperMesh bad = PaperMesh::box(0.1f, 0.1f, 0.1f);
+    PaperMesh three = bad;                                                      // a third triangle on an edge: not a manifold
+    three.position.push_back({ 0.05f, 0.05f, 0.2f });
+    three.index.push_back(0); three.index.push_back(1); three.index.push_back((int)three.position.size() - 1);
+    three.index.push_back(1); three.index.push_back(0); three.index.push_back((int)three.position.size() - 1);
+    bool bad3 = false;
+    try { unfold(three, craftOpt(0)); } catch (const std::invalid_argument& e) { bad3 = true; std::printf("[craft] a mesh with three triangles on one edge: %s\n", e.what()); }
+    CHECK(bad3);
+    bool empty = false;
+    try { unfold(PaperMesh{}, craftOpt(0)); } catch (const std::invalid_argument&) { empty = true; }
+    CHECK(empty);
+}
+
+// ------------------------------------------------------------------ papercraft GL checks
+static std::vector<Vector2> hull2(std::vector<Vector2> p) {
+    std::sort(p.begin(), p.end(), [](Vector2 a, Vector2 b) { return a.x < b.x || (a.x == b.x && a.y < b.y); });
+    auto cross = [](Vector2 o, Vector2 a, Vector2 b) { return (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x); };
+    std::vector<Vector2> h(2 * p.size());
+    size_t k = 0;
+    for (size_t i = 0; i < p.size(); i++) { while (k >= 2 && cross(h[k - 2], h[k - 1], p[i]) <= 0) k--; h[k++] = p[i]; }
+    for (size_t i = p.size() - 1, t = k + 1; i > 0; i--) { while (k >= t && cross(h[k - 2], h[k - 1], p[i - 1]) <= 0) k--; h[k++] = p[i - 1]; }
+    h.resize(k - 1);
+    return h;
+}
+static bool insideHull(Vector2 q, const std::vector<Vector2>& h, float margin) {
+    for (size_t i = 0; i < h.size(); i++) {
+        const Vector2 a = h[i], b = h[(i + 1) % h.size()];
+        const float len = std::hypot(b.x - a.x, b.y - a.y);
+        if (((b.x - a.x) * (q.y - a.y) - (b.y - a.y) * (q.x - a.x)) / len < margin) return false;
+    }
+    return true;
+}
+
+// The assembled cube (a closed model of printed paper, tabs and all) seen from three sides: no pixel inside the silhouette (the convex hull of its
+// eight corners, shrunk by 2 px) shows the background.
+static void craftCubeRender() {
+    const Vector3 views[3] = { { 0.28f, 0.22f, 0.30f }, { -0.30f, 0.12f, 0.20f }, { 0.05f, 0.45f, -0.10f } };
+    PaperMesh cube = PaperMesh::box(0.1f, 0.1f, 0.1f);
+    cube.baseColor = { 230, 190, 90, 255 };
+    int holes[3] = {}, inside[3] = {};
+    for (int v = 0; v < 3; v++) {
+        Stage st;
+        st.scene->camera.position = views[v]; st.scene->camera.target = { 0, 0.05f, 0 }; st.scene->camera.fov = 40;
+        st.scene->lights.push_back(Light::directional({ 1, 5, 3 }, WHITE, 1.4f, false));
+        st.scene->ambient = 0.6f;
+        UnfoldOptions o = craftOpt(0.0003f);
+        auto net = unfold(cube, o);
+        net->assemble = 1;
+        addPaperNet(*st.scene, net);
+        Image img = st.at(1);
+        Camera3 cam; cam.pos = views[v]; cam.target = { 0, 0.05f, 0 }; cam.fov = 40;
+        std::vector<Vector2> pts;
+        for (int x = 0; x < 2; x++) for (int y = 0; y < 2; y++) for (int z = 0; z < 2; z++) pts.push_back(project({ x ? 0.05f : -0.05f, y ? 0.1f : 0.0f, z ? 0.05f : -0.05f }, cam));
+        const auto h = hull2(pts);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+            if (insideHull({ x + 0.5f, y + 0.5f }, h, 2)) {
+                inside[v]++;
+                const Color c = GetImageColor(img, x, y);
+                if (std::abs(c.r - 16) + std::abs(c.g - 24) + std::abs(c.b - 32) < 24) holes[v]++;
+            }
+        const std::string png = "out/paper/craft-cube-view" + std::to_string(v) + ".png";
+        ExportImage(img, png.c_str());
+        UnloadImage(img);
+    }
+    std::printf("[craft] assembled cube, three views: background pixels inside the silhouette: %d of %d, %d of %d, %d of %d (limit 0)\n", holes[0], inside[0], holes[1], inside[1], holes[2], inside[2]);
+    CHECK(inside[0] > 800 && inside[1] > 800 && inside[2] > 800);
+    CHECK(holes[0] == 0 && holes[1] == 0 && holes[2] == 0);
+}
+
+// The look shows its seams: the same cube with the seam ink off and on differs along the edges (and nowhere on the faces' middles).
+static void craftLookSeams() {
+    auto render = [](float strength, const char* png) {
+        Stage st;
+        st.scene->camera.position = { 0.20f, 0.16f, 0.24f }; st.scene->camera.target = { 0, 0.05f, 0 }; st.scene->camera.fov = 40;
+        st.scene->lights.push_back(Light::directional({ 1, 5, 3 }, WHITE, 1.4f, false));
+        st.scene->ambient = 0.6f;
+        PaperMesh cube = PaperMesh::box(0.1f, 0.1f, 0.1f);
+        cube.baseColor = { 230, 190, 90, 255 };
+        PaperLook look; look.seamStrength = strength; look.seamWidth = 0.002f;
+        addPapercraftMesh(*st.scene, cube, look);
+        Image img = st.at(1);
+        if (png) ExportImage(img, png);
+        return img;
+    };
+    Image off = render(0, "out/paper/craft-look-off.png"), on = render(0.8f, "out/paper/craft-look-on.png");
+    int diff = 0, dark = 0;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        const Color a = GetImageColor(off, x, y), b = GetImageColor(on, x, y);
+        if (std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b) > 30) diff++;
+        if (lum(b) < 0.6f * lum(a) && lum(a) > 60) dark++;
+    }
+    UnloadImage(off); UnloadImage(on);
+    std::printf("[craft] the look, seam ink 0 vs 0.8 on a cube: %d pixels differ, %d of them clearly darker (needs > 150 and > 100)\n", diff, dark);
+    CHECK(diff > 150 && dark > 100);
+}
+
 int main() try {
     SetTraceLogLevel(LOG_WARNING);
+    craftMatchesMesh();
+    craftNoOverlap();
+    craftTabs();
+    craftCoplanar();
+    craftDeterministic();
+    craftNormals();
+    craftPure();
+    craftThick();
+    craftClash();
+    craftRefusals();
     popupGlue();
     popupGlue(0.0005f);             // and with 0.5 mm pieces
     popupRigid();
@@ -1636,6 +2034,8 @@ int main() try {
         return failures ? 1 : 77;
     }
     std::filesystem::create_directories("out/paper");
+    craftCubeRender();
+    craftLookSeams();
     popupRender();
     printOrientation();
     drawnEdgeIsCrisp();
