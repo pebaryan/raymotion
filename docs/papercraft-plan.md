@@ -168,6 +168,11 @@ Turn a mesh into a paper model:
 Tests: the assembled net matches the mesh's vertices within 0.1 mm; the flat net has no
 overlapping pieces; every cut edge has exactly one tab; unfolding is deterministic.
 
+Note from P1 (2026-12-03): P1 rejects cycles in the crease pattern (a sheet folded into quarters,
+an origami vertex). P1's cube net and P4's nets are trees, so they don't need cycles, but the
+origami crane in P5 does. P5 (or a P1 follow-up before it) adds consistent cycles: rigid-origami
+vertices whose fold angles are solved together.
+
 ## P5. Example scenes, prefabs, scripting, docs
 
 - One short example per item in `examples/`, each a scene (not a film): a folding box, a

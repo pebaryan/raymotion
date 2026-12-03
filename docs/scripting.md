@@ -678,6 +678,19 @@ per slice (bottom first), or `setSheet(file, columns)` for one picture holding t
 `setSliceScale(i, s)` move slices; `setVariant(v)` (0..63) picks which art shows (day and night, lit
 windows). `up(function)` is a `void function(int frame)` run each frame in which `g3d::upSpriteStack()`
 is the stack, so offsets, scales and the variant are set from the frame.
+Folding sheets (`docs/papercraft.md`): `g3d::sheet()` makes a `Sheet` handle and `Scene3D.addSheet(sheet)`
+adds it, returning the group `Object3D`. Sheet coordinates are metres, u across and v down the page; the
+front faces +y. Outline: `rect(u0, v0, u1, v1)`, or `addPoint(u, v)` per corner (`clearOutline()`);
+`addHole()` returns a hole index to fill with `addHolePoint(hole, u, v)`; `addCut(u0, v0, u1, v1)` is a
+slit. `addFold(u0, v0, u1, v1, degrees)` returns the fold's index; a fold runs from edge to edge. Angles:
+`setAngle(fold, degrees)` and `angle(fold)`, positive = valley (fronts come together), negative = mountain,
+set from the frame each draw. `setRoot(panel)` (default: the panel under the centre), `setThickness(m)`
+(default 0.0003), `setGap(m)`, `setLift(m)` (the sheet's float above y = 0, so it does not z-fight with a
+surface it lies on), `setCutWidth(m)`, `setPrintRect(u0, v0, u1, v1)`. Print: `setFront(Material3D@)` and
+`setBack(Material3D@)` (a colour or a `map`; the back picture is read as seen from the back, turning the
+sheet over like a page), `setEdgeColor(rgba)`. Drawn print: `drawFront(function)` / `drawBack(function)` name a `void fn(int frame)` that draws with `draw::` and `vg::` in sheet metres (the back in its own frame, x = `backX(u)`), rendered once into a mip-mapped texture (`setPrintPixelsPerMetre(p)`, default 2048 px on the long side); give it `setPrintKey(key)` since scripts rebuild every frame. Queries: `panelCount()`, `panelAt(u, v)`, `panelArea(i)`,
+`point(panel, u, v, axis)` (object-space x, y or z of a sheet point at the current angles), `foldCount()`.
+Bad definitions (a fold that ends inside the sheet, a loop of folds, an unjoined piece) throw with a message.
 `modelPath()` reads a model object's source path. In draw callbacks, `modelMaterialCount()`, `modelMeshCount()` and `modelMeshMaterial(meshIndex)` inspect imported material slots and submesh assignments; `modelMaterialBaseColor(index)` reads a slot's diffuse RGBA color. `modelMaterialTint(index)` reads the per-object multiplier (white by default), and `modelMaterialTint(index, rgba)` sets it without changing the shared model asset or its texture. The tint combines with the imported diffuse color and the object's material tint while `usesModelMaterials()` is true. `materialSnapshot()` returns a detached `Material3D` value copy so scripts can inspect the material assigned to an object.
 `childCount()` and `childAt(index)` inspect and traverse object subtrees. `contentFlags()` reports whether an object contains geometry, a model, particles, instances, or splats; `geometryHandle()` returns its reusable geometry handle when present.
 Materials for leaves, grass and other thin surfaces: the JSON keys `alphaCutoff` (0..1; texels

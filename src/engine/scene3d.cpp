@@ -2127,6 +2127,10 @@ void drawCanvas(const DynamicTexturePtr& src, int t) {
         SetTextureWrap(d.canvas.texture, src->repeat ? TEXTURE_WRAP_REPEAT : TEXTURE_WRAP_CLAMP);
     }
     drawToTexture(d.canvas, (float)ss, [&] { src->draw(Ctx{ { 0, 0 }, 1, 0, 1 }, t); });
+    if (src->mipmaps) {
+        GenTextureMipmaps(&d.canvas.texture);
+        SetTextureFilter(d.canvas.texture, TEXTURE_FILTER_ANISOTROPIC_16X);
+    }
     d.tex = d.canvas.texture;
     d.tex.mipmaps = 1 + (int)std::floor(std::log2((float)std::max(w, h)));
 }

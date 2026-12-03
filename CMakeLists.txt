@@ -74,6 +74,7 @@ add_library(rmtn_engine STATIC
   src/engine/json.cpp
   src/engine/scene3d.cpp
   src/engine/spritestack.cpp
+  src/engine/paper.cpp
   src/engine/weather.cpp
   src/engine/waterbody.cpp
   src/engine/wake.cpp
@@ -317,6 +318,10 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   target_link_libraries(raymotion_spritestack_render_tests PRIVATE rmtn_engine)
   add_test(NAME spritestack_render COMMAND raymotion_spritestack_render_tests)
   set_tests_properties(spritestack_render PROPERTIES LABELS gl SKIP_RETURN_CODE 77)
+  add_executable(raymotion_paper_tests tests/paper_tests.cpp)
+  target_link_libraries(raymotion_paper_tests PRIVATE rmtn_engine)
+  add_test(NAME paper COMMAND raymotion_paper_tests)
+  set_tests_properties(paper PROPERTIES LABELS gl SKIP_RETURN_CODE 77)
   add_executable(raymotion_subtitle_tests tests/subtitle_tests.cpp)
   target_link_libraries(raymotion_subtitle_tests PRIVATE rmtn_engine)
   add_test(NAME subtitles COMMAND raymotion_subtitle_tests)

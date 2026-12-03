@@ -91,6 +91,7 @@ struct DynamicTexture {
     int width = 512, height = 512, supersample = 2;
     bool repeat = false;        // `draw` canvases clamp at the edge unless set (a tile, e.g. a facade)
     bool crisp = false;         // hard texels when magnified (mips when small), clamped at the edges: pixel art, atlases
+    bool mipmaps = false;       // `draw` canvases: mip chain and 16x anisotropic filtering (print that stays sharp at a slant and far away)
 };
 using DynamicTexturePtr = std::shared_ptr<DynamicTexture>;
 

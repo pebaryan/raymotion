@@ -12,6 +12,7 @@
 #include "layout.hpp"
 #include "json.hpp"
 #include "scene3d.hpp"
+#include "paper.hpp"
 #include "media.hpp"
 #include "prefab.hpp"
 #include "diagram.hpp"

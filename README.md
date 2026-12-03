@@ -340,6 +340,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show
   from the side; it casts and receives shadows, rises floor by floor (`popIn`) and has per-slice motion.
+* Folding sheets (`g3d::Sheet`, `g3d::addSheet`, `docs/papercraft.md`): a flat outline (holes, slits) cut by
+  fold lines into panels hinged in a tree; the fold angles (valley +, mountain -) pose them with paper
+  thickness, a front and a back print that are never mirrored, a gap so layers never z-fight, and CPU
+  queries for where a sheet point is. `examples/scripts/folding_box.as` folds a net into a cube.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,
