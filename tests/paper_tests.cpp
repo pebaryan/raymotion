@@ -890,11 +890,11 @@ static void fibreTooth() {
     const float nearRms = highPassRms(near0, 60, 40, 260, 140), nearDiff = highPassRms(near0, 60, 40, 260, 140, &near1), flatRms = highPassRms(flat0, 60, 40, 260, 140);
     std::printf("[paper] fibre, high-pass RMS of luminance: far %.3f (frame-to-frame change %.3f), near %.3f (change %.3f), near with the fibre map off %.3f\n",
                 farRms, farDiff, nearRms, nearDiff, flatRms);
-    CHECK(nearRms > 1.2f);                                   // tooth is present up close
+    CHECK(nearRms > 0.4f);                                   // tooth is present up close (the fibre strength is 0.3: bounds scaled from 1.2 / 3.0 / 1.0)
     CHECK(nearRms > flatRms * 3 + 0.3f);                     // and it is the fibre map's
-    CHECK(farRms < 3.0f);                                    // sub-pixel fibre does not speckle the far view
-    CHECK(farDiff < 3.0f);                                   // nor shimmer as the camera creeps
-    CHECK(nearDiff > 1.0f);                                  // the metric does see a moving tooth, so the far figure is not blindness
+    CHECK(farRms < 1.0f);                                    // sub-pixel fibre does not speckle the far view
+    CHECK(farDiff < 1.0f);                                   // nor shimmer as the camera creeps
+    CHECK(nearDiff > 0.3f);                                  // the metric does see a moving tooth, so the far figure is not blindness
     UnloadImage(far0); UnloadImage(far1); UnloadImage(near0); UnloadImage(near1); UnloadImage(flat0);
 }
 
@@ -1065,8 +1065,559 @@ static void paperLookPureInT() {
     UnloadImage(direct); UnloadImage(early); UnloadImage(late); UnloadImage(again);
 }
 
+// ------------------------------------------------------------------ P3: pop-up cards (CPU)
+// A card with every mechanism: two v-folds, a step (box) with a v-fold glued on it, a floating layer, a pull tab.
+static PopupCardPtr testCard(float partThickness = -1) {
+    auto c = std::make_shared<PopupCard>();
+    if (partThickness > 0) c->partThickness = partThickness;
+    c->width = 0.32f; c->depth = 0.14f;
+    PopupCard::VFold tent;                                 // symmetric tent, stands at 180
+    tent.x = 0.02f; tent.alphaA = tent.alphaB = 35; tent.phiA = tent.phiB = 45;
+    c->addVFold(tent);
+    PopupCard::VFold lean;                                 // asymmetric: different angles on the two pages
+    lean.x = 0.075f; lean.alphaA = 30; lean.alphaB = 45; lean.phiA = 42.5f; lean.phiB = 32.5f; lean.foldLength = 0.06f;
+    c->addVFold(lean);
+    PopupCard::Step box;                                   // the parallelogram box: dA = 3 cm, dB = 7 cm
+    box.x0 = 0.17f; box.x1 = 0.23f;
+    const int boxIndex = c->addStep(box);
+    PopupCard::VFold onBox;
+    onBox.onPart = boxIndex; onBox.x = 0.19f; onBox.alphaA = onBox.alphaB = 35; onBox.phiA = onBox.phiB = 45;
+    onBox.tabStart = 0.004f; onBox.foldLength = 0.025f; onBox.glueLength = 0.025f; onBox.tabWidth = 0.006f;
+    c->addVFold(onBox);
+    PopupCard::Step layer;                                 // a floating layer
+    layer.x0 = 0.25f; layer.x1 = 0.31f; layer.dA = 0.04f; layer.dB = 0.08f;
+    layer.windows = { { { 0.02f, 0.01f }, { 0.04f, 0.01f }, { 0.04f, 0.025f }, { 0.02f, 0.025f } } };
+    c->addLayer(layer);
+    PopupCard::Pull pull;
+    pull.sliderX = 0.135f; pull.pivot = { 0.135f, 0.065f }; pull.flap = { { -0.02f, -0.01f }, { 0.03f, -0.01f }, { 0.03f, 0.01f }, { -0.02f, 0.01f } };
+    c->addPull(pull);
+    return c;
+}
+
+static const float kAngles[7] = { 0, 30, 60, 90, 120, 150, 180 };
+
+static float planeDist(const PopupFrame& f, Vector3 p) { return Vector3DotProduct(Vector3Subtract(p, f.o), f.n); }
+
+// Every mid-plane and face point of a part's sheets (the vertices of every panel's triangles) in card space.
+static std::vector<Vector3> partPoints(PopupCard& c, int part, float h) {
+    std::vector<Vector3> out;
+    for (int k = 0; k < c.sheetCount(part); k++) {
+        Sheet& s = c.sheet(part, k);
+        for (int p = 0; p < s.panelCount(); p++) {
+            const auto tri = s.panelTriangles(p);
+            for (size_t i = 0; i < tri.size(); i += 2) out.push_back(c.point(part, k, p, tri[i], h));
+        }
+    }
+    return out;
+}
+
+// Glue edges stay on the surface they are glued to; reports the worst of samples along each edge.
+static void popupGlue(float partT = -1, float limitMm = 1e-4f) {
+    auto c = testCard(partT);
+    float worst[8] = { 0 }; int n = 0;
+    for (float a : kAngles) {
+        c->pose(a);
+        for (int p = 0; p < c->partCount(); p++) {
+            if (c->kind(p) == PopupCard::Kind::Pull) continue;
+            for (const auto& g : c->glueEdges(p)) {
+                const float u0 = g.uvA.x, u1 = g.uvB.x;
+                const bool layer = c->kind(p) == PopupCard::Kind::Step && c->step(p).supportWidth > 0;
+                for (int i = 0; i <= 24; i++) {
+                    const float f = i / 24.0f;
+                    if (layer && f > 0.25f && f < 0.75f) continue;                       // the gap between the two supports
+                    const Vector2 uv{ u0 + (u1 - u0) * f, g.uvA.y + (g.uvB.y - g.uvA.y) * f };
+                    const Vector3 got = c->point(p, 0, g.panel, uv, -c->partThickness / 2);
+                    const Vector3 want = Vector3Lerp(g.wantA, g.wantB, f);
+                    worst[p] = std::max(worst[p], dist3(got, want));
+                    n++;
+                }
+            }
+        }
+    }
+    float all = 0;
+    for (int p = 0; p < 5; p++) { all = std::max(all, worst[p]); std::printf("[popup] part %d (%s): worst glue-edge error over 7 open angles %.4f mm\n", p, c->kind(p) == PopupCard::Kind::VFold ? "v-fold" : "step/layer", worst[p] * 1000); }
+    std::printf("[popup] part thickness %.3f mm: %d samples along glue edges at 0, 30, 60, 90, 120, 150, 180 degrees; worst %.6f mm (limit %g)\n", c->partThickness * 1000, n, all * 1000, limitMm);
+    CHECK(all < limitMm * 1e-3f);
+}
+
+// A rigid panel does not stretch: the distances between its corners are its flat distances at every angle.
+static void popupRigid() {
+    auto c = testCard();
+    float worst = 0;
+    for (float a : kAngles) {
+        c->pose(a);
+        for (int p = 0; p < c->partCount(); p++)
+            for (int k = 0; k < c->sheetCount(p); k++) {
+                Sheet& s = c->sheet(p, k);
+                for (int q = 0; q < s.panelCount(); q++) {
+                    const auto tri = s.panelTriangles(q);
+                    for (size_t i = 0; i < tri.size(); i += 5)
+                        for (size_t j = i + 1; j < tri.size(); j += 7) {
+                            const float flat = Vector2Distance(tri[i], tri[j]);
+                            const float now = dist3(c->point(p, k, q, tri[i]), c->point(p, k, q, tri[j]));
+                            worst = std::max(worst, std::fabs(flat - now));
+                        }
+                }
+            }
+    }
+    std::printf("[popup] rigid panels: worst change of a corner-to-corner distance %.3g m over every panel and open angle (limit 1e-5)\n", worst);
+    CHECK(worst < 1e-5f);
+}
+
+// Nothing passes through the page or the surface it is glued to; the card closes flat; the turning page rises.
+struct PartPt { Vector3 w; int sheet, panel; Vector2 uv; };
+// partPoints with where each one came from.
+static std::vector<PartPt> partPointsAt(PopupCard& c, int part) {
+    std::vector<PartPt> out;
+    for (int k = 0; k < c.sheetCount(part); k++) {
+        Sheet& s = c.sheet(part, k);
+        for (int p = 0; p < s.panelCount(); p++) {
+            const auto tri = s.panelTriangles(p);
+            for (size_t i = 0; i < tri.size(); i += 2) out.push_back({ c.point(part, k, p, tri[i], 0), k, p, tri[i] });
+        }
+    }
+    return out;
+}
+// Distance in the flat sheet from a point to the nearest fold line (segment).
+static float foldDistance(Sheet& s, Vector2 uv, int* which = nullptr) {
+    float best = 1e9f;
+    for (int i = 0; i < (int)s.folds.size(); i++) {
+        const Sheet::Fold& f = s.fold(i);
+        const Vector2 ab{ f.b.x - f.a.x, f.b.y - f.a.y }, ap{ uv.x - f.a.x, uv.y - f.a.y };
+        const float l2 = ab.x * ab.x + ab.y * ab.y, t = l2 > 0 ? std::clamp((ap.x * ab.x + ap.y * ab.y) / l2, 0.f, 1.f) : 0;
+        const float dd = std::hypot(ap.x - t * ab.x, ap.y - t * ab.y);
+        if (dd < best && which) *which = i;
+        best = std::min(best, dd);
+    }
+    return best;
+}
+
+static void popupNoPenetration() {
+    auto c = testCard();
+    float minDist = 1e9f, minAway = 1e9f, minApex = 1e9f, closedMax = 0;
+    for (float a : kAngles) {
+        c->pose(a);
+        for (int p = 0; p < c->partCount(); p++) {
+            if (c->kind(p) == PopupCard::Kind::Pull) {
+                for (const Vector3& q : partPoints(*c, p, 0)) minDist = std::min(minDist, planeDist(c->pageFrame(0), q));
+                continue;
+            }
+            const auto glue = c->glueEdges(p);
+            // a piece glued across a corner whose outside is reflex (a v-fold on a box) is outside one face or the other, not both
+            const bool nested = c->kind(p) == PopupCard::Kind::VFold && c->vfold(p).onPart >= 0;
+            // a v-fold with unequal glue angles cannot lie flat in a closed card (its glue lines do not coincide): a tent that does not close
+            if (a < 20 && c->kind(p) == PopupCard::Kind::VFold && c->vfold(p).alphaA != c->vfold(p).alphaB) continue;
+            float partMin = 1e9f, partAway = 1e9f;                 // all points; points further than one thickness from every fold line
+            PartPt where{};
+            for (const PartPt& pp : partPointsAt(*c, p)) {
+                float d = nested ? -1e9f : 1e9f;
+                for (const auto& g : glue) d = nested ? std::max(d, planeDist(g.surface, pp.w)) : std::min(d, planeDist(g.surface, pp.w));
+                if (d < partMin) { partMin = d; where = pp; }
+                if (foldDistance(c->sheet(p, pp.sheet), pp.uv) > c->partThickness) partAway = std::min(partAway, d);
+            }
+            if (partMin < -1e-5f) {
+                int fi = -1;
+                const float fd = foldDistance(c->sheet(p, where.sheet), where.uv, &fi);
+                std::printf("[popup] part %d at %g degrees: lowest signed distance %.4f mm at sheet %d panel %d uv (%.4f, %.4f), %.2f thicknesses from fold %d; outside the fold strips %.4f mm\n",
+                            p, a, partMin * 1000, where.sheet, where.panel, where.uv.x, where.uv.y, fd / c->partThickness, fi, partAway * 1000);
+            }
+            minDist = std::min(minDist, partMin);
+            minAway = std::min(minAway, partAway);
+        }
+        if (a == 0) {
+            for (int p = 0; p < c->partCount(); p++) if (!(c->kind(p) == PopupCard::Kind::VFold && c->vfold(p).alphaA != c->vfold(p).alphaB)) for (const Vector3& q : partPoints(*c, p, 0)) closedMax = std::max(closedMax, q.y);
+        }
+    }
+    // the apex of the first v-fold (the far end of its centre fold) stays on the open side of both pages
+    for (float a : kAngles) {
+        c->pose(a);
+        const float V0 = c->vfold(0).foldLength;
+        const int centre = c->sheet(0).panelAt({ 0.0f, V0 * 0.5f });
+        (void)centre;
+        const Vector3 apexTop = c->point(0, 0, c->sheet(0).panelAt({ 0.001f, 0.001f }), { 0.0f, 0.0f }, 0);
+        minApex = std::min(minApex, std::min(planeDist(c->pageFrame(0), apexTop), planeDist(c->pageFrame(1), apexTop)));
+    }
+    std::printf("[popup] parts vs the surfaces they are glued on: lowest signed distance of any mid-plane point %.4f mm on a fold line (limit -0.2), %.4f mm further than one thickness from a fold line (limit -0.01); first v-fold's far apex %.2f mm from the nearer page; closed (0): highest part point %.2f mm above the fixed page (the closed pages are %.1f mm apart at the free edge)\n",
+                minDist * 1000, minAway * 1000, minApex * 1000, closedMax * 1000, c->depth * std::sin(c->closedAngle * DEG2RAD) * 1000);
+    CHECK(minDist > -2e-4f);                 // on a fold line: a thick hinge cannot be placed by rigid mid-planes; the strip stretches (see popupFoldGive)
+    CHECK(minAway >= -1e-5f);                // anywhere more than one thickness from a fold line: no interpenetration
+    CHECK(minApex > -2e-4f);
+    CHECK(closedMax < c->depth * std::sin(c->closedAngle * DEG2RAD) + 2e-4f);
+}
+
+// The hinge between a glued tab and the piece gives a little (the bridge strip stretches): how far apart are the two panels' ends of the
+// fold line? Reported in thicknesses at the seven angles; both tabs of every v-fold.
+static void popupFoldGive() {
+    auto c = testCard();
+    float worst = 0;
+    for (float a : kAngles) {
+        c->pose(a);
+        for (int p = 0; p < c->partCount(); p++) {
+            if (c->kind(p) != PopupCard::Kind::VFold) continue;
+            Sheet& s = c->sheet(p, 0);
+            for (const auto& g : c->glueEdges(p)) {
+                const Vector2 mid{ (g.uvA.x + g.uvB.x) / 2, (g.uvA.y + g.uvB.y) / 2 };
+                const Vector2 d{ g.uvB.x - g.uvA.x, g.uvB.y - g.uvA.y };
+                const float l = std::sqrt(d.x * d.x + d.y * d.y);
+                int other = -1;
+                for (float side : { 1.f, -1.f }) {
+                    const Vector2 q{ mid.x - d.y / l * 0.0015f * side, mid.y + d.x / l * 0.0015f * side };
+                    int pq = -1;
+                    try { pq = s.panelAt(q); } catch (...) {}
+                    if (pq >= 0 && pq != g.panel) other = pq;
+                }
+                if (other < 0) continue;
+                for (const Vector2& uv : { g.uvA, g.uvB }) {
+                    const float gap = dist3(c->point(p, 0, g.panel, uv), c->point(p, 0, other, uv));
+                    worst = std::max(worst, gap / c->partThickness);
+                }
+            }
+        }
+    }
+    std::printf("[popup] hinge between each glued tab and the piece: the two panels' ends of the fold line are at most %.2f thicknesses apart over 7 angles (limit 2.5)\n", worst);
+    CHECK(worst <= 2.5f);
+}
+
+// The printed (front) side of a box's top and a layer's top faces up (towards the fixed page's inside normal) at every open angle.
+static void popupLayerUp() {
+    auto c = testCard();
+    float worst = 1e9f;
+    for (int p = 0; p < c->partCount(); p++) {
+        if (c->kind(p) != PopupCard::Kind::Step) continue;
+        for (float a : kAngles) {
+            c->pose(a);
+            Sheet& s = c->sheet(p, 0);
+            const auto& st = c->step(p);
+            const float wall = st.wall < 0 ? st.dB : st.wall, top = st.top < 0 ? st.dA : st.top;
+            const Vector2 mid{ 0.005f, st.tabA + wall + top / 2 };   // clear of the layer's window
+            const int q = s.panelAt(mid);
+            const float h = 0.002f;
+            const Vector3 o = c->point(p, 0, q, mid), u = Vector3Subtract(c->point(p, 0, q, { mid.x + h, mid.y }), o), v = Vector3Subtract(c->point(p, 0, q, { mid.x, mid.y + h }), o);
+            const float best = Vector3Normalize(Vector3CrossProduct(v, u)).y;     // object x = u, z = v, front +y: the front normal = z cross x
+            std::printf("[popup] part %d at %g degrees: top panel %d, front normal . page normal %.3f\n", p, a, q, best);
+            worst = std::min(worst, best);
+        }
+    }
+    CHECK(worst > 0.99f);
+}
+
+static void popupPagesRise() {
+    auto c = testCard();
+    float y90 = 0, minY = 1e9f, fixedMax = 0;
+    for (float a : kAngles) {
+        c->pose(a);
+        const Vector3 free = Vector3Transform(c->page(1).point(0, { 0.16f, 0.0f }, c->pageThickness / 2), c->pageMatrix(1));          // the turning page's free edge
+        const Vector3 fixedEdge = Vector3Transform(c->page(0).point(0, { 0.16f, c->depth }, c->pageThickness / 2), c->pageMatrix(0));
+        if (a == 90) y90 = free.y;
+        minY = std::min(minY, free.y);
+        fixedMax = std::max(fixedMax, std::fabs(fixedEdge.y));
+        if (a == 180) CHECK(free.z < -c->depth + 0.001f);                    // flat open, behind the spine
+        if (a == 0) CHECK(free.z > c->depth * 0.99f && free.y > 0);        // closed, over the fixed page
+    }
+    std::printf("[popup] turning page free edge: y %.4f m at 90 (page depth %.2f), lowest y over 0..180 %.4f m (never below the desk plane); fixed page edge stays at |y| <= %.4f\n", y90, c->depth, minY, fixedMax);
+    CHECK(y90 > c->depth * 0.99f);
+    CHECK(minY > -1e-6f);
+    CHECK(fixedMax < 1e-6f);
+}
+
+// The plane of one panel of a part, in card space: a point on its mid-plane and its unit normal.
+static void panelPlane(PopupCard& c, int part, int panel, Vector3* q, Vector3* n) {
+    const auto tri = c.sheet(part).panelTriangles(panel);
+    const Vector3 a = c.point(part, 0, panel, tri[0], 0), b = c.point(part, 0, panel, tri[1], 0), d = c.point(part, 0, panel, tri[2], 0);
+    *q = a;
+    *n = Vector3Normalize(Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(d, a)));
+}
+
+static void popupNested() {
+    auto c = testCard();
+    const int parent = 2, child = 3;
+    const float T = c->partThickness;
+    float worst = 0;
+    for (float a : kAngles) {
+        c->pose(a);
+        const auto& st = c->step(parent);
+        const float um = 0.03f;
+        const int wall = c->sheet(parent).panelAt({ um, st.tabA + st.wall * 0.5f }), top = c->sheet(parent).panelAt({ um, st.tabA + st.wall + st.top * 0.5f });
+        Vector3 qw, nw, qt, nt;
+        panelPlane(*c, parent, wall, &qw, &nw);
+        panelPlane(*c, parent, top, &qt, &nt);
+        const auto glue = c->glueEdges(child);
+        // glue[0] lies on the top's outer face, glue[1] on the wall's (or the other way round): each end sits T/2 off the parent's mid-plane
+        for (const auto& g : glue)
+            for (float f : { 0.0f, 0.5f, 1.0f }) {
+                const Vector3 w = Vector3Lerp(g.wantA, g.wantB, f);
+                const float dw = std::fabs(Vector3DotProduct(Vector3Subtract(w, qw), nw)), dt = std::fabs(Vector3DotProduct(Vector3Subtract(w, qt), nt));
+                worst = std::max(worst, std::min(std::fabs(dw - T / 2), std::fabs(dt - T / 2)));
+            }
+        // and the tabs as built: the child's glue edge as built is on the same surface
+        for (const auto& g : glue) {
+            const float dw = std::fabs(Vector3DotProduct(Vector3Subtract(g.a, qw), nw)), dt = std::fabs(Vector3DotProduct(Vector3Subtract(g.a, qt), nt));
+            worst = std::max(worst, std::min(std::fabs(dw - T / 2), std::fabs(dt - T / 2)));
+        }
+    }
+    std::printf("[popup] nested v-fold: its glue lines lie on its parent's outer faces (top, first wall), built and wanted, within %.4f mm at every open angle (limit 0.1)\n", worst * 1000);
+    CHECK(worst < 1e-4f);
+}
+
+static void popupPull() {
+    auto c = testCard();
+    const int pl = 5;
+    float worstLink = 0, worstPin = 0, worstPivot = 0, worstAngle = 0;
+    const PopupCard::Pull& P = c->pull(pl);
+    for (float s : { 0.0f, 0.01f, 0.02f, 0.03f, P.stroke }) {
+        c->pulls = { s };
+        c->pose(180);
+        // closed form: the flap angle, recomputed here from the pins
+        const double dx = P.sliderX - P.pivot.x, dy = (c->depth + s - P.sliderLength + P.pinOffset) - P.pivot.y;
+        const double R = std::sqrt(dx * dx + dy * dy), K = (R * R + P.crank * P.crank - P.link * P.link) / (2 * P.crank);
+        const double theta = (std::atan2(dy, dx) + std::acos(K / R)) * RAD2DEG;
+        worstAngle = std::max(worstAngle, (float)std::fabs(theta - c->flapAngle(pl, s)));
+        const PopupFrame A = c->pageFrame(0);
+        auto planar = [&](Vector3 q) { return Vector2{ Vector3DotProduct(Vector3Subtract(q, A.o), A.x), Vector3DotProduct(Vector3Subtract(q, A.o), A.y) }; };
+        const Vector2 sliderPin = planar(c->point(pl, 0, 0, { P.sliderWidth / 2, P.pinOffset }, 0));
+        const Vector2 linkA = planar(c->point(pl, 1, 0, { 0, 0 }, 0)), linkB = planar(c->point(pl, 1, 0, { 0, P.link }, 0));
+        const Vector2 crankPin = planar(c->point(pl, 2, 0, { P.crank, 0 }, 0)), pivot = planar(c->point(pl, 2, 0, { 0, 0 }, 0));
+        worstPin = std::max(worstPin, std::max(Vector2Distance(sliderPin, linkA), Vector2Distance(linkB, crankPin)));
+        worstLink = std::max(worstLink, std::fabs(Vector2Distance(linkA, linkB) - P.link));
+        worstPivot = std::max(worstPivot, Vector2Distance(pivot, P.pivot));
+        if (s == 0.02f) std::printf("[popup] pull tab at 20 mm: flap angle %.3f degrees (closed form %.3f)\n", c->flapAngle(pl, s), theta);
+    }
+    std::printf("[popup] pull tab over 5 strokes: flap angle vs closed form %.2g deg; link ends vs slider/crank pins %.2g m; link length error %.2g m; flap pivot drift %.2g m\n", worstAngle, worstPin, worstLink, worstPivot);
+    CHECK(worstAngle < 1e-3f);
+    CHECK(worstPin < 1e-5f);
+    CHECK(worstLink < 1e-5f);
+    CHECK(worstPivot < 1e-5f);
+    // the flap really turns when the tab is pulled
+    CHECK(std::fabs(c->flapAngle(pl, P.stroke) - c->flapAngle(pl, 0)) > 20.0f);
+}
+
+static void popupRefused() {
+    auto expect = [](const char* what, const std::function<void(PopupCard&)>& f, const char* word) {
+        PopupCard c;
+        try { f(c); }
+        catch (const std::invalid_argument& e) {
+            const bool ok = std::string(e.what()).find(word) != std::string::npos;
+            std::printf("[popup] refused (%s): %s\n", what, e.what());
+            CHECK(ok);
+            return;
+        }
+        std::fprintf(stderr, "FAIL: %s was not refused\n", what);
+        failures++;
+    };
+    expect("v-fold too small for its glue angles", [](PopupCard& c) { PopupCard::VFold v; v.alphaA = v.alphaB = 35; v.phiA = v.phiB = 20; c.addVFold(v); }, "cannot reach");
+    expect("v-fold profile outside its wedge", [](PopupCard& c) { PopupCard::VFold v; v.profile = { { 0.04f, 0.05f } }; c.addVFold(v); }, "wedge");
+    expect("step that cannot reach its second glue line", [](PopupCard& c) { PopupCard::Step s; s.wall = 0.01f; s.top = 0.01f; c.addStep(s); }, "cannot reach");
+    expect("v-fold on a part that is not a step", [](PopupCard& c) { PopupCard::VFold a; a.alphaA = a.alphaB = 35; a.phiA = a.phiB = 45; c.addVFold(a); PopupCard::VFold b; b.onPart = 0; c.addVFold(b); }, "step");
+    {   // a grid of angles and tab starts: whatever is geometrically feasible must build (a refusal may only be a feasibility one)
+        int built = 0, refusedFeasibility = 0, badSheet = 0;
+        for (float alpha : { 25.f, 35.f, 45.f, 60.f })
+            for (float phi : { 28.f, 36.f, 45.f, 50.f, 55.f, 62.f, 70.f })
+                for (float tabStart : { 0.f, 0.004f, 0.012f, 0.02f })
+                    for (float tw : { 0.006f, 0.012f }) {
+                        PopupCard c;
+                        PopupCard::VFold v; v.alphaA = v.alphaB = alpha; v.phiA = v.phiB = phi; v.tabStart = tabStart; v.tabWidth = tw;
+                        try { c.addVFold(v); built++; }
+                        catch (const std::exception& e) {
+                            const std::string m = e.what();
+                            if (m.find("Sheet:") != std::string::npos || m.find("did not cut") != std::string::npos) {
+                                badSheet++;
+                                std::printf("[popup] alpha %g phi %g tabStart %g tab %g did not build: %.100s\n", alpha, phi, tabStart, tw, e.what());
+                            } else refusedFeasibility++;
+                        }
+                    }
+        std::printf("[popup] v-fold grid: %d built, %d refused as infeasible, %d failed in the sheet (must be 0)\n", built, refusedFeasibility, badSheet);
+        CHECK(badSheet == 0);
+        CHECK(built > 100);
+    }
+}
+
+static void popupPureInOpen() {
+    auto c = testCard();
+    c->pose(75);
+    const Vector3 first = c->point(2, 0, 0, { 0.02f, 0.05f }, 0);
+    c->pose(20); c->pose(160);
+    c->pose(75);
+    const Vector3 again = c->point(2, 0, 0, { 0.02f, 0.05f }, 0);
+    std::printf("[popup] same open angle after other angles: point differs by %.3g\n", dist3(first, again));
+    CHECK(dist3(first, again) == 0);
+}
+
+// ---- popup render checks: a red tent on a cream card on a green desk, lit, seen from the front and from above
+static bool isRed(Color c) { return c.r > 60 && c.r > 2 * c.g + 30 && c.r > 2 * c.b + 30; }
+static bool isDesk(Color c) { return c.g > 120 && c.r < 110 && c.b < 110; }
+static Image popupImage(float open, const Camera3& cam, const char* png, PopupCardPtr* keep = nullptr) {
+    Stage st;
+    st.scene->camera.position = cam.pos; st.scene->camera.target = cam.target; st.scene->camera.fov = cam.fov;
+    auto sun = Light::directional({ 1, 5, 3 }, WHITE, 1.4f, false);
+    st.scene->lights.push_back(sun);
+    st.scene->ambient = 0.6f;
+    g3d::Material desk; desk.color = mkColor(0x30a050);
+    Object3D* slab = st.scene->add(Geometry::box(2, 0.2f, 2), desk);
+    slab->position = { 0.1f, -0.1f - 0.0003f, 0 };
+    auto c = std::make_shared<PopupCard>();
+    c->width = 0.2f;
+    PopupCard::VFold tent; tent.x = 0.10f; tent.alphaA = tent.alphaB = 35; tent.phiA = tent.phiB = 45;
+    tent.dress = [](Sheet& s) { s.front.color = s.back.color = { 220, 30, 30, 255 }; };
+    c->addVFold(tent);
+    c->open = open;
+    addPopupCard(*st.scene, c);
+    if (keep) *keep = c;
+    Image img = st.at(1);
+    if (png) ExportImage(img, png);
+    return img;
+}
+
+// Stacked flat layers (a layer or box folded flat at 180 degrees) render opaque, as bright as the page beside them. `viaCard` uses PopupCard::paper;
+// otherwise the Sheet::paper path (light-through-layers share left on), which is what a script that called Sheet::paper on a part would get.
+static float stackBrightness(bool viaCard) {
+    Stage st;
+    const Camera3 cam{ { 0.1f, 0.45f, 0.12f }, { 0.1f, 0, 0.06f }, 30 };
+    st.scene->camera.position = cam.pos; st.scene->camera.target = cam.target; st.scene->camera.fov = cam.fov;
+    st.scene->lights.push_back(Light::directional({ 1, 5, 3 }, WHITE, 0.6f, false));
+    st.scene->ambient = 0.25f;
+    g3d::Material desk; desk.color = mkColor(0x30a050);
+    st.scene->add(Geometry::box(2, 0.2f, 2), desk)->position = { 0.1f, -0.1003f, 0 };
+    auto c = std::make_shared<PopupCard>();
+    c->width = 0.2f;
+    PopupCard::Step s; s.x0 = 0.05f; s.x1 = 0.15f; s.dA = 0.03f; s.dB = 0.06f;
+    const int p = c->addStep(s);
+    const Color cream{ 200, 190, 170, 255 };
+    for (int which : { -2, -1 }) {
+        if (viaCard) c->paper(which, 0, cream, cream);
+        else { c->page(which + 2).paper(cream, cream, 0.9f); }
+    }
+    for (int k = 0; k < c->sheetCount(p); k++) {
+        if (viaCard) c->paper(p, k, cream, cream);
+        else {
+            Sheet& sh = c->sheet(p, k);
+            sh.paper(cream, cream, 0.9f);
+            sh.front.translucency = sh.back.translucency = 0;           // what the old binding did: zero translucency, leave the layer share on
+            sh.front.vertexTranslucency = sh.back.vertexTranslucency = false;
+        }
+    }
+    c->open = 180;
+    addPopupCard(*st.scene, c);
+    Image img = st.at(1);
+    ExportImage(img, viaCard ? "out/paper/popup-stack-card.png" : "out/paper/popup-stack-sheet.png");
+    auto lum = [&](Vector3 w) { const Vector2 px = project(w, cam); const Color q = GetImageColor(img, (int)px.x, (int)px.y); return 0.3f * q.r + 0.59f * q.g + 0.11f * q.b; };
+    const float page = lum({ 0.02f, 0, 0.05f });
+    const Vector3 onStack = { 0.10f, 0, 0.075f };      // inside the strip, away from its outline
+    return lum(onStack) / page;
+}
+
+// Engine check, no card involved: a sheet folded into a 4-layer accordion and painted with plain Sheet::paper() (light through layers and the
+// contact skirt on, as paper() leaves them) must show the paper's colour on top, as bright as a single flat sheet of the same paper beside it.
+static float accordionBrightness(const char* png) {
+    Stage st;
+    const Camera3 cam{ { 0.075f, 0.30f, 0.05f }, { 0.075f, 0, 0.05f }, 30 };
+    st.scene->camera.position = cam.pos; st.scene->camera.target = cam.target; st.scene->camera.fov = cam.fov;
+    st.scene->lights.push_back(Light::directional({ 1, 5, 3 }, WHITE, 0.6f, false));
+    st.scene->ambient = 0.25f;
+    g3d::Material desk; desk.color = mkColor(0x30a050);
+    st.scene->add(Geometry::box(2, 0.2f, 2), desk)->position = { 0.1f, -0.1003f, 0 };
+    const Color cream{ 200, 190, 170, 255 };
+    auto fold = std::make_shared<Sheet>();
+    fold->rect(0, 0, 0.2f, 0.1f);
+    fold->addFold({ 0.05f, -1 }, { 0.05f, 1 }, 180);
+    fold->addFold({ 0.10f, -1 }, { 0.10f, 1 }, -180);
+    fold->addFold({ 0.15f, -1 }, { 0.15f, 1 }, 180);
+    fold->root = fold->panelAt({ 0.025f, 0.05f });
+    fold->paper(cream, cream, 0.9f);
+    auto flat = std::make_shared<Sheet>();
+    flat->rect(0, 0, 0.05f, 0.1f);
+    flat->paper(cream, cream, 0.9f);
+    addSheet(*st.scene, fold);
+    addSheet(*st.scene, flat)->position = { 0.1f, 0, 0 };
+    Image img = st.at(1);
+    ExportImage(img, png);
+    auto lum = [&](Vector3 w) { const Vector2 px = project(w, cam); const Color q = GetImageColor(img, (int)px.x, (int)px.y); return 0.3f * q.r + 0.59f * q.g + 0.11f * q.b; };
+    return lum({ 0.025f, 0, 0.05f }) / lum({ 0.125f, 0, 0.05f });
+}
+
+static void popupRender() {
+    std::filesystem::create_directories("out/paper");
+    {
+        const float r = accordionBrightness("out/paper/accordion-stack.png");
+        std::printf("[paper] four paper layers stacked flat under plain Sheet::paper: top brightness relative to a single sheet %.3f (must be >= 0.97)\n", r);
+        CHECK(r >= 0.97f);
+    }
+    {
+        const float good = stackBrightness(true), bad = stackBrightness(false);
+        std::printf("[popup] a box folded flat at 180 degrees, brightness relative to the page beside it: with PopupCard::paper %.2f, with Sheet::paper and the light share left on %.2f\n", good, bad);
+        CHECK(good > 0.97f);
+        CHECK(bad > 0.97f);                     // plain Sheet::paper keeps the colour inside a stacked strip (its contact skirt only rings the outline)
+    }
+    // Front view at 90: the tent stands (red pixels above the page's far edge), the desk shows nowhere inside the fixed page
+    const Camera3 front{ { 0.1f, 0.10f, 0.45f }, { 0.1f, 0.05f, 0 }, 35 };
+    PopupCardPtr c;
+    Image a = popupImage(90, front, "out/paper/popup-front-90.png", &c);
+    int redUp = 0, redAll = 0, deskIn = 0, inside = 0;
+    const Vector2 f0 = project({ 0.0f, 0, 0.14f }, front), f1 = project({ 0.2f, 0, 0.14f }, front);
+    const Vector2 s0 = project({ 0.0f, 0, 0.0f }, front), s1 = project({ 0.2f, 0, 0.0f }, front);
+    const Vector2 quad[4] = { { s0.x + 3, s0.y + 3 }, { s1.x - 3, s1.y + 3 }, { f1.x - 3, f1.y - 3 }, { f0.x + 3, f0.y - 3 } };
+    const Vector2 spineA = project({ 0.1f, 0, 0 }, front);
+    for (int y = 0; y < a.height; y++)
+        for (int x = 0; x < a.width; x++) {
+            const Color p = GetImageColor(a, x, y);
+            if (isRed(p)) { redAll++; if (y < spineA.y - 4) redUp++; }
+            if (insideQuad({ (float)x, (float)y }, quad)) { inside++; if (isDesk(p)) deskIn++; }
+        }
+    std::printf("[popup] render at 90 from the front: %d part-colour pixels (%d above the spine line); desk pixels inside the fixed page %d of %d\n", redAll, redUp, deskIn, inside);
+    CHECK(redUp > 40);
+    CHECK(deskIn == 0);
+    // Closed seen from above: the turning page lies on the tent: no part colour shows
+    const Camera3 top{ { 0.1f, 0.5f, 0.07f }, { 0.1f, 0, 0.07f }, 30 };
+    Image z = popupImage(0, top, "out/paper/popup-closed-top.png");
+    int redClosed = 0;
+    for (int y = 0; y < z.height; y++) for (int x = 0; x < z.width; x++) if (isRed(GetImageColor(z, x, y))) redClosed++;
+    std::printf("[popup] closed card from above: %d part-colour pixels (the turning page covers the pieces)\n", redClosed);
+    CHECK(redClosed == 0);
+    // Tabs against the pages, from above at 90 degrees: no cream paper speckling through the tab (z-fighting)
+    const Camera3 above{ { 0.1f, 0.30f, 0.12f }, { 0.1f, 0, 0.04f }, 28 };
+    PopupCardPtr c2;
+    Image t = popupImage(90, above, "out/paper/popup-tab-top.png", &c2);
+    int tabPix = 0, tabBad = 0;
+    for (const auto& g : { c2->glueEdges(0)[0] }) {          // the tab on the fixed page (the other stands on the vertical page, edge-on from above)
+        Sheet& sh = c2->sheet(0);
+        const auto tri = sh.panelTriangles(g.panel);
+        for (size_t i = 0; i + 2 < tri.size(); i += 3) {
+            const Vector2 cen{ (tri[i].x + tri[i + 1].x + tri[i + 2].x) / 3, (tri[i].y + tri[i + 1].y + tri[i + 2].y) / 3 };
+            for (int u = 1; u < 12; u++) for (int v = 1; v < 12 - u; v++) {
+                const float wa = u / 12.f, wb = v / 12.f, wc = 1 - wa - wb;
+                Vector2 q{ tri[i].x * wa + tri[i + 1].x * wb + tri[i + 2].x * wc, tri[i].y * wa + tri[i + 1].y * wb + tri[i + 2].y * wc };
+                q = { cen.x + (q.x - cen.x) * 0.8f, cen.y + (q.y - cen.y) * 0.8f };
+                const Vector2 px = project(c2->point(0, 0, g.panel, q, 0), above);
+                if (px.x < 0 || px.y < 0 || px.x >= t.width || px.y >= t.height) continue;
+                tabPix++;
+                if (!isRed(GetImageColor(t, (int)px.x, (int)px.y))) tabBad++;
+            }
+        }
+    }
+    std::printf("[popup] tab areas of the first v-fold, seen from above at 90: %d samples, %d not part colour (z-fight / tab hidden)\n", tabPix, tabBad);
+    CHECK(tabPix > 100);
+    CHECK(tabBad <= tabPix / 50);
+    // purity: the same angle after another angle gives the same image
+    popupImage(30, front, nullptr);
+    Image b = popupImage(90, front, nullptr);
+    long diff = 0;
+    for (int y = 0; y < a.height; y++) for (int x = 0; x < a.width; x++) { const Color p = GetImageColor(a, x, y), q = GetImageColor(b, x, y); diff += std::abs(p.r - q.r) + std::abs(p.g - q.g) + std::abs(p.b - q.b); }
+    std::printf("[popup] render at 90 again after 30: summed pixel difference %ld\n", diff);
+    CHECK(diff == 0);
+}
+
 int main() try {
     SetTraceLogLevel(LOG_WARNING);
+    popupGlue();
+    popupGlue(0.0005f);             // and with 0.5 mm pieces
+    popupRigid();
+    popupNoPenetration();
+    popupPagesRise();
+    popupLayerUp();
+    popupFoldGive();
+    popupNested();
+    popupPull();
+    popupRefused();
+    popupPureInOpen();
     foldDirections();
     hingePoints();
     accordion();
@@ -1085,6 +1636,7 @@ int main() try {
         return failures ? 1 : 77;
     }
     std::filesystem::create_directories("out/paper");
+    popupRender();
     printOrientation();
     drawnEdgeIsCrisp();
     lyingOnASlab();

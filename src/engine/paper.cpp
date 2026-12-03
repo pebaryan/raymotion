@@ -550,6 +550,14 @@ std::vector<Rig> solveRigs(Sheet& s, const std::vector<int>& order, const std::v
         const double axis[3] = { -S[2], 0, S[0] };
         const double pivot[3] = { f.a.u, h0, f.a.v };
         rig[(size_t)p] = mul(rig[(size_t)parent[(size_t)p]], turnAbout(axis, pivot, ang));
+        const float* gv = fo.give;
+        if (gv[0] != 0 || gv[1] != 0 || gv[2] != 0 || gv[3] != 0 || gv[4] != 0 || gv[5] != 0) {   // the hinge gives: a small shift and turn of the child, in its flat frame
+            Rig give;
+            const double rl = std::sqrt((double)gv[3] * gv[3] + (double)gv[4] * gv[4] + (double)gv[5] * gv[5]);
+            if (rl > 1e-12) { const double k[3] = { gv[3] / rl, gv[4] / rl, gv[5] / rl }, o[3] = { f.a.u, 0, f.a.v }; give = turnAbout(k, o, rl); }
+            give.t[0] += gv[0]; give.t[1] += gv[1]; give.t[2] += gv[2];
+            rig[(size_t)p] = mul(rig[(size_t)p], give);
+        }
     }
     return rig;
 }
@@ -1001,7 +1009,7 @@ void applyLayers(const Sheet& s, const Built& b, const Pose& pose, const Flat& f
 }
 
 // The contact skirt on the object's y = 0 plane: a footprint of each panel, darkest where the paper touches.
-SheetMeshData poseContact(const Sheet& s, const Flat& f, const Pose& pose) {
+SheetMeshData poseContact(const Sheet& s, const Built& b, const Flat& f, const Pose& pose) {
     SheetMeshData d;
     const size_t verts = f.panel.size();
     d.position.resize(verts * 3);
@@ -1014,7 +1022,22 @@ SheetMeshData poseContact(const Sheet& s, const Flat& f, const Pose& pose) {
         d.position[3 * i] = q.x; d.position[3 * i + 1] = y; d.position[3 * i + 2] = q.z;
         d.normal[3 * i + 1] = 1;
         const double high = std::max(0.0, (double)q.y - s.thickness / 2 - s.lift) / 0.012;
-        const double alpha = f.aux[i] > 0.5 ? 0 : (double)s.contactShadow / (1 + high * high);
+        // The skirt darkens the ground beside the sheet, never paper: where another panel lies below this plane (a layer folded
+        // under it) the skirt would be drawn over that paper, so it fades out there.
+        bool overPaper = false;
+        for (size_t o = 0; o < pose.m.size() && !overPaper; o++) {
+            const Matrix& mo = pose.m[o];
+            const double ny = mo.m5;
+            if (std::fabs(ny) < 0.3) continue;
+            const double hy = mo.m13 - ((double)mo.m4 * (q.x - mo.m12) + (double)mo.m6 * (q.z - mo.m14)) / ny;
+            const double top = hy + s.thickness / (2 * std::fabs(ny));
+            if (top >= (double)y - 1e-7) continue;
+            const double dx = q.x - mo.m12, dy = hy - mo.m13, dz = q.z - mo.m14;
+            const P2 pt{ dx * mo.m0 + dy * mo.m1 + dz * mo.m2, dx * mo.m8 + dy * mo.m9 + dz * mo.m10 };
+            for (const Tri& t : b.coarse[o])
+                if (area2(t[0], t[1], pt) >= -1e-6 && area2(t[1], t[2], pt) >= -1e-6 && area2(t[2], t[0], pt) >= -1e-6) { overPaper = true; break; }
+        }
+        const double alpha = (f.aux[i] > 0.5 || overPaper) ? 0 : (double)s.contactShadow / (1 + high * high);
         d.color[4 * i + 3] = (unsigned char)std::lround(std::clamp(alpha, 0.0, 1.0) * 255);
     }
     return d;
@@ -1030,7 +1053,7 @@ SheetMesh poseAll(Sheet& s, const Built& b) {
         applyLayers(s, b, pose, b.flat.front, m.front);
         applyLayers(s, b, pose, b.flat.back, m.back);
     }
-    if (!b.flat.contact.pos.empty()) m.contact = poseContact(s, b.flat.contact, pose);
+    if (!b.flat.contact.pos.empty()) m.contact = poseContact(s, b, b.flat.contact, pose);
     return m;
 }
 

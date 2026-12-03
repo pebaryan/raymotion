@@ -65,6 +65,7 @@ public:
         Vector2 a, b;                                   // the fold line, a segment that crosses the sheet
         float angle = 0;                                // degrees, + valley, - mountain, 0 flat; set per frame
         Crease crease = Crease::Auto;                   // the ink line's style: origami convention, valley dashed, mountain dash-dot
+        float give[6] = { 0, 0, 0, 0, 0, 0 };           // the hinge gives a little: a shift (u, h, v metres) and a turn (rotation vector, radians, about the fold line start) of the child, applied before the fold. Pop-up cards use it so a glued tab sits exactly on its page; the bridge strip stretches to match
     };
     // Fold lines. A line splits the panels it crosses; it must run from edge to edge (the outline,
     // a hole or a cut): ends hidden inside a panel are an error, and so are folds that join the

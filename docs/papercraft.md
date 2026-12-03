@@ -195,9 +195,60 @@ colour close to the print border hides it.
 `Object3D`. See `docs/scripting.md` for the keys. Scripts rebuild their scene every frame, so set the
 fold angles straight from the frame in `draw`.
 
+## Pop-up cards
+
+`g3d::PopupCard` (`include/rmtn/popup.hpp`, `src/engine/popup.cpp`) is a card of two pages on a spine with parts glued to
+it. Every page and every piece is a `g3d::Sheet`, so each has a print, the paper look, an ink and a cut edge. The pose of
+every part is **solved** from the open angle by closed-form geometry; nothing is placed by hand, so glue lines cannot drift.
+
+**Card space** (metres, degrees). The spine is the x axis, 0 to `width`. The *fixed* page lies on the desk on y = 0 and runs
+towards the viewer (+z), its inside face up. The *turning* page is behind it: with open angle `a` it lies in the plane through
+the spine with direction (0, sin a, cos a): 0 is closed flat on top of the fixed page, 90 stands, 180 is flat open on the
+desk towards -z. It rises off the desk and closes on top of the fixed page, never through it. The card never quite closes
+(`closedAngle`, default 2 degrees), so the layers of a closed card have room; angles below it behave as it.
+The fixed page's sheet coordinates are (u along the spine, v from the spine towards the viewer); the turning page's v runs from
+its free edge to the spine.
+
+**Mechanisms** (each `addX` solves its geometry at once and throws `std::invalid_argument` with the reason when impossible:
+a piece too small to reach, a profile outside its wedge, a step that cannot reach its second glue line at any open angle in
+a 2.5 degree sweep, a pull tab whose link cannot reach):
+
+* **V-fold** (`addVFold`, `VFold`): a piece glued across the spine at two angles; it stands as the card opens and lies flat
+  when closed. Flat layout: from the apex S on the spine at `x`, the centre fold (length `foldLength`), and two glue lines
+  (`glueLength`) at the paper angles `phiA` / `phiB` from it. On the card, line A lies on the fixed page at `alphaA` from the
+  spine, line B on the turning page at `alphaB`. The centre fold is the intersection of two cones (closed form). Needs
+  |phiA - phiB| <= |alphaA - alphaB| and phiA + phiB >= alphaA + alphaB; it lies flat when closed only if
+  alphaA = alphaB (otherwise it is a tent that sticks out of a closed card), and opens flat at 180 only if the angle sums are
+  equal. Each glue line has a tab (`tabWidth`, starting `tabStart` from the spine, where the pages meet). `profile` is the free
+  edge of each panel as (s, w) points (s along the centre fold, w across it, inside the wedge); empty = a triangle.
+* **Parallel fold, box or step** (`addStep`, `Step`): a strip glued on the fixed page at distance `dA` from the spine, rising
+  by a wall to a top glued on the turning page at `dB`; every fold parallel to the spine. The default wall = dB, top = dA is a
+  parallelogram (the four-bar linkage of pages, wall and top): a box standing rectangular at 90, flat at 0 and 180. Other
+  lengths solve the four-bar by circle-circle intersection. `windows` cut holes in the top.
+* **Floating layer** (`addLayer`): a step whose wall and tabs are two narrow supports (`supportWidth`, default 12 mm) at the
+  ends, so the top floats parallel to the base as a flat piece, a sign or a cloud.
+* **Pull tab** (`addPull`, `Pull`): a slider slides out of the fixed page's front edge; a link joins its pin to a crank pin
+  on a flap that turns about a pivot on the page. Slider-crank in closed form: the flap angle is atan2(dy, dx) + acos(K / R)
+  (R the pin-to-pivot distance, K from the crank and link lengths); `flapAngle(part, stroke)` returns it. `pulls[i]` is the
+  stroke of pull `i` at this frame.
+* **Nesting**: a v-fold can be glued on a step (`VFold::onPart`), across its top and its first wall, one level; a deeper
+  nest, or a piece on anything but a step, is refused.
+**Paper thickness: folds give a little, like real card.** The sheets are solved as planes meeting at hinge lines, then posed by fold angles. Rigid thick panels cannot close both glue lines of a v-fold (about 16 equations against 9 unknowns), so a glued tab is fixed to its page exactly: its vertices sit on the page surface, offset by the page's and the tab's half thicknesses, and the glue error is 0 (below 1e-5 mm in the tests). The residual is taken up by the tab-to-piece fold, as in real card: `Sheet::Fold::give` (a shift and a turn of the child, default zero) lets the fold's bridge strip stretch and twist. The three fold angles and the gives are fitted together (Gauss-Newton) so the gives are as small as possible; at 0.25 mm the two ends of a tab's fold line stay within 1.7 thicknesses of each other at 0, 30, 60, 90, 120, 150 and 180 degrees (the test limit is 2.5). Steps and layers close exactly with no give. Pieces are 0.25 mm card stock (`partThickness`), the pages 0.6 mm; a tab's back face rests on the page face, so tabs never z-fight with pages, nested pieces glue on their parent's outer faces (half its thickness out), and the layers of a closed card stack in glue order.
+so tabs never z-fight with pages, and the layers of a closed card stack in glue order.
+
+**Queries** (card space, current angles): `point(part, k, panel, uv, h)`, `glueEdges(part)` (the ends of each glue line as
+built and as wanted, with the surface), `pageFrame(which)`, `surfacesOf(part)`, `partCount()`, `kind(part)`, `flapAngle`.
+
+**Scene and scripts.** `g3d::addPopupCard(scene, card)` adds a group with one object per sheet; set `card->open` (and
+`pulls`) in `card->up` or before adding. In a script: `g3d::popupCard()`, `setSize`, `setOpen`, `addVFold` / `addVFoldShaped` /
+`addVFoldOn`, `addStep` / `addStepWindowed`, `addLayer` / `addLayerWindowed`, `addPull`, `setPull`, then `paper` and
+`drawFront` / `drawBack` per sheet (part -2 is the fixed page, -1 the turning page), and `Scene3D.addPopupCard`; see
+`docs/scripting.md`. `examples/scripts/popup_card.as` opens a card with a box, a v-fold on it, a tree, a floating layer and a
+pull tab. Tests: `tests/paper_tests.cpp` (glue edges within 0.1 mm over 1596 samples at 0..180; panels rigid to 1e-5 m;
+nothing through pages; pull tab against the closed form; refusals; a render at 90 and tab speckle).
+
 ### What is not here yet
 
-Pop-up mechanisms built on these queries (P3),
-unfolding a mesh into a net (P4). **P1 limit:** the creases must form a tree, so a crease pattern with a cycle is refused (fold in half, then in
+Unfolding a mesh into a net (P4). **P1 limit:** the creases must form a tree, so a crease pattern with a cycle is refused (fold in half, then in
 half again; origami vertices). Consistent cycles are planned (the origami crane prefab in P5 needs them). An accordion of parallel folds gives
 the same quarter-size stack.

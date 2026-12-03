@@ -118,7 +118,7 @@ Material paperMaterial(Color color, float thickness, bool fibre) {
     m.vertexTranslucency = true;
     if (fibre) {
         m.dynamicNormalMap = paperFibreMap();
-        m.normalScale = 1;
+        m.normalScale = 0.3f;                      // a faint tooth at card-viewing distance (1 read as stucco on a 0.3 m card)
         m.normalTile = { 1, 1 };                      // a Sheet sets the repeat from its size; a mesh sets its own
     }
     return m;

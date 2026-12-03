@@ -347,6 +347,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   A paper look (`Sheet::paper`): matte material with a fibre normal map made in code, light through
   thin paper that is darker where layers double, cut-edge colour, dashed/dash-dot ink on creases,
   per-panel curl, and a contact shadow; `examples/scripts/paper_sampler.as` shows each.
+* Pop-up cards (`g3d::PopupCard`, `docs/papercraft.md`): two pages on a spine, the turning one rising off the desk and
+  closing on top of the fixed one, with glued parts whose poses are solved in closed form from the open angle: a v-fold,
+  a parallel-fold box, a floating layer, a pull tab (slider-crank), and a v-fold on a box. Every page and piece is a
+  paper `Sheet`; impossible pieces are refused with a reason. `examples/scripts/popup_card.as` opens and closes one.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,
