@@ -568,8 +568,92 @@ Matrix Sheet::panelMatrix(int panel) {
     if (panel < 0 || panel >= (int)all.size()) throw std::out_of_range("Sheet: no panel " + std::to_string(panel));
     return all[(size_t)panel];
 }
+// ------------------------------------------------------------------ curl
+namespace {
+
+// One curled panel's bend, in the panel's flat (u, v) frame: the arc starts on the axis line (through
+// `o`, direction `ax`) and bends along `d`, the unit direction in the plane away from it.
+struct CurlFrame {
+    bool on = false;
+    double kappa = 0;                   // curvature, 1/m
+    P2 o{}, ax{}, d{};
+};
+
+// Where a flat point (x = u, y = height, z = v) and its normal go under the bend. The surface at distance s
+// from the axis turns by phi = kappa s about the axis: it is an arc of radius 1/kappa, so the hinge line (s = 0)
+// does not move at all, and its tangent is the flat panel's.
+void bendLocal(const CurlFrame& c, Vector3& p, Vector3& n) {
+    if (!c.on) return;
+    const double wu = p.x - c.o.u, wv = p.z - c.o.v;
+    const double s = wu * c.d.u + wv * c.d.v, t = wu * c.ax.u + wv * c.ax.v;
+    const double phi = c.kappa * s, sn = std::sin(phi), cs = std::cos(phi);
+    const double sinc = std::fabs(phi) < 1e-4 ? 1 - phi * phi / 6 : sn / phi;
+    const double versed = std::fabs(phi) < 1e-4 ? phi / 2 : (1 - cs) / phi;         // (1 - cos phi) / phi
+    const double along = s * sinc - (double)p.y * sn, up = s * versed + (double)p.y * cs;
+    const double nd0 = n.x * c.d.u + n.z * c.d.v, nt = n.x * c.ax.u + n.z * c.ax.v;
+    const double nd = nd0 * cs - n.y * sn, ny = nd0 * sn + n.y * cs;
+    p.x = (float)(c.o.u + c.ax.u * t + c.d.u * along);
+    p.z = (float)(c.o.v + c.ax.v * t + c.d.v * along);
+    p.y = (float)up;
+    n = { (float)(c.d.u * nd + c.ax.u * nt), (float)ny, (float)(c.d.v * nd + c.ax.v * nt) };
+}
+
+// The bend of every curled panel at the current angles. Throws for a panel nothing may curl.
+std::vector<CurlFrame> curlFrames(Sheet& s) {
+    const auto L = s.layout();
+    const int n = (int)L->panels.size();
+    std::vector<CurlFrame> out((size_t)n);
+    for (const Sheet::Curl& c : s.curls) {
+        if (c.panel < 0 || c.panel >= n) throw std::out_of_range("Sheet: curl on panel " + std::to_string(c.panel) + ", which does not exist");
+        if (!std::isfinite(c.angle) || !std::isfinite(c.axis)) fail("curl angle and axis must be finite");
+        for (int q = 0; q < n; q++)
+            if (s.panelParent(q) == c.panel)
+                fail(fmt("panel %g cannot curl: other panels hang from it and a bend would tear their hinges (curl a leaf panel, or a sheet with one panel)", c.panel));
+        if (c.angle == 0) continue;
+        const auto& tris = L->panels[(size_t)c.panel];
+        double ca = 0, cu = 0, cv = 0;                                  // area centroid
+        for (const Tri& t : tris) {
+            const double a = area2(t[0], t[1], t[2]);
+            ca += a; cu += a * (t[0].u + t[1].u + t[2].u) / 3; cv += a * (t[0].v + t[1].v + t[2].v) / 3;
+        }
+        if (ca <= 0) continue;
+        const P2 centre{ cu / ca, cv / ca };
+        CurlFrame f;
+        const int fold = s.panelFold(c.panel);
+        if (fold >= 0) {
+            const FoldGeom& g = L->folds[(size_t)fold];
+            const double side = g.dist(centre) >= 0 ? 1 : -1;
+            f.o = g.a; f.ax = g.dir; f.d = { g.n.u * side, g.n.v * side };
+        } else {
+            const double ang = (double)c.axis * 3.14159265358979323846 / 180;
+            f.o = centre; f.ax = { std::cos(ang), std::sin(ang) }; f.d = { -f.ax.v, f.ax.u };
+        }
+        double reach = 0;                                               // the farthest a vertex is from the axis
+        for (const Tri& t : tris)
+            for (const P2& p : t) reach = std::max(reach, std::fabs((p.u - f.o.u) * f.d.u + (p.v - f.o.v) * f.d.v));
+        if (reach <= 0) continue;
+        f.kappa = (double)c.angle * 3.14159265358979323846 / 180 / reach;
+        f.on = true;
+        out[(size_t)c.panel] = f;
+    }
+    return out;
+}
+
+}  // namespace
+
 Vector3 Sheet::point(int panel, Vector2 uv, float h) {
-    return Vector3Transform({ uv.x, h, uv.y }, panelMatrix(panel));
+    const Matrix m = panelMatrix(panel);                 // (throws for a bad panel)
+    Vector3 local{ uv.x, h, uv.y }, n{ 0, 1, 0 };
+    if (!curls.empty()) {
+        const auto frames = curlFrames(*this);
+        bendLocal(frames[(size_t)panel], local, n);
+    }
+    return Vector3Transform(local, m);
+}
+Sheet::Curl& Sheet::curl(int panel) {
+    for (Curl& c : curls) if (c.panel == panel) return c;
+    curls.push_back({ panel, 0, 0 });
+    return curls.back();
 }
 Vector3 Sheet::point(Vector2 uv, float h) {
     const int p = panelAt(uv);
@@ -595,79 +679,424 @@ namespace {
 
 // The flat (unposed) vertices of one face set, with the panel each belongs to.
 struct Flat {
-    std::vector<float> pos, nrm, uv;
+    std::vector<float> pos, nrm, uv, aux;
     std::vector<int> panel;
-    void vert(int p, double x, double y, double z, double nx, double ny, double nz, double u, double v) {
+    void vert(int p, double x, double y, double z, double nx, double ny, double nz, double u, double v, float a = 0) {
         pos.insert(pos.end(), { (float)x, (float)y, (float)z });
         nrm.insert(nrm.end(), { (float)nx, (float)ny, (float)nz });
         uv.insert(uv.end(), { (float)u, (float)v });
+        aux.push_back(a);
         panel.push_back(p);
     }
 };
-struct FlatSheet { Flat front, back, edge; };
+struct FlatSheet { Flat front, back, edge, contact; };
 
-FlatSheet buildFlat(Sheet& s) {
+struct BEdge { P2 a, b; };                  // a panel's boundary edge, the panel's inside on its left
+
+// The edges of a panel's triangles that no other triangle of the panel shares.
+std::vector<BEdge> boundaryOf(const std::vector<Tri>& tris) {
+    std::map<EKey, int> count;
+    for (const Tri& t : tris) for (int e = 0; e < 3; e++) count[ekey(t[(size_t)e], t[(size_t)(e + 1) % 3])]++;
+    std::vector<BEdge> out;
+    for (const Tri& t : tris)
+        for (int e = 0; e < 3; e++) {
+            const P2 a = t[(size_t)e], b = t[(size_t)(e + 1) % 3];
+            if (count[ekey(a, b)] == 1) out.push_back({ a, b });
+        }
+    return out;
+}
+
+P2 midP(P2 p, P2 q) {                       // the same answer whichever triangle asks, so shared edges split alike
+    if (lessP(q, p)) std::swap(p, q);
+    return { (p.u + q.u) / 2, (p.v + q.v) / 2 };
+}
+void subdivide(const Tri& t, int level, std::vector<Tri>& out) {
+    if (level <= 0) { out.push_back(t); return; }
+    const P2 ab = midP(t[0], t[1]), bc = midP(t[1], t[2]), ca = midP(t[2], t[0]);
+    subdivide({ t[0], ab, ca }, level - 1, out);
+    subdivide({ ab, t[1], bc }, level - 1, out);
+    subdivide({ ca, bc, t[2] }, level - 1, out);
+    subdivide({ ab, bc, ca }, level - 1, out);
+}
+
+// How many times the panels' triangles are quartered (0 unless the look needs vertices inside a panel).
+int tessLevel(const Sheet& s, const SheetLayout& L) {
+    if (!(s.lightLayers || !s.curls.empty())) return 0;
+    const double longest = std::max(L.u1 - L.u0, L.v1 - L.v0);
+    const double target = s.tessellation > 0 ? s.tessellation : std::max(longest / 28, 0.003);
+    double maxEdge = 0;
+    size_t tris = 0;
+    for (const auto& panel : L.panels)
+        for (const Tri& t : panel) {
+            tris++;
+            for (int e = 0; e < 3; e++) {
+                const P2 a = t[(size_t)e], b = t[(size_t)(e + 1) % 3];
+                maxEdge = std::max(maxEdge, std::hypot(b.u - a.u, b.v - a.v));
+            }
+        }
+    int level = 0;
+    while (level < 6 && maxEdge / (double)(1 << level) > target) level++;
+    while (level > 0 && (double)tris * std::pow(4.0, level) > 60000) level--;
+    return level;
+}
+
+bool onFoldLine(const FoldGeom& f, P2 a, P2 b, double eps) {
+    const double m = f.along({ (a.u + b.u) / 2, (a.v + b.v) / 2 });
+    return std::fabs(f.dist(a)) <= eps && std::fabs(f.dist(b)) <= eps && m >= -eps && m <= f.len + eps;
+}
+
+using Runs = std::vector<std::pair<double, double>>;      // intervals along a fold line, sorted and disjoint
+
+// The stretches of fold `f` that a panel's boundary lies along.
+Runs foldRuns(const std::vector<BEdge>& edges, const FoldGeom& f, double eps) {
+    Runs runs;
+    for (const BEdge& e : edges) {
+        if (!onFoldLine(f, e.a, e.b, eps)) continue;
+        double s0 = f.along(e.a), s1 = f.along(e.b);
+        if (s0 > s1) std::swap(s0, s1);
+        runs.push_back({ s0, s1 });
+    }
+    std::sort(runs.begin(), runs.end());
+    Runs merged;
+    for (const auto& r : runs) {
+        if (!merged.empty() && r.first <= merged.back().second + eps) merged.back().second = std::max(merged.back().second, r.second);
+        else merged.push_back(r);
+    }
+    return merged;
+}
+Runs overlap(const Runs& a, const Runs& b, double eps) {
+    Runs out;
+    for (const auto& x : a)
+        for (const auto& y : b) {
+            const double s0 = std::max(x.first, y.first), s1 = std::min(x.second, y.second);
+            if (s1 - s0 > eps) out.push_back({ s0, s1 });
+        }
+    std::sort(out.begin(), out.end());
+    return out;
+}
+Runs unite(Runs a, const Runs& b, double eps) {
+    a.insert(a.end(), b.begin(), b.end());
+    std::sort(a.begin(), a.end());
+    Runs merged;
+    for (const auto& r : a) {
+        if (!merged.empty() && r.first <= merged.back().second + eps) merged.back().second = std::max(merged.back().second, r.second);
+        else merged.push_back(r);
+    }
+    return merged;
+}
+bool inRuns(const Runs& runs, double s, double eps) {
+    for (const auto& r : runs) if (s >= r.first - eps && s <= r.second + eps) return true;
+    return false;
+}
+
+// What is drawn as ink: the stretches of each fold that a hinge joins, and the cut edges.
+struct FoldInk { int fold, panel; Runs runs; };         // `panel`: one the fold hinges (its hinge height is the same from both)
+struct CutEdge { int panel; P2 a, b; };
+
+// Everything flat about a sheet that its fold angles do not change.
+struct Built {
+    FlatSheet flat;
+    int level = 0;
+    std::vector<FoldInk> foldInk;
+    std::vector<CutEdge> cutEdges;
+    std::vector<std::vector<Tri>> coarse;               // the panels' triangles, for the layer test
+};
+
+std::shared_ptr<Built> buildFlat(Sheet& s) {
     const auto L = s.layout();
-    FlatSheet out;
-    const double T = s.thickness, hh = T / 2;
+    auto built = std::make_shared<Built>();
+    FlatSheet& out = built->flat;
+    const double T = s.thickness, hh = T / 2, G = s.gap < 0 ? s.thickness : s.gap;
+    const double scale = std::max({ L->u1 - L->u0, L->v1 - L->v0, 1e-6 });
+    const double eps = std::max(2e-6, 1e-6 * scale);
     double pu0 = s.printMin.x, pv0 = s.printMin.y, pu1 = s.printMax.x, pv1 = s.printMax.y;
     if (pu1 <= pu0 || pv1 <= pv0) { pu0 = L->u0; pv0 = L->v0; pu1 = L->u1; pv1 = L->v1; }
     const double pw = std::max(pu1 - pu0, 1e-9), ph = std::max(pv1 - pv0, 1e-9);
     auto fu = [&](double u) { return (u - pu0) / pw; };
     auto bu = [&](double u) { return (pu1 - u) / pw; };
     auto pv = [&](double v) { return (v - pv0) / ph; };
+    const int level = tessLevel(s, *L);
+    built->level = level;
+    const int pieces = 1 << level;
+
+    std::vector<std::vector<BEdge>> boundary(L->panels.size());
     for (size_t k = 0; k < L->panels.size(); k++) {
         const int p = (int)k;
-        std::map<EKey, int> count;
-        for (const Tri& t : L->panels[k]) for (int e = 0; e < 3; e++) count[ekey(t[(size_t)e], t[(size_t)(e + 1) % 3])]++;
-        for (const Tri& t : L->panels[k]) {
+        boundary[k] = boundaryOf(L->panels[k]);
+        std::vector<Tri> fine;
+        for (const Tri& t : L->panels[k]) subdivide(t, level, fine);
+        for (const Tri& t : fine) {
             // triangles are counter-clockwise in (u, v); the front faces +y, so it winds a, c, b.
             const int fo[3] = { 0, 2, 1 };
             for (int i : fo) out.front.vert(p, t[(size_t)i].u, hh, t[(size_t)i].v, 0, 1, 0, fu(t[(size_t)i].u), pv(t[(size_t)i].v));
             for (int i = 0; i < 3; i++) out.back.vert(p, t[(size_t)i].u, -hh, t[(size_t)i].v, 0, -1, 0, bu(t[(size_t)i].u), pv(t[(size_t)i].v));
-            if (T <= 0) continue;
-            for (int e = 0; e < 3; e++) {
-                const P2 a = t[(size_t)e], b = t[(size_t)(e + 1) % 3];
-                if (count[ekey(a, b)] != 1) continue;
-                double du = b.u - a.u, dv = b.v - a.v;
-                const double l = std::sqrt(du * du + dv * dv);
-                if (l <= 0) continue;
-                const double nx = dv / l, nz = -du / l;           // outward, in the plane
+        }
+        if (T <= 0) continue;
+        for (const BEdge& e : boundary[k]) {                 // the edge strip, in 2^level pieces so a bend can follow it
+            double du = e.b.u - e.a.u, dv = e.b.v - e.a.v;
+            const double l = std::sqrt(du * du + dv * dv);
+            if (l <= 0) continue;
+            const double nx = dv / l, nz = -du / l;           // outward, in the plane
+            for (int j = 0; j < pieces; j++) {
+                const P2 a{ e.a.u + du * j / pieces, e.a.v + dv * j / pieces }, b{ e.a.u + du * (j + 1) / pieces, e.a.v + dv * (j + 1) / pieces };
                 auto v = [&](P2 q, double h) { out.edge.vert(p, q.u, h, q.v, nx, 0, nz, 0, 0); };
                 v(a, hh); v(b, hh); v(b, -hh);
                 v(a, hh); v(b, -hh); v(a, -hh);
             }
         }
     }
-    return out;
+    built->coarse = L->panels;
+
+    // Hinge pieces: the stretches where the panels either side of a fold both have their border on it.
+    std::vector<Runs> foldUnion(L->folds.size());
+    std::vector<int> foldPanel(L->folds.size(), -1);
+    for (const SheetLayout::Hinge& hg : L->hinges) {
+        const FoldGeom& f = L->folds[(size_t)hg.fold];
+        const Runs run = overlap(foldRuns(boundary[(size_t)hg.left], f, eps), foldRuns(boundary[(size_t)hg.right], f, eps), eps);
+        foldUnion[(size_t)hg.fold] = unite(foldUnion[(size_t)hg.fold], run, eps);
+        if (foldPanel[(size_t)hg.fold] < 0) foldPanel[(size_t)hg.fold] = hg.left;
+        if (T + G <= 0 || !s.closeFolds) continue;
+        // The bridge closes the hinge gap with a strip from one panel's face edge to the other's, on both faces: a
+        // fold shows one continuous surface, never the light between the panels. Flat, the strip has no width.
+        for (const auto& r : run) {
+            const P2 A{ f.a.u + f.dir.u * r.first, f.a.v + f.dir.v * r.first }, B{ f.a.u + f.dir.u * r.second, f.a.v + f.dir.v * r.second };
+            const int L_ = hg.left, R_ = hg.right;
+            auto fv = [&](int p, P2 q) { out.front.vert(p, q.u, hh, q.v, 0, 1, 0, fu(q.u), pv(q.v)); };
+            auto bv = [&](int p, P2 q) { out.back.vert(p, q.u, -hh, q.v, 0, -1, 0, bu(q.u), pv(q.v)); };
+            // Seen flat, with the left panel on the +n side of the fold, the quad runs LA, RA, RB, LB counter-clockwise.
+            fv(L_, A); fv(R_, B); fv(R_, A);   fv(L_, A); fv(L_, B); fv(R_, B);
+            bv(L_, A); bv(R_, A); bv(R_, B);   bv(L_, A); bv(R_, B); bv(L_, B);
+        }
+    }
+    for (size_t i = 0; i < L->folds.size(); i++)
+        if (foldPanel[i] >= 0 && !foldUnion[i].empty()) built->foldInk.push_back({ (int)i, foldPanel[i], foldUnion[i] });
+    for (size_t k = 0; k < L->panels.size(); k++)
+        for (const BEdge& e : boundary[k]) {
+            bool hinge = false;
+            for (size_t i = 0; i < L->folds.size() && !hinge; i++) {
+                const FoldGeom& f = L->folds[i];
+                hinge = onFoldLine(f, e.a, e.b, eps) && inRuns(foldUnion[i], f.along({ (e.a.u + e.b.u) / 2, (e.a.v + e.b.v) / 2 }), eps);
+            }
+            if (!hinge) built->cutEdges.push_back({ (int)k, e.a, e.b });
+        }
+
+    // Contact skirt: each panel's footprint, and a soft ring round it that fades out (alpha 0 on the outer rim).
+    if (s.contactShadow > 0) {
+        const double w = std::max(1e-5, (double)s.contactWidth);
+        for (size_t k = 0; k < L->panels.size(); k++) {
+            const int p = (int)k;
+            for (const Tri& t : L->panels[k]) for (int i : { 0, 1, 2 }) out.contact.vert(p, t[(size_t)i].u, 0, t[(size_t)i].v, 0, 1, 0, 0, 0, 0);
+            std::map<std::pair<double, double>, P2> sum;
+            for (const BEdge& e : boundary[k]) {
+                const double l = std::hypot(e.b.u - e.a.u, e.b.v - e.a.v);
+                if (l <= 0) continue;
+                const P2 n{ (e.b.v - e.a.v) / l, -(e.b.u - e.a.u) / l };
+                for (const P2& q : { e.a, e.b }) { P2& acc = sum[{ q.u, q.v }]; acc.u += n.u; acc.v += n.v; }
+            }
+            auto outer = [&](P2 q, P2 n) {                    // the ring's rim at a boundary vertex: along the mitre, widened at corners
+                const P2 acc = sum[{ q.u, q.v }];
+                const double l = std::hypot(acc.u, acc.v);
+                if (l < 1e-9) return P2{ q.u + n.u * w, q.v + n.v * w };
+                const P2 d{ acc.u / l, acc.v / l };
+                const double c = std::max(0.35, d.u * n.u + d.v * n.v);
+                return P2{ q.u + d.u * w / c, q.v + d.v * w / c };
+            };
+            for (const BEdge& e : boundary[k]) {
+                const double l = std::hypot(e.b.u - e.a.u, e.b.v - e.a.v);
+                if (l <= 0) continue;
+                const P2 n{ (e.b.v - e.a.v) / l, -(e.b.u - e.a.u) / l };
+                const P2 a2 = outer(e.a, n), b2 = outer(e.b, n);
+                auto in = [&](P2 q) { out.contact.vert(p, q.u, 0, q.v, 0, 1, 0, 0, 0, 0); };
+                auto rim = [&](P2 q) { out.contact.vert(p, q.u, 0, q.v, 0, 1, 0, 0, 0, 1); };
+                in(e.a); in(e.b); rim(b2);
+                in(e.a); rim(b2); rim(a2);
+            }
+        }
+    }
+    return built;
 }
 
-// Moves a flat set by the panel matrices.
-SheetMeshData poseFlat(const Flat& f, const std::vector<Matrix>& m) {
+// A sheet at its current angles: every panel's matrix and bend.
+struct Pose {
+    std::vector<Matrix> m;
+    std::vector<CurlFrame> curl;
+    bool bent = false;
+};
+Pose makePose(Sheet& s) {
+    Pose p;
+    p.m = s.panelMatrices();
+    p.curl = curlFrames(s);
+    for (const CurlFrame& c : p.curl) p.bent |= c.on;
+    return p;
+}
+
+// Moves a flat set by the panel matrices (after each curled panel's bend).
+SheetMeshData poseFlat(const Flat& f, const Pose& pose) {
     SheetMeshData d;
     d.position.resize(f.pos.size());
     d.normal.resize(f.nrm.size());
     d.uv = f.uv;
     for (size_t i = 0; i < f.panel.size(); i++) {
-        const Matrix& a = m[(size_t)f.panel[i]];
-        const float x = f.pos[3 * i], y = f.pos[3 * i + 1], z = f.pos[3 * i + 2];
-        d.position[3 * i] = a.m0 * x + a.m4 * y + a.m8 * z + a.m12;
-        d.position[3 * i + 1] = a.m1 * x + a.m5 * y + a.m9 * z + a.m13;
-        d.position[3 * i + 2] = a.m2 * x + a.m6 * y + a.m10 * z + a.m14;
-        const float nx = f.nrm[3 * i], ny = f.nrm[3 * i + 1], nz = f.nrm[3 * i + 2];
-        d.normal[3 * i] = a.m0 * nx + a.m4 * ny + a.m8 * nz;
-        d.normal[3 * i + 1] = a.m1 * nx + a.m5 * ny + a.m9 * nz;
-        d.normal[3 * i + 2] = a.m2 * nx + a.m6 * ny + a.m10 * nz;
+        const int pn = f.panel[i];
+        const Matrix& a = pose.m[(size_t)pn];
+        Vector3 p{ f.pos[3 * i], f.pos[3 * i + 1], f.pos[3 * i + 2] }, n{ f.nrm[3 * i], f.nrm[3 * i + 1], f.nrm[3 * i + 2] };
+        if (pose.bent) bendLocal(pose.curl[(size_t)pn], p, n);
+        d.position[3 * i] = a.m0 * p.x + a.m4 * p.y + a.m8 * p.z + a.m12;
+        d.position[3 * i + 1] = a.m1 * p.x + a.m5 * p.y + a.m9 * p.z + a.m13;
+        d.position[3 * i + 2] = a.m2 * p.x + a.m6 * p.y + a.m10 * p.z + a.m14;
+        d.normal[3 * i] = a.m0 * n.x + a.m4 * n.y + a.m8 * n.z;
+        d.normal[3 * i + 1] = a.m1 * n.x + a.m5 * n.y + a.m9 * n.z;
+        d.normal[3 * i + 2] = a.m2 * n.x + a.m6 * n.y + a.m10 * n.z;
     }
     return d;
 }
-SheetMesh poseAll(const FlatSheet& f, const std::vector<Matrix>& m) {
-    return { poseFlat(f.front, m), poseFlat(f.back, m), poseFlat(f.edge, m) };
+
+// The flat panel point (u, h, v) in the sheet's space, bent and posed.
+Vector3 posePoint(const Pose& pose, int panel, double u, double h, double v) {
+    Vector3 p{ (float)u, (float)h, (float)v }, n{ 0, 1, 0 };
+    if (pose.bent) bendLocal(pose.curl[(size_t)panel], p, n);
+    return Vector3Transform(p, pose.m[(size_t)panel]);
+}
+
+// Light through layers: per vertex, the share of back light that gets through the stack the vertex is in
+// (itself and every other panel lying parallel to it, between half a layer pitch and a dozen away, whose flat
+// outline covers the spot along the normal). One layer: 1; N layers: transmission^(N - 1). Written as the
+// colour's alpha; the shader reads it as a share of translucency (Material::vertexTranslucency).
+void applyLayers(const Sheet& s, const Built& b, const Pose& pose, const Flat& f, SheetMeshData& d) {
+    const size_t n = pose.m.size();
+    const size_t verts = f.panel.size();
+    d.color.assign(verts * 4, 255);
+    if (n < 2 || verts == 0) return;
+    const double G = s.gap < 0 ? s.thickness : s.gap, pitch = s.thickness + G;
+    if (pitch <= 0) return;
+    const double k = paperTransmission(s.thickness), lo = 0.5 * pitch, hi = 12 * pitch;
+    struct Box { double u0 = 1e300, v0 = 1e300, u1 = -1e300, v1 = -1e300; };
+    std::vector<Box> box(n);
+    for (size_t q = 0; q < n; q++)
+        for (const Tri& t : b.coarse[q])
+            for (const P2& p : t) { box[q].u0 = std::min(box[q].u0, p.u); box[q].u1 = std::max(box[q].u1, p.u); box[q].v0 = std::min(box[q].v0, p.v); box[q].v1 = std::max(box[q].v1, p.v); }
+    const double tol = 1e-6;
+    for (size_t i = 0; i < verts; i++) {
+        const size_t p = (size_t)f.panel[i];
+        const Matrix& mp = pose.m[p];
+        const double x = d.position[3 * i], y = d.position[3 * i + 1], z = d.position[3 * i + 2];
+        int layers = 1;
+        for (size_t q = 0; q < n; q++) {
+            if (q == p) continue;
+            const Matrix& mq = pose.m[q];
+            if (std::fabs((double)mp.m4 * mq.m4 + (double)mp.m5 * mq.m5 + (double)mp.m6 * mq.m6) < 0.9) continue;
+            const double dx = x - mq.m12, dy = y - mq.m13, dz = z - mq.m14;
+            const double h = dx * mq.m4 + dy * mq.m5 + dz * mq.m6;
+            if (std::fabs(h) < lo || std::fabs(h) > hi) continue;
+            const double u = dx * mq.m0 + dy * mq.m1 + dz * mq.m2, v = dx * mq.m8 + dy * mq.m9 + dz * mq.m10;
+            if (u < box[q].u0 - tol || u > box[q].u1 + tol || v < box[q].v0 - tol || v > box[q].v1 + tol) continue;
+            const P2 pt{ u, v };
+            bool inside = false;
+            for (const Tri& t : b.coarse[q])
+                if (area2(t[0], t[1], pt) >= -tol && area2(t[1], t[2], pt) >= -tol && area2(t[2], t[0], pt) >= -tol) { inside = true; break; }
+            layers += inside;
+        }
+        d.color[4 * i + 3] = (unsigned char)std::lround(255.0 * std::pow(k, layers - 1));
+    }
+}
+
+// The contact skirt on the object's y = 0 plane: a footprint of each panel, darkest where the paper touches.
+SheetMeshData poseContact(const Sheet& s, const Flat& f, const Pose& pose) {
+    SheetMeshData d;
+    const size_t verts = f.panel.size();
+    d.position.resize(verts * 3);
+    d.normal.assign(verts * 3, 0);
+    d.uv.assign(verts * 2, 0);
+    d.color.assign(verts * 4, 0);
+    const float y = std::max(s.lift * 0.35f, 0.00005f);
+    for (size_t i = 0; i < verts; i++) {
+        const Vector3 q = posePoint(pose, f.panel[i], f.pos[3 * i], 0, f.pos[3 * i + 2]);
+        d.position[3 * i] = q.x; d.position[3 * i + 1] = y; d.position[3 * i + 2] = q.z;
+        d.normal[3 * i + 1] = 1;
+        const double high = std::max(0.0, (double)q.y - s.thickness / 2 - s.lift) / 0.012;
+        const double alpha = f.aux[i] > 0.5 ? 0 : (double)s.contactShadow / (1 + high * high);
+        d.color[4 * i + 3] = (unsigned char)std::lround(std::clamp(alpha, 0.0, 1.0) * 255);
+    }
+    return d;
+}
+
+SheetMesh poseAll(Sheet& s, const Built& b) {
+    const Pose pose = makePose(s);
+    SheetMesh m;
+    m.front = poseFlat(b.flat.front, pose);
+    m.back = poseFlat(b.flat.back, pose);
+    m.edge = poseFlat(b.flat.edge, pose);
+    if (s.lightLayers && s.thickness > 0) {
+        applyLayers(s, b, pose, b.flat.front, m.front);
+        applyLayers(s, b, pose, b.flat.back, m.back);
+    }
+    if (!b.flat.contact.pos.empty()) m.contact = poseContact(s, b.flat.contact, pose);
+    return m;
+}
+
+// ------------------------------------------------------------------ ink
+// Dash patterns, in units of Ink::unit: draw, gap, draw, gap... (origami: valley dashed, mountain dash-dot)
+std::vector<double> dashPattern(Sheet::Crease c) {
+    if (c == Sheet::Crease::Valley) return { 1.0, 0.55 };
+    if (c == Sheet::Crease::Mountain) return { 1.5, 0.4, 0.15, 0.4 };
+    return {};
+}
+
+void inkPaths(Sheet& s, const Built& b, const Pose& pose, Lines& foldLines, Lines& edgeLines) {
+    const auto L = s.layout();
+    foldLines.paths.clear();
+    edgeLines.paths.clear();
+    const double longest = std::max(L->u1 - L->u0, L->v1 - L->v0);
+    const double unit = s.ink.unit > 0 ? s.ink.unit : std::max(0.002, longest / 40);
+    auto path = [&](Lines& into, std::vector<Vector3> pts) {
+        Lines::Path p;
+        p.points = std::move(pts);
+        p.color = s.ink.color;
+        p.width = s.ink.width;
+        into.paths.push_back(std::move(p));
+    };
+    if (s.ink.folds) {
+        for (const FoldInk& fi : b.foldInk) {
+            const Sheet::Fold& fo = s.folds[(size_t)fi.fold];
+            if (fo.crease == Sheet::Crease::None) continue;
+            const FoldGeom& g = L->folds[(size_t)fi.fold];
+            const Sheet::Crease style = fo.crease == Sheet::Crease::Auto ? (fo.angle < 0 ? Sheet::Crease::Mountain : Sheet::Crease::Valley) : fo.crease;
+            const std::vector<double> pat = dashPattern(style);
+            const double h = s.hingeHeight(fi.fold);
+            auto at = [&](double t) { return posePoint(pose, fi.panel, g.a.u + g.dir.u * t, h, g.a.v + g.dir.v * t); };
+            for (const auto& run : fi.runs) {
+                if (pat.empty()) { path(foldLines, { at(run.first), at(run.second) }); continue; }
+                double t = run.first;
+                size_t k = 0;
+                int guard = 0;
+                while (t < run.second && guard++ < 4000) {
+                    const double len = pat[k % pat.size()] * unit;
+                    if (k % 2 == 0) path(foldLines, { at(t), at(std::min(t + len, run.second)) });
+                    t += len;
+                    k++;
+                }
+            }
+        }
+    }
+    if (s.ink.edges) {
+        const int pieces = std::max(1, 1 << b.level);
+        const bool bend = pose.bent;
+        const int steps = bend ? std::max(pieces, 8) : 1;
+        for (const CutEdge& e : b.cutEdges) {
+            for (int side = 0; side < (s.ink.back ? 2 : 1); side++) {
+                const double h = (side ? -0.5 : 0.5) * s.thickness;
+                std::vector<Vector3> pts;
+                for (int j = 0; j <= steps; j++)
+                    pts.push_back(posePoint(pose, e.panel, e.a.u + (e.b.u - e.a.u) * j / steps, h, e.a.v + (e.b.v - e.a.v) * j / steps));
+                path(edgeLines, std::move(pts));
+            }
+        }
+    }
 }
 
 }  // namespace
 
-SheetMesh sheetMesh(Sheet& s) { return poseAll(buildFlat(s), s.panelMatrices()); }
+SheetMesh sheetMesh(Sheet& s) { return poseAll(s, *buildFlat(s)); }
 
 
 namespace {
@@ -720,12 +1149,13 @@ namespace {
 struct SheetState {
     SheetMesh posed;
     std::vector<float> angles;
-    const SheetMeshData& part(int i) const { return i == 0 ? posed.front : i == 1 ? posed.back : posed.edge; }
+    const SheetMeshData& part(int i) const { return i == 0 ? posed.front : i == 1 ? posed.back : i == 2 ? posed.edge : posed.contact; }
 };
 
 std::vector<float> anglesOf(const Sheet& s) {
     std::vector<float> a;
     for (const Sheet::Fold& f : s.folds) a.push_back(f.angle);
+    for (const Sheet::Curl& c : s.curls) { a.push_back((float)c.panel); a.push_back(c.angle); a.push_back(c.axis); }
     return a;
 }
 
@@ -734,26 +1164,40 @@ std::vector<float> anglesOf(const Sheet& s) {
 void expandSheet(Object3D& o, SheetPtr s) {
     if (!s) throw std::invalid_argument("g3d: add(Sheet) needs a sheet");
     s->layout();                                     // validates the definition (throws)
-    const auto flat = std::make_shared<const FlatSheet>(buildFlat(*s));
+    const auto flat = buildFlat(*s);
     auto state = std::make_shared<SheetState>();
-    state->posed = poseAll(*flat, s->panelMatrices());
+    state->posed = poseAll(*s, *flat);
     state->angles = anglesOf(*s);
 
     Object3D* group = o.add();
     group->name = "sheet";
-    const char* names[3] = { "sheet-front", "sheet-back", "sheet-edge" };
-    Material mats[3] = { s->front, s->back, s->front };
+    const char* names[4] = { "sheet-front", "sheet-back", "sheet-edge", "sheet-contact" };
+    g3d::Material contact;
+    contact.color = BLACK;
+    contact.unlit = true;
+    contact.opacity = 0.999f;                        // drawn with the see-through objects, its alpha is per vertex
+    contact.castShadow = contact.receiveShadow = false;
+    contact.doubleSided = true;
+    Material mats[4] = { s->front, s->back, s->front, contact };
     if (s->drawFront) mats[0].dynamicMap = drawnPrint(*s, *s->layout(), false);
     if (s->drawBack) mats[1].dynamicMap = drawnPrint(*s, *s->layout(), true);
     mats[0].doubleSided = mats[1].doubleSided = false;
+    {   // the shared fibre map repeats every 10 cm of paper, whatever the sheet's size
+        const PrintRect r = printRectOf(*s, *s->layout());
+        const auto fibre = paperFibreMap();
+        for (int i = 0; i < 2; i++)
+            if (mats[i].dynamicNormalMap && mats[i].dynamicNormalMap == fibre)
+                mats[i].normalTile = { (float)((r.u1 - r.u0) / 0.1), (float)((r.v1 - r.v0) / 0.1) };
+    }
     mats[2].map.clear();
     mats[2].dynamicMap.reset();
     mats[2].normalMap.clear();
     mats[2].dynamicNormalMap.reset();
     mats[2].color = s->edgeColor;
     mats[2].doubleSided = true;
+    if (s->lightLayers) for (int i = 0; i < 3; i++) mats[i].vertexTranslucency = true;   // the colour alpha is the light share, never opacity
     auto geoms = std::make_shared<std::vector<GeometryPtr>>();
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         if (state->part(i).position.empty()) { geoms->push_back(nullptr); continue; }
         auto g = std::make_shared<Geometry>([state, i] {
             const SheetMeshData& d = state->part(i);
@@ -766,6 +1210,10 @@ void expandSheet(Object3D& o, SheetPtr s) {
             std::copy(d.position.begin(), d.position.end(), m.vertices);
             std::copy(d.normal.begin(), d.normal.end(), m.normals);
             std::copy(d.uv.begin(), d.uv.end(), m.texcoords);
+            if (!d.color.empty()) {
+                m.colors = (unsigned char*)MemAlloc((unsigned)d.color.size());
+                std::copy(d.color.begin(), d.color.end(), m.colors);
+            }
             UploadMesh(&m, true);
             return m;
         });
@@ -773,21 +1221,34 @@ void expandSheet(Object3D& o, SheetPtr s) {
         Object3D* c = group->add(g, mats[i]);
         c->name = names[i];
     }
-    group->up = [s, flat, state, geoms](int t, Object3D&) {
+    auto foldLines = std::make_shared<Lines>(), edgeLines = std::make_shared<Lines>();
+    foldLines->lift = (float)(s->thickness / 2 + 0.00012);          // the fold line rides on the hinge axis: mid-plane when flat
+    edgeLines->lift = 0.00012f;
+    if (s->ink.folds) group->add(foldLines)->name = "sheet-ink-folds";
+    if (s->ink.edges) group->add(edgeLines)->name = "sheet-ink-edges";
+    auto refreshInk = [s, flat, foldLines, edgeLines] {
+        foldLines->liftPx = edgeLines->liftPx = 2 * s->ink.width;      // so a wide stroke on a sloping face does not sink into it
+        if (s->ink.folds || s->ink.edges) inkPaths(*s, *flat, makePose(*s), *foldLines, *edgeLines);
+    };
+    refreshInk();
+    group->up = [s, flat, state, geoms, refreshInk](int t, Object3D&) {
         if (s->up) s->up(t, *s);
         const std::vector<float> now = anglesOf(*s);
         if (now == state->angles) return;
         state->angles = now;
-        state->posed = poseAll(*flat, s->panelMatrices());
-        for (int i = 0; i < 3; i++) {
+        state->posed = poseAll(*s, *flat);
+        for (int i = 0; i < 4; i++) {
             if (!(*geoms)[(size_t)i]) continue;
+            const bool colours = !state->part(i).color.empty();
             (*geoms)[(size_t)i]->update([state, i](Mesh& m) {
                 const SheetMeshData& d = state->part(i);
                 if ((int)(d.position.size() / 3) != m.vertexCount) return;
                 std::copy(d.position.begin(), d.position.end(), m.vertices);
                 std::copy(d.normal.begin(), d.normal.end(), m.normals);
-            }, Geometry::PositionBuffer | Geometry::NormalBuffer);
+                if (!d.color.empty() && m.colors) std::copy(d.color.begin(), d.color.end(), m.colors);
+            }, Geometry::PositionBuffer | Geometry::NormalBuffer | (colours ? (unsigned)Geometry::ColorBuffer : 0u));
         }
+        refreshInk();
     };
 }
 

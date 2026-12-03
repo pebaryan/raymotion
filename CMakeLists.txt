@@ -75,6 +75,7 @@ add_library(rmtn_engine STATIC
   src/engine/scene3d.cpp
   src/engine/spritestack.cpp
   src/engine/paper.cpp
+  src/engine/paper_look.cpp
   src/engine/weather.cpp
   src/engine/waterbody.cpp
   src/engine/wake.cpp

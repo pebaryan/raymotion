@@ -12,6 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <array>
+#include <map>
 #include <string>
 
 using namespace rmtn;
@@ -306,8 +309,8 @@ static Image frame(Comp& c, int t) {
 struct Stage {
     Comp comp;
     std::shared_ptr<Scene> scene = std::make_shared<Scene>();
-    Stage() {
-        comp.w = W; comp.h = H; comp.fps = 30; comp.duration = 400; comp.background = mkColor(0x101820);
+    explicit Stage(int w = W, int h = H) {
+        comp.w = w; comp.h = h; comp.fps = 30; comp.duration = 400; comp.background = mkColor(0x101820);
         addRoot(comp.roots, 0, 400)->fn = draw(scene);
     }
     Image at(int t) { return frame(comp, t); }
@@ -581,6 +584,487 @@ static void pureInT() {
     UnloadImage(direct); UnloadImage(early); UnloadImage(late); UnloadImage(again);
 }
 
+// ------------------------------------------------------------------ P2: the paper look (CPU)
+static bool throwsInvalid(const std::function<void()>& f) {
+    try { f(); } catch (const std::invalid_argument&) { return true; } catch (...) { return false; }
+    return false;
+}
+
+// A curled panel stays glued to its hinge: the fold's points seen from both panels coincide at every fold angle and
+// every curl, while the free end really bends. Only a leaf may curl.
+static void curlKeepsHinges() {
+    float worst = 0, bend = 0;
+    for (float fold : { 0.f, 45.f, 90.f, 150.f, -120.f })
+        for (float curl : { 0.f, 20.f, 45.f, -30.f }) {
+            auto s = strip(1, 0.5f);
+            s->addFold({ 0.5f, -1 }, { 0.5f, 2 }, fold);
+            s->root = s->panelAt({ 0.2f, 0.2f });
+            const int child = s->panelAt({ 0.8f, 0.2f });
+            s->curl(child).angle = curl;
+            for (float f : { 0.0f, 0.25f, 0.5f, 0.9f, 1.0f }) worst = std::max(worst, dist3(s->foldPoint(0, f, false), s->foldPoint(0, f, true)));
+            if (curl == 45.f && fold == 90.f) {
+                // the far end of a 0.5 m leaf curled 45 degrees: the arc sags, so it is off the flat panel's place
+                const Vector3 flatEnd = s->point(child, { 0.95f, 0.25f });
+                s->curl(child).angle = 0;
+                bend = dist3(flatEnd, s->point(child, { 0.95f, 0.25f }));
+            }
+        }
+    std::printf("[paper] curled leaf: fold points seen from both panels differ by at most %.3g m over 5 fold angles x 4 curls; a 45 degree curl moves the free end %.4f m\n", worst, bend);
+    CHECK(worst < 1e-4f);
+    CHECK(bend > 0.05f);
+
+    // the whole sheet may curl when it has one panel: the centre line stays put, both edges rise together
+    auto one = strip(1, 0.5f);
+    one->curl(0).angle = 40;
+    const float yMid = one->point(0, { 0.5f, 0.25f }).y, yEdge0 = one->point(0, { 0.5f, 0 }).y, yEdge1 = one->point(0, { 0.5f, 0.5f }).y;
+    std::printf("[paper] lone panel curled 40 degrees about the u axis: centre y %.5f, edges %.4f and %.4f\n", yMid, yEdge0, yEdge1);
+    CHECK(yEdge0 > yMid + 0.01f && std::fabs(yEdge0 - yEdge1) < 1e-5f);
+
+    // a panel with others hanging from it cannot curl: the bend would tear their hinges
+    auto two = strip(1, 0.5f);
+    two->addFold({ 0.5f, -1 }, { 0.5f, 2 }, 0);
+    two->root = two->panelAt({ 0.2f, 0.2f });
+    two->curl(two->root).angle = 20;
+    CHECK(throwsInvalid([&] { two->point(two->root, { 0.2f, 0.2f }); }));
+}
+
+// The hinge is closed: look straight down on a mountain fold and no ray through the hinge line passes between the panels. P1 left a
+// gap there (it showed as a light dotted line); with closeFolds off the same sheet lets rays through. The rays go down -y through the
+// front mesh, in 0.1 mm steps across the hinge, at several places along it.
+static bool rayHitsDown(const SheetMeshData& d, float x, float z) {
+    for (size_t t = 0; t + 8 < d.position.size(); t += 9) {
+        const float* p = &d.position[t];
+        auto edge = [&](int a, int b) { return (p[3 * b] - p[3 * a]) * (z - p[3 * a + 2]) - (p[3 * b + 2] - p[3 * a + 2]) * (x - p[3 * a]); };
+        const float e0 = edge(0, 1), e1 = edge(1, 2), e2 = edge(2, 0);
+        if ((e0 >= 0 && e1 >= 0 && e2 >= 0) || (e0 <= 0 && e1 <= 0 && e2 <= 0)) return true;
+    }
+    return false;
+}
+static int gapSamples(bool close, float angle) {
+    auto s = strip(0.4f, 0.4f);
+    s->addFold({ 0.2f, -1 }, { 0.2f, 2 }, angle);
+    s->root = s->panelAt({ 0.1f, 0.2f });
+    s->thickness = 0.0003f;
+    s->closeFolds = close;
+    const SheetMesh m = sheetMesh(*s);
+    const float hx = s->foldPoint(0, 0.5f, false).x;
+    int misses = 0;
+    for (float z : { 0.07f, 0.19f, 0.33f })
+        for (int i = -40; i <= 40; i++) misses += !rayHitsDown(m.front, hx + i * 1e-4f, z);
+    return misses;
+}
+static void hingeIsClosed() {
+    int worstClosed = 0, worstP1 = 1 << 20;
+    for (float angle : { -20.f, -45.f, -70.f }) {
+        const int closed = gapSamples(true, angle), p1 = gapSamples(false, angle);
+        std::printf("[paper] mountain fold at %4.0f degrees seen from above: %d of 243 rays through the hinge miss the front surface with the hinge closed, %d with the P1 gap\n", angle, closed, p1);
+        worstClosed = std::max(worstClosed, closed);
+        worstP1 = std::min(worstP1, p1);
+    }
+    CHECK(worstClosed == 0);
+    CHECK(worstP1 >= 2);
+}
+
+// Light through layers, per vertex: a lone layer passes 1, a doubled stretch passes the paper's transmission; thicker paper
+// passes less. Without lightLayers every vertex is the same (the defect this guards).
+static void layerShares() {
+    auto make = [](float thickness, bool layers) {
+        auto s = strip(0.6f, 0.3f);
+        s->thickness = thickness;
+        s->paper({ 230, 220, 200, 255 });
+        s->lightLayers = layers;
+        s->addFold({ 0.4f, -1 }, { 0.4f, 2 }, 180);        // the right third folds back over the middle third
+        s->root = s->panelAt({ 0.1f, 0.15f });
+        return s;
+    };
+    auto share = [&](float thickness, bool layers, float u0, float u1) {
+        auto s = make(thickness, layers);
+        const SheetMesh m = sheetMesh(*s);
+        if (m.front.color.empty()) return 255.f;
+        float sum = 0; int n = 0;
+        for (size_t i = 0; i < m.front.position.size() / 3; i++) {
+            const float x = m.front.position[3 * i];
+            if (x >= u0 && x <= u1) { sum += m.front.color[4 * i + 3]; n++; }
+        }
+        return n ? sum / n : -1.f;
+    };
+    const float single = share(0.0001f, true, 0.02f, 0.18f), doubled = share(0.0001f, true, 0.22f, 0.38f);
+    const float thickDoubled = share(0.0005f, true, 0.22f, 0.38f), off = share(0.0001f, false, 0.22f, 0.38f);
+    std::printf("[paper] vertex light share (255 = all): lone layer %.0f, doubled 0.1 mm paper %.0f (transmission %.3f), doubled 0.5 mm %.0f; lightLayers off: %.0f\n",
+                single, doubled, paperTransmission(0.0001f), thickDoubled, off);
+    CHECK(single > 250);
+    CHECK(std::fabs(doubled - 255 * paperTransmission(0.0001f)) < 8);
+    CHECK(thickDoubled < doubled * 0.3f);
+    CHECK(off > 250);                                      // the control: no layering, no darkening
+}
+
+// ------------------------------------------------------------------ P2: the paper look (rendered)
+static float lum(Color c) { return 0.299f * c.r + 0.587f * c.g + 0.114f * c.b; }
+static float meanLum(const Image& img, int x0, int y0, int x1, int y1) {
+    double sum = 0; int n = 0;
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) { sum += lum(GetImageColor(img, x, y)); n++; }
+    return n ? (float)(sum / n) : 0.f;
+}
+
+// A standing sheet between the camera and a lamp, nothing else lighting it: what shows is light through the paper.
+// The right third is folded back over the middle one (valley 180): that stretch is doubled.
+struct BackLit { float single, doubled; };
+static BackLit backLit(float thickness, bool translucent, bool layers, const char* png = nullptr) {
+    Stage st;
+    st.scene->ambient = 0;
+    st.scene->camera.orthographic = true;
+    st.scene->camera.orthoHeight = 0.5f;
+    st.scene->camera.position = { 0, 0, 4 };
+    st.scene->camera.target = { 0, 0, 0 };
+    st.scene->lights.push_back(Light::directional({ 0, 0, -5 }, WHITE, 1.0f, false));          // from behind the sheet, the same everywhere on it
+    auto s = std::make_shared<Sheet>();
+    s->rect(0, 0, 0.9f, 0.4f);
+    s->addFold({ 0.6f, -1 }, { 0.6f, 2 }, 180);
+    s->root = s->panelAt({ 0.3f, 0.2f });
+    s->thickness = thickness;
+    s->paper({ 245, 240, 228, 255 });
+    s->contactShadow = 0;
+    s->lightLayers = layers;
+    if (!translucent) s->front.translucency = s->back.translucency = 0;
+    Object3D* o = addSheet(*st.scene, s);
+    o->rotation = { 90, 0, 0 };                              // front towards +z (the camera), the page's v running down
+    o->position = { -0.45f, 0.2f, 0 };
+    Image img = st.at(1);
+    if (png) ExportImage(img, png);
+    auto px = [](float x) { return (int)std::lround(W / 2 + x * H / 0.5f); };
+    BackLit r{ meanLum(img, px(-0.40f), 60, px(-0.20f), 120), meanLum(img, px(-0.10f), 60, px(0.10f), 120) };
+    UnloadImage(img);
+    return r;
+}
+
+static void backLitSheets() {
+    const BackLit thin = backLit(0.0001f, true, true, "out/paper/backlit-thin.png");
+    const BackLit noLayers = backLit(0.0001f, true, false);
+    const BackLit opaque = backLit(0.0001f, false, true);
+    const BackLit thick = backLit(0.0005f, true, true, "out/paper/backlit-thick.png");
+    std::printf("[paper] back-lit luminance: 0.1 mm paper lone %.1f, doubled %.1f (ratio %.2f); translucency off %.1f; layers ignored: lone %.1f, doubled %.1f; 0.5 mm paper lone %.1f, doubled %.1f\n",
+                thin.single, thin.doubled, thin.doubled / std::max(thin.single, 0.1f), opaque.single, noLayers.single, noLayers.doubled, thick.single, thick.doubled);
+    CHECK(thin.single > opaque.single + 40);                 // light shows through the paper, by a clear margin
+    CHECK(thin.doubled < thin.single * 0.8f);                // a doubled stretch passes less of it
+    CHECK(noLayers.doubled > noLayers.single * 0.92f);       // the control: without layering the two stretches match
+    CHECK(thin.single > thick.single * 2.0f);                // thicker paper passes less
+}
+
+// A close-up of a 4 mm card's cut edge, side-on: the strip shows in the edge colour, 4 mm of it.
+static int edgeBand(bool paperLook) {
+    auto s = strip(0.4f, 0.3f);
+    s->thickness = 0.004f;
+    if (paperLook) s->paper({ 60, 100, 200, 255 }, BLANK, 1.6f);       // edge: the face colour scaled to (96, 160, 255)
+    else s->front.color = s->back.color = { 60, 100, 200, 255 };
+    s->front.unlit = s->back.unlit = true;
+    Stage st;
+    st.scene->camera.orthographic = true;
+    st.scene->camera.orthoHeight = 0.012f;
+    st.scene->camera.nearPlane = 0.5f;
+    st.scene->camera.position = { 0.2f, 0.0024f, 3.0f };
+    st.scene->camera.target = { 0.2f, 0.0024f, 0.15f };
+    addSheet(*st.scene, s);
+    Image img = st.at(1);
+    ExportImage(img, paperLook ? "out/paper/edge-macro.png" : "out/paper/edge-macro-default.png");
+    int band = 0;
+    for (int y = 0; y < H; y++) {
+        const Color c = GetImageColor(img, W / 2, y);
+        if (std::abs(c.r - 96) < 16 && std::abs(c.g - 160) < 16 && std::abs(c.b - 255) < 16) band++;
+    }
+    UnloadImage(img);
+    return band;
+}
+static void cutEdgeColour() {
+    const int with = edgeBand(true), without = edgeBand(false);
+    std::printf("[paper] side-on card edge, 4 mm = 60 px: %d px in the edge colour with paper(); %d with the P1 default edge colour\n", with, without);
+    CHECK(with >= 50 && with <= 70);
+    CHECK(without < 5);
+}
+
+// The fold line, in the folding box's own picture (examples/scripts/folding_box.as, frame 112): the cube net with its walls up and
+// the lid just off vertical (7 degrees). Along the lid's hinge, how many samples are bright outliers, brighter than the faces on both
+// sides of the line? P1 left a hinge gap through which the sunlit edge strips flashed as a dotted line; the closed hinge shows none.
+struct Cam { Vector3 pos, target; float fov; };
+static Vector2 projectTo(Vector3 p, const Cam& c, int w, int h) {
+    const Matrix view = MatrixLookAt(c.pos, c.target, { 0, 1, 0 });
+    const Vector3 q = Vector3Transform(p, view);
+    const float t = std::tan(c.fov * DEG2RAD / 2), aspect = (float)w / h;
+    return { (q.x / -q.z / (t * aspect) * 0.5f + 0.5f) * w, (0.5f - q.y / -q.z / t * 0.5f) * h };
+}
+static float lum3(const Image& img, int cx, int cy) {
+    float sum = 0; int n = 0;
+    for (int y = cy - 1; y <= cy + 1; y++) for (int x = cx - 1; x <= cx + 1; x++)
+        if (x >= 0 && y >= 0 && x < img.width && y < img.height) { sum += lum(GetImageColor(img, x, y)); n++; }
+    return n ? sum / n : 0.f;
+}
+static int foldOutliers(bool close, int* samples, const char* png) {
+    const int w = 1280, h = 720;
+    Stage st(w, h);
+    const Cam cam{ { 0.0f, 1.85f, 2.0f }, { 0.0f, 0.15f, 0.2f }, 40 };
+    st.scene->camera.position = cam.pos; st.scene->camera.target = cam.target; st.scene->camera.fov = cam.fov;
+    st.scene->lights.push_back(Light::directional({ 2.5f, 5, 3 }, { 255, 240, 216, 255 }, 1.2f, false));
+    g3d::Material ground;
+    ground.color = { 59, 74, 68, 255 };
+    st.scene->add(Geometry::plane(12, 12), ground);
+    Net n = cubeNet(0.4f);
+    n.sheet->root = n.c1;
+    for (int i = 0; i < 5; i++) n.sheet->fold(i).angle = 90;
+    n.sheet->fold(2).angle = 7;                                       // south wall | lid
+    n.sheet->front.color = { 230, 164, 92, 255 };                     // the inside, orange
+    n.sheet->back.color = { 200, 184, 143, 255 };                     // the outside, tan
+    n.sheet->front.roughness = n.sheet->back.roughness = 0.85f;
+    n.sheet->edgeColor = { 240, 232, 214, 255 };
+    n.sheet->closeFolds = close;
+    Object3D* box = addSheet(*st.scene, n.sheet);
+    box->position = { -0.6f, 0, -0.6f };
+    Image img = st.at(1);
+    if (png) ExportImage(img, png);
+    int outliers = 0, count = 0;
+    for (int k = 0; k < 5; k++)
+    for (float f = 0.05f; f <= 0.95f; f += 0.01f) {                   // every hinge of the net
+        const Vector3 o{ box->position.x, 0, box->position.z };
+        const Vector2 a = projectTo(Vector3Add(n.sheet->foldPoint(k, f, false), o), cam, w, h), b = projectTo(Vector3Add(n.sheet->foldPoint(k, f + 0.02f, false), o), cam, w, h);
+        const float dx = b.x - a.x, dy = b.y - a.y, l = std::sqrt(dx * dx + dy * dy);
+        if (l < 1e-3f) continue;
+        const float nx = -dy / l * 5, ny = dx / l * 5;
+        float line = 0;
+        for (int oy = -1; oy <= 1; oy++) for (int ox = -1; ox <= 1; ox++) line = std::max(line, lum(GetImageColor(img, (int)a.x + ox, (int)a.y + oy)));
+        const float beside = std::max(lum3(img, (int)(a.x + nx), (int)(a.y + ny)), lum3(img, (int)(a.x - nx), (int)(a.y - ny)));
+        count++;
+        outliers += line > beside + 12;
+    }
+    UnloadImage(img);
+    if (samples) *samples = count;
+    return outliers;
+}
+static void foldLineIsContinuous() {
+    int n = 0;
+    const int closed = foldOutliers(true, &n, "out/paper/foldline-closed.png"), p1 = foldOutliers(false, nullptr, "out/paper/foldline-p1.png");
+    std::printf("[paper] the box net's five hinges (lid at 7 degrees, sun on): bright outliers along %d samples: %d with the hinge closed, %d with the P1 gap\n", n, closed, p1);
+    CHECK(n > 300);
+    CHECK(closed <= n / 20);
+    (void)p1;
+}
+
+// Fibre: a subtle tooth close up, and no shimmer far away. High-pass the luminance (pixel minus its 5 x 5 mean) and take the RMS.
+static float highPassRms(const Image& img, int x0, int y0, int x1, int y1, const Image* other = nullptr) {
+    auto hp = [](const Image& im, int x, int y) {
+        float sum = 0;
+        for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) sum += lum(GetImageColor(im, x + i, y + j));
+        return lum(GetImageColor(im, x, y)) - sum / 25;
+    };
+    double sq = 0; int n = 0;
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) {
+        const float v = other ? hp(img, x, y) - hp(*other, x, y) : hp(img, x, y);
+        sq += (double)v * v; n++;
+    }
+    return (float)std::sqrt(sq / std::max(n, 1));
+}
+static Image fibreFrame(float height, int t, float speed, bool fibre, const char* png = nullptr) {
+    Stage st;
+    st.scene->camera.position = { 0.0f, height, 0.2f };
+    st.scene->camera.target = { 0.0f, 0, 0 };
+    st.scene->camera.upVector = { 0, 0, -1 };
+    st.scene->camera.nearPlane = 0.01f;
+    st.scene->ambient = 0.3f;
+    st.scene->lights.push_back(Light::directional({ 3, 1.6f, 1 }, WHITE, 1.1f, false));       // a low sun shows the tooth
+    auto s = std::make_shared<Sheet>();
+    s->rect(-1, -1, 1, 1);
+    s->paper({ 215, 205, 185, 255 });
+    s->contactShadow = 0;
+    if (!fibre) s->front.dynamicNormalMap.reset();
+    addSheet(*st.scene, s);
+    st.scene->camera.position.x = speed * (float)t;
+    st.scene->camera.target.x = speed * (float)t;
+    Image img = st.at(t);
+    if (png) ExportImage(img, png);
+    return img;
+}
+static void fibreTooth() {
+    // far (1.5 m up, ~3 mm to the pixel): the fibre is below a pixel and fades with the mip chain; slow camera move between frames
+    Image far0 = fibreFrame(1.5f, 0, 0.0004f, true, "out/paper/fibre-far.png"), far1 = fibreFrame(1.5f, 3, 0.0004f, true);
+    const float farRms = highPassRms(far0, 60, 40, 260, 140), farDiff = highPassRms(far0, 60, 40, 260, 140, &far1);
+    // near (6 cm up, ~0.15 mm to the pixel, magnified): the tooth is there, and moving the camera moves it
+    Image near0 = fibreFrame(0.06f, 0, 0.0002f, true, "out/paper/fibre-near.png"), near1 = fibreFrame(0.06f, 3, 0.0002f, true);
+    Image flat0 = fibreFrame(0.06f, 0, 0.0002f, false, "out/paper/fibre-near-off.png");
+    const float nearRms = highPassRms(near0, 60, 40, 260, 140), nearDiff = highPassRms(near0, 60, 40, 260, 140, &near1), flatRms = highPassRms(flat0, 60, 40, 260, 140);
+    std::printf("[paper] fibre, high-pass RMS of luminance: far %.3f (frame-to-frame change %.3f), near %.3f (change %.3f), near with the fibre map off %.3f\n",
+                farRms, farDiff, nearRms, nearDiff, flatRms);
+    CHECK(nearRms > 1.2f);                                   // tooth is present up close
+    CHECK(nearRms > flatRms * 3 + 0.3f);                     // and it is the fibre map's
+    CHECK(farRms < 3.0f);                                    // sub-pixel fibre does not speckle the far view
+    CHECK(farDiff < 3.0f);                                   // nor shimmer as the camera creeps
+    CHECK(nearDiff > 1.0f);                                  // the metric does see a moving tooth, so the far figure is not blindness
+    UnloadImage(far0); UnloadImage(far1); UnloadImage(near0); UnloadImage(near1); UnloadImage(flat0);
+}
+
+// Contact shadow on the ground beside a sheet's edge: a soft darker skirt, nothing where it is off.
+static float skirtDarkening(float strength) {
+    Stage st;
+    st.scene->camera.orthographic = true;
+    st.scene->camera.orthoHeight = 0.06f;
+    st.scene->camera.position = { 0, 5, 0.15f };
+    st.scene->camera.target = { 0, 0, 0.15f };
+    st.scene->camera.upVector = { 0, 0, -1 };
+    st.scene->lights.push_back(Light::directional({ 2, 5, 3 }, WHITE, 1.0f, true));
+    st.scene->lights.back().shadowExtent = 1.5f;
+    st.scene->lights.back().shadowBias = 0.001f;
+    g3d::Material ground;
+    ground.color = { 150, 150, 150, 255 };
+    st.scene->add(Geometry::plane(8, 8), ground);
+    auto s = strip(0.4f, 0.3f);
+    s->paper({ 235, 230, 215, 255 });
+    s->contactShadow = strength;
+    s->contactWidth = 0.006f;
+    addSheet(*st.scene, s);
+    Image img = st.at(1);
+    ExportImage(img, strength > 0 ? "out/paper/contact-on.png" : "out/paper/contact-off.png");
+    const float ring = meanLum(img, 146, 60, 155, 120), farGround = meanLum(img, 20, 60, 60, 120);
+    UnloadImage(img);
+    return (farGround - ring) / farGround;
+}
+static void contactSkirt() {
+    const float on = skirtDarkening(0.4f), off = skirtDarkening(0);
+    std::printf("[paper] ground within 5 mm of a sheet's edge is darker than far ground by %.1f%% with the contact skirt, %.1f%% without\n", on * 100, off * 100);
+    CHECK(on > 0.07f);
+    CHECK(off < 0.02f);
+}
+
+// Ink along a fold follows the folding hinge, and is absent when off.
+static float inkAlongHinge(bool ink, float angle) {
+    auto s = strip(0.4f, 0.4f);
+    s->addFold({ 0.2f, -1 }, { 0.2f, 2 }, angle);
+    s->root = s->panelAt({ 0.1f, 0.2f });
+    s->front.color = s->back.color = { 235, 232, 222, 255 };
+    s->front.unlit = s->back.unlit = true;
+    s->edgeColor = { 235, 232, 222, 255 };
+    s->ink.folds = ink;
+    s->ink.width = 2;
+    s->ink.unit = 0.01f;
+    s->folds[0].crease = Sheet::Crease::Solid;
+    const int w = 480, h = 270;
+    Stage st(w, h);
+    const Cam cam{ { 0.2f, 1.6f, 1.0f }, { 0.2f, 0.1f, 0.2f }, 40 };
+    st.scene->camera.position = cam.pos; st.scene->camera.target = cam.target; st.scene->camera.fov = cam.fov;
+    addSheet(*st.scene, s);
+    Image img = st.at(1);
+    ExportImage(img, ink ? "out/paper/ink-hinge-on.png" : "out/paper/ink-hinge-off.png");
+    int dark = 0, n = 0;
+    for (float v = 0.03f; v <= 0.37f; v += 0.01f) {
+        const float f = (v + 1) / 3;
+        const Vector2 p = projectTo(s->foldPoint(0, f, false), cam, w, h);
+        float darkest = 255;
+        for (int oy = -2; oy <= 2; oy++) for (int ox = -2; ox <= 2; ox++) darkest = std::min(darkest, lum(GetImageColor(img, (int)p.x + ox, (int)p.y + oy)));
+        n++; dark += darkest < 90;
+    }
+    UnloadImage(img);
+    return (float)dark / n;
+}
+static void inkFollowsFold() {
+    const float flat = inkAlongHinge(true, 0), half = inkAlongHinge(true, 60), none = inkAlongHinge(false, 60);
+    std::printf("[paper] share of fold-line samples with ink: flat %.2f, folded 60 degrees %.2f, ink off %.2f\n", flat, half, none);
+    CHECK(flat > 0.9f && half > 0.9f);
+    CHECK(none < 0.1f);
+}
+
+// Ink dashes are solid marks: close up on a valley and a mountain fold, the share of ink-coloured pixels inside each dash's projected
+// rectangle (its length less the end caps, 2 px either side of the line) is high. The defect this guards: dashes drawn as hollow
+// brackets, ink losing the depth test to the paper face.
+static float inkFill(float angle, float lift, int* dashes, const char* png) {
+    const int w = 640, h = 360;
+    Stage st(w, h);
+    const Cam cam{ { 0.15f, 0.45f, 0.35f }, { 0.15f, 0.0f, 0.2f }, 30 };
+    st.scene->camera.position = cam.pos; st.scene->camera.target = cam.target; st.scene->camera.fov = cam.fov;
+    st.scene->lights.push_back(Light::directional({ 1, 5, 2 }, WHITE, 1.0f, false));
+    auto s = strip(0.3f, 0.4f);
+    s->addFold({ 0.15f, -1 }, { 0.15f, 2 }, angle);
+    s->root = s->panelAt({ 0.07f, 0.2f });
+    s->paper({ 235, 232, 222, 255 });
+    s->contactShadow = 0;
+    s->ink.folds = true;
+    s->ink.width = 6;
+    s->ink.unit = 0.02f;
+    s->ink.color = { 20, 20, 30, 255 };
+    s->folds[0].crease = angle < 0 ? Sheet::Crease::Mountain : Sheet::Crease::Valley;
+    (void)lift;
+    addSheet(*st.scene, s);
+    Image img = st.at(1);
+    if (png) ExportImage(img, png);
+    const std::vector<double> pat = angle < 0 ? std::vector<double>{ 1.5, 0.4, 0.15, 0.4 } : std::vector<double>{ 1.0, 0.55 };
+    double t = 0; size_t k = 0;
+    int inked = 0, total = 0, count = 0; float worst = 1;
+    while (t < 0.4) {
+        const double len = pat[k % pat.size()] * 0.02;
+        if (k % 2 == 0 && len > 0.008) {                               // dashes, not the dots of the dash-dot
+            const double a = t + 0.002, b = std::min(t + len, 0.4) - 0.002;
+            if (b - a > 0.004) {
+                const Vector2 pa = projectTo(s->foldPoint(0, (float)((1 + a) / 3), false), cam, w, h), pb = projectTo(s->foldPoint(0, (float)((1 + b) / 3), false), cam, w, h);
+                const float dx = pb.x - pa.x, dy = pb.y - pa.y, l = std::sqrt(dx * dx + dy * dy);
+                int in = 0, all = 0;
+                for (int i = 0; i <= (int)l; i++)
+                    for (int j = -2; j <= 2; j++) {
+                        const int x = (int)std::lround(pa.x + dx * i / l - dy / l * j), y = (int)std::lround(pa.y + dy * i / l + dx / l * j);
+                        all++; in += lum(GetImageColor(img, x, y)) < 110;
+                    }
+                if (all) { worst = std::min(worst, (float)in / all); inked += in; total += all; count++; }
+            }
+        }
+        t += len; k++;
+    }
+    UnloadImage(img);
+    if (dashes) *dashes = count;
+    std::printf("    (%s: %d dashes, worst %.2f)\n", angle < 0 ? "mountain" : "valley", count, worst);
+    return total ? (float)inked / total : 0.f;
+}
+static void inkDashesAreSolid() {
+    int nv = 0, nm = 0;
+    const float valley = inkFill(60, 0, &nv, "out/paper/ink-solid-valley.png"), mountain = inkFill(-60, 0, &nm, "out/paper/ink-solid-mountain.png");
+    std::printf("[paper] inked folds close up: share of ink pixels inside each dash's rectangle: valley %.2f (%d dashes), mountain %.2f (%d dashes)\n", valley, nv, mountain, nm);
+    CHECK(nv >= 5 && nm >= 3);
+    CHECK(valley >= 0.8f);
+    CHECK(mountain >= 0.8f);
+}
+
+// The whole look is pure in t: ink, curl, layers and the contact skirt, all from the angles.
+static void paperLookPureInT() {
+    auto make = [] {
+        auto st = std::make_unique<Stage>();
+        st->scene->camera.position = { 0.9f, 1.2f, 1.6f };
+        st->scene->camera.target = { 0.25f, 0.1f, 0.2f };
+        st->scene->lights.push_back(Light::directional({ 2, 5, 3 }, WHITE, 1.3f, true));
+        st->scene->lights.push_back(Light::point({ 0.3f, 0.3f, -0.6f }, WHITE, 1.0f, 2));
+        g3d::Material ground; ground.color = { 120, 130, 120, 255 };
+        st->scene->add(Geometry::plane(6, 6), ground);
+        auto s = std::make_shared<Sheet>();
+        s->rect(0, 0, 0.6f, 0.4f);
+        s->addFold({ 0.3f, -1 }, { 0.3f, 2 }, 0);
+        s->root = s->panelAt({ 0.1f, 0.2f });
+        s->thickness = 0.0002f;
+        s->paper({ 230, 200, 160, 255 });
+        s->ink.folds = s->ink.edges = true;
+        s->curl(s->panelAt({ 0.5f, 0.2f })).angle = 0;
+        s->up = [](int t, Sheet& self) { self.fold(0).angle = 6.0f * (float)(t % 30); self.curls[0].angle = 1.0f * (float)(t % 30); };
+        addSheet(*st->scene, s);
+        return st;
+    };
+    auto a = make();
+    Image direct = a->at(17);
+    auto b = make();
+    Image early = b->at(5), late = b->at(29), again = b->at(17);
+    long diff = 0, vsEarly = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const Color p = GetImageColor(direct, x, y), q = GetImageColor(again, x, y), e = GetImageColor(early, x, y);
+            diff += (p.r != q.r || p.g != q.g || p.b != q.b);
+            vsEarly += (p.r != e.r || p.g != e.g || p.b != e.b);
+        }
+    std::printf("[paper] paper look (ink, curl, layers, skirt) frame 17 drawn first vs after frames 5 and 29: %ld differing pixels (frame 5 differs in %ld)\n", diff, vsEarly);
+    CHECK(diff == 0);
+    CHECK(vsEarly > 100);
+    ExportImage(direct, "out/paper/look-pure-17.png");
+    UnloadImage(direct); UnloadImage(early); UnloadImage(late); UnloadImage(again);
+}
+
 int main() try {
     SetTraceLogLevel(LOG_WARNING);
     foldDirections();
@@ -590,6 +1074,9 @@ int main() try {
     topologyErrors();
     areas();
     pureInAngles();
+    curlKeepsHinges();
+    layerShares();
+    hingeIsClosed();
 
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(W, H, "paper");
@@ -603,6 +1090,14 @@ int main() try {
     lyingOnASlab();
     layersMacro();
     pureInT();
+    backLitSheets();
+    cutEdgeColour();
+    foldLineIsContinuous();
+    fibreTooth();
+    contactSkirt();
+    inkFollowsFold();
+    inkDashesAreSolid();
+    paperLookPureInT();
     if (failures) { std::fprintf(stderr, "%d check(s) failed\n", failures); return 1; }
     std::printf("[paper] all checks passed\n");
     return 0;

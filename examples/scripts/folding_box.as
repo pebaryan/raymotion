@@ -70,6 +70,8 @@ void draw(int frame) {
     g3d::Scene3D@ world = g3d::scene();
     world.camera(0.0f, 1.85f, 2.0f, 0, 0.15f, 0.2f, 0, 1, 0, 40);
     world.addDirectional(2.5f, 5, 3, 0xfff0d8, 1.2f, true);
+    // Paper is a third of a millimetre thick: a tight shadow map (1.2 m, 1 mm bias). The default (8 m, 2 cm) smears a faint false patch on the floor.
+    world.lightConfig(0, 0, 2.5f, 5, 3, 0, 0, 0, 0xfff0d8, 1.2f, 0, 0, 0, true, 1.2f, 0.001f);
 
     Material3D@ ground = g3d::material();
     ground.configure("{\"color\":\"#3b4a44\",\"roughness\":0.95}");
@@ -100,14 +102,16 @@ void draw(int frame) {
 
     // The inside (front) is plain; the outside (back) carries the die.
     Material3D@ inside = g3d::material();
-    inside.configure("{\"color\":\"#e6a45c\",\"roughness\":0.85}");
+    inside.configure("{\"paper\":true,\"color\":\"#e6a45c\"}");              // the paper material: matte, fibre, light through it
     Material3D@ outside = g3d::material();
-    outside.configure("{\"roughness\":0.85}");
+    outside.configure("{\"paper\":true}");
     sheet.setFront(inside);
     sheet.setBack(outside);
     sheet.drawBack("printBack");                                 // the die, drawn once into a mip-mapped texture
     sheet.setPrintKey("folding-box-back");                       // the scene is rebuilt every frame: share the texture
-    sheet.setEdgeColor(0xf0e8d6ff);
+    sheet.setEdgeColor(0xb5a581ff);                               // the cut edge takes the print's tan border, so the seams between walls read as a fine line, not a light dotted one
+    sheet.setLightLayers(true);
+    sheet.setContactShadow(0.4f, 0.006f);
 
     Object3D@ box = world.addSheet(sheet);
     box.position(-1.5f * S, 0, -1.5f * S);                       // the floor square's centre at the origin

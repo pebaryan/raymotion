@@ -1454,6 +1454,14 @@ struct ScriptSheet {
     void setFront(ScriptMaterial3D* m){if(!m)throw std::runtime_error("Sheet.setFront needs a Material3D");value->front=m->value;}
     void setBack(ScriptMaterial3D* m){if(!m)throw std::runtime_error("Sheet.setBack needs a Material3D");value->back=m->value;}
     void setEdgeColor(unsigned rgba){value->edgeColor=scriptUnpackColor(rgba);}
+    void setPaper(unsigned frontRgba,unsigned backRgba,float edgeShade){if(!std::isfinite(edgeShade)||edgeShade<0||edgeShade>3)throw std::runtime_error("Sheet paper edgeShade must be within 0..3");value->paper(scriptUnpackColor(frontRgba),scriptUnpackColor(backRgba),edgeShade);}
+    void setLightLayers(bool on){value->lightLayers=on;}
+    void setTessellation(float metres){if(!std::isfinite(metres)||metres<0||metres>10)throw std::runtime_error("Sheet tessellation must be within 0..10 m (0 = automatic)");value->tessellation=metres;}
+    void setInk(bool folds,bool edges,bool back,unsigned rgba,float width){if(!std::isfinite(width)||width<=0||width>64)throw std::runtime_error("Sheet ink width must be within 0..64 px");value->ink.folds=folds;value->ink.edges=edges;value->ink.back=back;value->ink.color=scriptUnpackColor(rgba);value->ink.width=width;}
+    void setInkUnit(float metres){if(!std::isfinite(metres)||metres<0||metres>10)throw std::runtime_error("Sheet ink unit must be within 0..10 m (0 = automatic)");value->ink.unit=metres;}
+    void setCrease(int fold,int style){if(style<0||style>4)throw std::runtime_error("Sheet crease style must be 0 auto, 1 valley, 2 mountain, 3 solid or 4 none");value->folds[(size_t)foldIndex(fold)].crease=(g3d::Sheet::Crease)style;}
+    void setCurl(int panel,float degrees,float axisDegrees){finite(degrees,"curl angle");finite(axisDegrees,"curl axis");if(panel<0||panel>4096)throw std::runtime_error("Sheet curl panel out of range");auto& c=value->curl(panel);c.angle=degrees;c.axis=axisDegrees;}
+    void setContactShadow(float strength,float width){if(!std::isfinite(strength)||strength<0||strength>1||!std::isfinite(width)||width<=0||width>1)throw std::runtime_error("Sheet contact shadow needs a strength within 0..1 and a width within 0..1 m");value->contactShadow=strength;value->contactWidth=width;}
     void setPrintKey(const std::string& key){if(key.size()>128)throw std::runtime_error("Sheet print key is limited to 128 characters");value->printKey=key;}
     void setPrintPixelsPerMetre(float p){if(!std::isfinite(p)||p<0||p>100000)throw std::runtime_error("Sheet printPixelsPerMetre must be within 0..100000 (0 = automatic)");value->printPixelsPerMetre=p;}
     void drawSide(const std::string& functionName,bool back){
@@ -4182,6 +4190,7 @@ rgba[0],rgba[1],rgba[2],rgba[3]}
 ::Image image=GenImageColor(width,height,BLANK); if(!image.data)return image; const size_t index=(size_t)((frame/std::max(1,every))%(int)images.size()); std::copy(images[index].begin(),images[index].end(),static_cast<Color*>(image.data)); return image; }
 ; cache.emplace(key,texture); return texture; }
 g3d::Material jsonMaterial(const Json& j, g3d::Material m) {
+    { const auto& pj=j["paper"]; if(pj.isNumber()||(pj.isBool()&&pj.asBool())){const float th=pj.isNumber()?(float)pj.asNumber():0.0003f; if(!std::isfinite(th)||th<0||th>0.1f)throw std::runtime_error("material paper thickness must be within 0..0.1 m"); const Color keep=j.color("color",m.color); m=g3d::paperMaterial(keep,th);} }
     m.color=j.color("color",m.color); m.emissive=j.color("emissive",m.emissive); m.roughness=(float)j.num("roughness",m.roughness); m.metalness=(float)j.num("metalness",m.metalness); m.opacity=(float)j.num("opacity",m.opacity); m.unlit=j.flag("unlit",m.unlit); m.doubleSided=j.flag("doubleSided",m.doubleSided); m.castShadow=j.flag("castShadow",m.castShadow); m.receiveShadow=j.flag("receiveShadow",m.receiveShadow); m.weathering=j.flag("weathering",m.weathering); m.map=j.str("map",""); if(j["dynamicMap"].isObject())m.dynamicMap=jsonDynamicTexture(j["dynamicMap"]); const auto shading=j.str("shading","standard"); if(shading=="toon") m.shading=g3d::Shading::Toon; else if(shading=="gooch") m.shading=g3d::Shading::Gooch; else if(shading=="hatch") m.shading=g3d::Shading::Hatch; else if(shading!="standard") throw std::runtime_error("unknown 3D shading mode: "+shading); const auto& toon=j["toon"]; if(toon.isObject()) {
         m.toon.bands=toon.integer("bands",m.toon.bands); m.toon.softness=(float)toon.num("softness",m.toon.softness); m.toon.highlight=(float)toon.num("highlight",m.toon.highlight); m.toon.highlightSize=(float)toon.num("highlightSize",m.toon.highlightSize); m.toon.rim=toon.color("rim",m.toon.rim); m.toon.rimWidth=(float)toon.num("rimWidth",m.toon.rimWidth); }
     const auto& gooch=j["gooch"]; if(gooch.isObject()) {
@@ -7247,6 +7256,14 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("Sheet","void setFront(Material3D@ material)",asMETHOD(ScriptSheet,setFront),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","void setBack(Material3D@ material)",asMETHOD(ScriptSheet,setBack),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","void setEdgeColor(uint rgba)",asMETHOD(ScriptSheet,setEdgeColor),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setPaper(uint frontRgba, uint backRgba, float edgeShade)",asMETHOD(ScriptSheet,setPaper),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setLightLayers(bool on)",asMETHOD(ScriptSheet,setLightLayers),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setTessellation(float metres)",asMETHOD(ScriptSheet,setTessellation),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setInk(bool folds, bool edges, bool back, uint rgba, float widthPx)",asMETHOD(ScriptSheet,setInk),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setInkUnit(float metres)",asMETHOD(ScriptSheet,setInkUnit),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setCrease(int fold, int style)",asMETHOD(ScriptSheet,setCrease),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setCurl(int panel, float degrees, float axisDegrees)",asMETHOD(ScriptSheet,setCurl),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Sheet","void setContactShadow(float strength, float widthMetres)",asMETHOD(ScriptSheet,setContactShadow),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","void drawFront(const string &in function)",asMETHOD(ScriptSheet,drawFront),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","void drawBack(const string &in function)",asMETHOD(ScriptSheet,drawBack),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","void setPrintKey(const string &in key)",asMETHOD(ScriptSheet,setPrintKey),asCALL_THISCALL));

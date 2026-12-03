@@ -117,6 +117,78 @@ distance: for cameras more than about 15 m away raise `lift`, or raise the camer
 
 These are exact (closed-form matrices) and cheap (a walk up the hinge tree).
 
+### Paper look
+
+`sheet.paper(front, back = same, edgeShade = 0.9)` sets the whole look in one call: matte
+paper materials (roughness 0.92) with a fibre normal map, light through the paper, a cut edge in
+the face colour scaled by `edgeShade`, and a soft contact shadow. Each part has its own setting too
+(`front`/`back` materials, `edgeColor`, `lightLayers`, `ink`, `curls`, `contactShadow`), and
+`paperMaterial(color, thickness, fibre)` gives the material alone. In a script's material JSON,
+`"paper": true` (or a thickness in metres) starts from that material.
+
+**Fibre.** The normal map is made in code, once, the first time a paper sheet is drawn: 2800
+short soft ridges at 6-24 px in a 512 px tile, lying mostly in one direction, plus a blurred
+grain, scaled to a slope of 0.2 per axis and wrapped so it tiles. It repeats every 10 cm, so a
+fibre is a fraction of a millimetre. The shader reads it with the screen derivatives of the tiled
+coordinates, so it fades with the mip chain: close up it is a tooth, from 1.5 m it is gone, and
+there is no shimmer when the camera creeps (tested against a build that forces mip 0, which
+shimmers at 16 grey levels RMS).
+
+**Light through the paper.** The material's `translucency` (the sun-through term already in the
+engine) is set from the thickness: `0.55 * exp(-T / 0.15 mm)`, so 0.1 mm paper passes about half
+what an infinitely thin sheet would and 0.5 mm card passes almost nothing. Where two layers lie
+over each other (a fold flat on its neighbour), `lightLayers` darkens that stretch. For each
+vertex the mesh counts the other panels that are parallel, within 12 pitches of it and over its
+(u, v); the vertex's translucency is multiplied by `transmission^(layers - 1)`. It is stored in
+the vertex colour's alpha (`vertexTranslucency` on the material). 0.1 mm paper doubled passes
+0.51 of the single-layer light, 0.5 mm paper 0.04.
+
+*Limits.* The darkening is per vertex, so the change from one layer to two is blended across a
+triangle; a coarse sheet shows a soft edge to the doubled area (set a smaller
+`tessellation`, the cell size in metres). It uses only the paper's own layers, not other objects in front of it.
+Only translucency is layered; the surface colour is not.
+
+**Cut edge.** `edgeColor` colours the edge strip. With `paper()` it is the face colour times
+`edgeShade` (use a value above 1 for a lighter core, as with card).
+
+**Ink.** `ink.folds`, `ink.edges`, `ink.back` draw lines on the creases and the cut edges, in
+`ink.color`, `ink.width` pixels. A valley is dashed, a mountain dash-dot (the usual crease-pattern
+convention), a plain outline for edges; `Fold::crease` overrides the style per fold (`Auto`,
+`Valley`, `Mountain`, `Solid`, `None`), and `ink.unit` sets the dash length (0 = automatic).
+The lines are drawn in the sheet's own group and rebuilt from the angles, so they sit on the
+folding hinge and stay attached to the moving panels; they are a function of the angles and `t`
+only. On a folded sheet the dash pattern follows the fold's run, not the screen.
+
+**Curl.** `curl(panel)` returns `Curl{ panel, angle, axis }`, set from the frame like a fold angle.
+`angle` is the degrees the surface turns from the hinge to the far end (a few degrees up to about
+40; positive towards the front). A panel that hangs from a fold curls about an axis parallel to
+that fold, from the fold outwards: the surface is an arc with `phi = kappa * s`, `s` the distance
+from the hinge line. The hinge line itself never moves, so hinge points coincide at every
+angle (tested to 1e-4 m; measured 1e-8 m). The rule: only a leaf panel (nothing hinged to it) can
+curl, or a sheet with a single panel, which bends about the line through its centre at `axis`
+degrees from the u axis, both halves rising. Curling a panel that has others hinged to it throws
+`std::invalid_argument` naming the panel, because the bend would pull their hinges off it.
+`Sheet::point` follows the curl. Declare the `curls` entries before `addSheet`, since a curling
+sheet is tessellated when it is added.
+
+**Contact shadow.** The engine's shadow map cannot show a 0.3 mm gap: its bias is millimetres
+and its texel is centimetres at the default 8 m extent. With `contactShadow = strength` a skirt
+is drawn on the ground round each panel's footprint, `contactWidth` wide (default 6 mm), black,
+fading out with distance from the edge and with the height of the paper above the ground
+(`1 / (1 + (h / 12 mm)^2)`). *Limits.* It only works for sheets lying or folded on a horizontal
+surface; it is not drawn between paper layers or under a vertical panel.
+
+**Shadow map setup.** The sun's default shadow extent (8 m, bias 0.02) is far too coarse for
+paper. It also puts a faint dark patch inside a box's interior (P1 defect b), the shadow map's
+own acne on the inside walls, not the ground or the lift. Use a tight setup:
+`lightConfig(..., extent 1.2 - 1.6, bias 0.001)`. `folding_box.as` and `paper_sampler.as` do.
+
+**Fold line (P1 defect a).** The light dotted line at a fold was the edge strips of the two panels
+showing through the hinge gap. Folds are now closed with a bridge strip from one panel's face edge
+to the other's (`closeFolds`, default true; set it false to get the P1 mesh back). The seam
+between two walls that are not hinged to each other is two free edges and stays visible; an edge
+colour close to the print border hides it.
+
 ### Scripts
 
 `g3d::sheet()` makes a `Sheet` handle and `Scene3D.addSheet(sheet)` adds it, returning the group
@@ -125,7 +197,7 @@ fold angles straight from the frame in `draw`.
 
 ### What is not here yet
 
-Curl, fibre, translucency and the paper material (P2), pop-up mechanisms built on these queries (P3),
+Pop-up mechanisms built on these queries (P3),
 unfolding a mesh into a net (P4). **P1 limit:** the creases must form a tree, so a crease pattern with a cycle is refused (fold in half, then in
 half again; origami vertices). Consistent cycles are planned (the origami crane prefab in P5 needs them). An accordion of parallel folds gives
 the same quarter-size stack.

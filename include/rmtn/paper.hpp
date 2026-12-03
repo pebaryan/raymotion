@@ -59,9 +59,12 @@ public:
     // separate. Both ends must lie inside the outline (a cut through the edge belongs in the
     // outline itself, as a notch).
     std::vector<Cut> cuts;
+    // How a fold's ink line is drawn (see `ink`). Auto follows the angle's sign, valley at 0.
+    enum class Crease { Auto, Valley, Mountain, Solid, None };
     struct Fold {
         Vector2 a, b;                                   // the fold line, a segment that crosses the sheet
         float angle = 0;                                // degrees, + valley, - mountain, 0 flat; set per frame
+        Crease crease = Crease::Auto;                   // the ink line's style: origami convention, valley dashed, mountain dash-dot
     };
     // Fold lines. A line splits the panels it crosses; it must run from edge to edge (the outline,
     // a hole or a cut): ends hidden inside a panel are an error, and so are folds that join the
@@ -76,6 +79,8 @@ public:
                                     // resolution grows with distance: for cameras beyond ~15 m raise it (or
                                     // raise the camera's nearPlane)
     float cutWidth = 0.0002f;       // slit width, metres
+    bool closeFolds = true;         // bridge each fold's hinge gap with a thin strip on both faces, so a crease is one continuous surface
+                                    // (off: the gap of P1, which shows the edge strips and what is behind as a speckled light line)
     Vector2 printMin{ 0, 0 }, printMax{ 0, 0 };         // the rectangle the pictures cover; both 0 = the outline's bounds
     int root = -1;                  // the root panel; -1 = the panel under the sheet's centre (the first found)
 
@@ -96,6 +101,54 @@ public:
     std::string printKey;           // non-empty: sheets with the same key and size share the drawn textures
                                     // (scripts rebuild their scene every frame: give drawn prints a key)
     float backX(float u);           // the back print's x for sheet position u
+
+    // ------------------------------------------------------------ the paper look
+    // `paper()` sets all of this up in one call; every part can also be used alone.
+    //
+    // Light through the paper. With `lightLayers` each vertex carries the share of back light that
+    // gets through the stack of layers it sits in (1 for a lone layer, paperTransmission(thickness)
+    // per extra layer: a sheet folded flat lets less light through where it is doubled). Needs
+    // the material's `translucency` (paperMaterial sets it) and `vertexTranslucency`. Computed per
+    // vertex from the panels' positions, so overlaps blur over one mesh cell (see `tessellation`).
+    bool lightLayers = false;
+    // Edge length, metres, the panels' faces are cut up to when the look needs vertices inside a
+    // panel (lightLayers, curl). 0 = about 1/28 of the sheet's longer side, at least 3 mm. A
+    // sheet that curls or uses lightLayers is tessellated when it is added; declare its `curl`
+    // entries before addSheet (their angles may change per frame).
+    float tessellation = 0;
+    // Ink: a fine pen line along the folds and the cut edges, drawn with g3d::Lines (a screen-px
+    // width at any distance), pure in t, riding on the folding panels. Fold lines are drawn on
+    // the hinge (so on the front face when flat), in `Fold::crease`'s style. Cut edges are the
+    // outline, holes and slits, drawn along the front face's border (`back`: and the back's).
+    struct Ink {
+        bool folds = false, edges = false, back = false;
+        Color color{ 38, 36, 46, 255 };
+        float width = 1.5f;                             // composition px
+        float unit = 0;                                 // metres of one dash; 0 = 1/40 of the longer side, at least 2 mm
+    } ink;
+    // Curl: a gentle cylindrical bend of one panel, set per frame. `angle` is the degrees the
+    // surface turns from its start to its far end (a few degrees to ~40), + towards the front,
+    // - towards the back. A panel that hangs from a fold curls about an axis PARALLEL to that
+    // fold, from the fold outwards, so the hinge line stays straight and the panel stays glued to
+    // it (the hinge points still coincide at every angle). Only a panel nothing else hangs from may
+    // curl (a leaf), or the whole sheet if it has a single panel: a panel with children has hinges
+    // at other angles, which a bend would tear (an error is thrown naming the panel). A lone panel
+    // bends about the line through its centre at `axis` degrees from the u axis, both halves up.
+    struct Curl { int panel = 0; float angle = 0; float axis = 0; };
+    std::vector<Curl> curls;
+    Curl& curl(int panel);                              // the entry for a panel, made if absent
+    // Contact darkening on the object's y = 0 plane (the ground a sheet lies on): a soft dark
+    // skirt `contactWidth` wide round each panel's footprint, strongest where the paper touches
+    // (its height above `lift`) and gone by about 3 cm. 0 = off, else the darkest it gets, 0..1. The
+    // engine's shadow maps cannot show a 0.3 mm gap (their bias is millimetres), so this is a cheap
+    // stand-in for contact ambient occlusion. Not drawn between paper layers.
+    float contactShadow = 0;
+    float contactWidth = 0.006f;
+    // Makes both faces paper (paperMaterial at this sheet's thickness) in the given colours, sets the
+    // edge colour to the front colour scaled by `edgeShade` (< 1 darker, > 1 lighter: the cut core
+    // of a coloured card is not the printed colour), and turns lightLayers and contactShadow on.
+    // The print goes on afterwards (`front.map`, drawFront, ...). back = BLANK: same as front.
+    void paper(Color frontColor, Color backColor = BLANK, float edgeShade = 0.9f);
 
     std::function<void(int t, Sheet& self)> up;         // set the fold angles from the frame
 
@@ -132,7 +185,7 @@ public:
     Matrix panelMatrix(int panel);
     std::vector<Matrix> panelMatrices();                // all panels, indexed by panel
     // The point of sheet position (u, v) on `panel`'s mid-plane (h = 0), or at height h above it
-    // along its front normal.
+    // along its front normal. `point` follows a curled panel's bend (see `curl`); panelMatrix does not.
     Vector3 point(int panel, Vector2 uv, float h = 0);
     Vector3 point(Vector2 uv, float h = 0);             // on whichever panel holds (u, v); throws if none
     Vector3 normal(int panel);                          // the front normal of a panel
@@ -159,13 +212,32 @@ using SheetPtr = std::shared_ptr<Sheet>;
 // The sheet's mesh as plain arrays (three floats per vertex position and normal, two per uv,
 // three vertices per triangle, no index): what addSheet uploads, with no GL context, posed at
 // the sheet's current fold angles. `edge` is the strip round every panel's border.
+// `color` is RGBA bytes per vertex (empty unless the sheet needs them): the alpha is the share of
+// back light that passes (Sheet::lightLayers), or the contact shadow's opacity for `contact`.
+// `front` and `back` also hold the thin bridges that close each fold's hinge gap, so a crease
+// is one continuous surface (no light shows through the gap between two panels).
 struct SheetMeshData {
     std::vector<float> position, normal, uv;
+    std::vector<unsigned char> color;
 };
 struct SheetMesh {
-    SheetMeshData front, back, edge;
+    SheetMeshData front, back, edge, contact;
 };
 SheetMesh sheetMesh(Sheet& s);
+
+// ------------------------------------------------------------------ the paper material
+// Paper as a Material: matte, a fibre normal map made in code (fine, slightly directional, tileable,
+// deterministic; repeated every 10 cm so each fibre is a fraction of a millimetre and the surface
+// is a subtle tooth, fading to smooth with distance), and light through it, stronger for thinner
+// paper (`thickness`, metres: 0.1 mm printer paper glows, 0.3 mm card barely). Used by
+// Sheet::paper(); any mesh can use it (set `normalTile` for the uv it has).
+Material paperMaterial(Color color = { 245, 242, 235, 255 }, float thickness = 0.0003f, bool fibre = true);
+// The share of light a single layer of paper this thick lets through, 0..1 (exp(-thickness / 0.15 mm)):
+// 0.51 at 0.1 mm, 0.14 at 0.3 mm, 0.03 at 0.5 mm. A doubled layer passes this share of a single one.
+float paperTransmission(float thickness);
+// The shared fibre normal map (a 512 x 512 tangent-space map, one tile = 10 cm of paper), made at
+// first use, at draw time.
+DynamicTexturePtr paperFibreMap();
 
 // Makes `o` a sheet: three children (front face, back face, edge strips) that follow the fold
 // angles each frame (running s->up first). Throws std::invalid_argument for a sheet that

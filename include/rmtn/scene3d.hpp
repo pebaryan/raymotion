@@ -176,6 +176,14 @@ struct Material {
     std::string normalMap;
     DynamicTexturePtr dynamicNormalMap;     // or one made by code (wins over `normalMap`)
     float normalScale = 1;
+    // How many times the normal map repeats across the mesh's uv 0..1, per axis: a small tileable
+    // map over a big surface (paper fibre). Read with the mip level the repeat implies, so the
+    // detail fades to a smooth surface with distance instead of shimmering. Default 1 x 1.
+    Vector2 normalTile{ 1, 1 };
+    // The vertex colour's alpha scales `translucency` (light through the surface) and is not read
+    // as opacity: a mesh can say, per vertex, how much light passes (paper sheets lower it where
+    // layers overlap). 1 = full translucency; the colour's rgb still tints as usual.
+    bool vertexTranslucency = false;
     std::string roughnessMap;
 
     Shading shading = Shading::Standard;
@@ -448,6 +456,7 @@ struct Lines {
     bool worldWidth = false;
     bool onTop = false;             // ignore depth: drawn over the whole scene
     float lift = 0;                 // metres toward the camera, for lines drawn on a face
+    float liftPx = 0;               // more lift, in screen px at the line's depth: a stroke wider than a pixel on a sloping face needs it, or its far half sinks into the face
 
     // Builders: each adds a path and returns it, so it can be tuned in place.
     Path& path(std::vector<Vector3> points, Color color = WHITE, float width = 3, bool closed = false);

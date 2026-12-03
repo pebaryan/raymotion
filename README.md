@@ -344,6 +344,9 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   fold lines into panels hinged in a tree; the fold angles (valley +, mountain -) pose them with paper
   thickness, a front and a back print that are never mirrored, a gap so layers never z-fight, and CPU
   queries for where a sheet point is. `examples/scripts/folding_box.as` folds a net into a cube.
+  A paper look (`Sheet::paper`): matte material with a fibre normal map made in code, light through
+  thin paper that is darker where layers double, cut-edge colour, dashed/dash-dot ink on creases,
+  per-panel curl, and a contact shadow; `examples/scripts/paper_sampler.as` shows each.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,
