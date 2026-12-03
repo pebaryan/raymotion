@@ -336,6 +336,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   canopy of Gaussian splats; one object a tree, at most 256, and casting no shadow), with
   `TreeBuild::shading` for Toon, Gooch or Hatch; `flora::toonGrass()` draws blades in flat
   colour bands (`g3d::Field::colorBands`).
+* Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
+  N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
+  from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show
+  from the side; it casts and receives shadows, rises floor by floor (`popIn`) and has per-slice motion.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,

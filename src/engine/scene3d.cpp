@@ -2098,6 +2098,11 @@ Texture2D dynamicTexture(const DynamicTexturePtr& src) {
         if (d.tex.id) UnloadTexture(d.tex);
         d.tex = LoadTextureFromImage(img);
         prepareTexture(d.tex);
+        if (src->crisp) {                           // hard texels up close, mips far away
+            rlTextureParameters(d.tex.id, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_NEAREST);
+            rlTextureParameters(d.tex.id, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_CLAMP);
+            rlTextureParameters(d.tex.id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+        }
     }
     UnloadImage(img);
     return d.tex.id ? d.tex : whiteTexture();

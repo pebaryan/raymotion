@@ -662,6 +662,22 @@ also update the native content fields on that same object. `upObject()` is valid
 callback; derive values from the frame instead of accumulating state. `Scene3D.up(functionName)`
 uses the same callback signature, and `g3d::upScene()` provides the active scene handle inside
 it, allowing frame-derived scene and camera settings.
+Sprite stacks (`docs/spritestacks.md`): `g3d::spriteStack()` makes a `SpriteStack` handle and
+`Scene3D.addSpriteStack(stack)` adds it, returning the group `Object3D` (move and turn that; the
+stack stands on its origin, y up). Set it up before adding: `setSize(w, h, d)` metres,
+`setSlices(n)` (1..1024), `setTexels(w, d)` (1..256 each), `setAlphaCutoff`, `setMaterial(Material3D@)`
+and `setArtKey(key)`. Scripts rebuild their scene every frame, so give a stack an art key: stacks with
+the same key, slice count and texels share one baked atlas. Art, one of: `paint(function)`, a
+`void function(int slice)` called once per slice and variant, lazily at draw time, which paints on
+`g3d::paintSlice()` (a `SpriteSlice`: `width()`, `depth()`, `index()`, `count()`, `variant()`, `fill(rgba)`,
+`rect(x0, z0, x1, z1, rgba)`, `frame(x0, z0, x1, z1, thickness, rgba)`, `disc(cx, cz, r, rgba)`,
+`setTexel(x, z, rgba)`, `getTexel(x, z)`; colours are `0xRRGGBBAA`, alpha 0 is empty); or `addFile(file)` once
+per slice (bottom first), or `setSheet(file, columns)` for one picture holding the slices in a grid.
+`setPopIn(startFrame, staggerFrames, durationFrames, startScale)` makes slice i grow in from
+`startFrame + i * stagger` (absent before it); `setAnimated(true)`, `setSliceOffset(i, x, z)` and
+`setSliceScale(i, s)` move slices; `setVariant(v)` (0..63) picks which art shows (day and night, lit
+windows). `up(function)` is a `void function(int frame)` run each frame in which `g3d::upSpriteStack()`
+is the stack, so offsets, scales and the variant are set from the frame.
 `modelPath()` reads a model object's source path. In draw callbacks, `modelMaterialCount()`, `modelMeshCount()` and `modelMeshMaterial(meshIndex)` inspect imported material slots and submesh assignments; `modelMaterialBaseColor(index)` reads a slot's diffuse RGBA color. `modelMaterialTint(index)` reads the per-object multiplier (white by default), and `modelMaterialTint(index, rgba)` sets it without changing the shared model asset or its texture. The tint combines with the imported diffuse color and the object's material tint while `usesModelMaterials()` is true. `materialSnapshot()` returns a detached `Material3D` value copy so scripts can inspect the material assigned to an object.
 `childCount()` and `childAt(index)` inspect and traverse object subtrees. `contentFlags()` reports whether an object contains geometry, a model, particles, instances, or splats; `geometryHandle()` returns its reusable geometry handle when present.
 Materials for leaves, grass and other thin surfaces: the JSON keys `alphaCutoff` (0..1; texels

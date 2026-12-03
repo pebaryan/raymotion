@@ -73,6 +73,7 @@ add_library(rmtn_engine STATIC
   src/engine/layout.cpp
   src/engine/json.cpp
   src/engine/scene3d.cpp
+  src/engine/spritestack.cpp
   src/engine/weather.cpp
   src/engine/waterbody.cpp
   src/engine/wake.cpp
@@ -214,6 +215,7 @@ if(RAYMOTION_BUILD_EXAMPLES)
     examples/showcase/maps_2d.cpp
     examples/showcase/far_and_near.cpp
     examples/showcase/weather_day.cpp
+    examples/showcase/spritestack_demo.cpp
     examples/showcase/diagrams.cpp
     examples/showcase/particles.cpp
     examples/showcase/particles3d.cpp
@@ -308,6 +310,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   add_executable(raymotion_particle_tests tests/particle_tests.cpp)
   target_link_libraries(raymotion_particle_tests PRIVATE rmtn_engine)
   add_test(NAME particles COMMAND raymotion_particle_tests)
+  add_executable(raymotion_spritestack_tests tests/spritestack_tests.cpp)
+  target_link_libraries(raymotion_spritestack_tests PRIVATE rmtn_engine)
+  add_test(NAME spritestack COMMAND raymotion_spritestack_tests)
+  add_executable(raymotion_spritestack_render_tests tests/spritestack_render_tests.cpp)
+  target_link_libraries(raymotion_spritestack_render_tests PRIVATE rmtn_engine)
+  add_test(NAME spritestack_render COMMAND raymotion_spritestack_render_tests)
+  set_tests_properties(spritestack_render PROPERTIES LABELS gl SKIP_RETURN_CODE 77)
   add_executable(raymotion_subtitle_tests tests/subtitle_tests.cpp)
   target_link_libraries(raymotion_subtitle_tests PRIVATE rmtn_engine)
   add_test(NAME subtitles COMMAND raymotion_subtitle_tests)
