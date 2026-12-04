@@ -1080,7 +1080,7 @@ uniform vec3 goochWarm; uniform vec3 goochCool;
 uniform vec3 hatchInk; uniform float hatchSpacing; uniform float hatchAngle; uniform float hatchWeight;
 uniform float translucency; uniform vec3 translucencyColor;
 uniform sampler2D texture1; uniform int hasRoughnessMap;        // glTF metallic-roughness: g, b
-uniform sampler2D texture2; uniform int hasNormalMap; uniform float normalScale;
+uniform sampler2D texture2; uniform int hasNormalMap; uniform float normalScale; uniform vec2 normalTile; uniform int vertexTrans;
 out vec4 finalColor;
 //@WATER_COMMON@
 //@CUTOUT_FS@
@@ -1092,14 +1092,14 @@ const float PICTURE_SHARPEN = 0.35;                                  // 2^-mips
 vec3 posDx, posDy;                                                 // fragPos's, taken with uvDx and uvDy
 vec3 mapNormal(vec3 n, vec3 p, vec2 uv) {                          // p, uv: fragPos, fragTexCoord
     vec3 dp1 = posDx, dp2 = posDy;
-    vec2 duv1 = uvDx, duv2 = uvDy;
+    vec2 duv1 = uvDx * normalTile, duv2 = uvDy * normalTile;       // the map's own uv: repeated normalTile times
     vec3 dp2perp = cross(dp2, n), dp1perp = cross(n, dp1);
     vec3 t = dp2perp * duv1.x + dp1perp * duv2.x;
     vec3 b = dp2perp * duv1.y + dp1perp * duv2.y;
     float m = max(dot(t, t), dot(b, b));
     if (m < 1e-20) return n;                                       // no uv change: nothing to map
     float inv = inversesqrt(m);
-    vec3 s = textureGrad(texture2, uv, texDx, texDy).xyz * 2.0 - 1.0;
+    vec3 s = textureGrad(texture2, uv * normalTile, texDx * normalTile, texDy * normalTile).xyz * 2.0 - 1.0;
     s.xy *= normalScale;
     return normalize(mat3(t * inv, b * inv, n) * s);
 }
@@ -1310,6 +1310,7 @@ vec3 hatch(vec3 albedo, vec3 n) {
     return mix(albedo, hatchInk, ink);
 }
 
+)" R"(
 void main() {
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);           // before any discard (see uvDx)
     posDx = dFdx(fragPos); posDy = dFdy(fragPos);
@@ -1325,7 +1326,8 @@ void main() {
     float cutDist = clipPlane.w - dot(fragPos, clipPlane.xyz);     // < 0: beyond the cut
     if (cutDist < 0.0) discard;
     if (fadedAway(fragFade)) discard;
-    vec4 base = textureGrad(texture0, fragTexCoord, texDx, texDy) * colDiffuse * fragColor;
+    float vertTransmit = vertexTrans == 1 ? fragColor.a : 1.0;        // per-vertex share of the light that passes (paper layers)
+    vec4 base = textureGrad(texture0, fragTexCoord, texDx, texDy) * colDiffuse * (vertexTrans == 1 ? vec4(fragColor.rgb, 1.0) : fragColor);
     if (alphaCutoff > 0.0) {
         float cutA = hasNormalMap == 2 ? textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragColor.a : base.a;
         if (cutAway(cutA, fragTexCoord)) discard;
@@ -1398,7 +1400,7 @@ void main() {
                 if (back <= 0.0) continue;
                 float forward = pow(clamp(dot(v, -lb), 0.0, 1.0), 6.0);
                 color += diffColor * translucencyColor * lightColor[i] * waterLight(i) * back
-                       * translucency * (lightShadow[i] >= 0 ? sunVis : 1.0) * (0.6 * ndlb + 1.4 * forward);
+                       * translucency * vertTransmit * (lightShadow[i] >= 0 ? sunVis : 1.0) * (0.6 * ndlb + 1.4 * forward);
                 continue;
             }
             vec3 h = normalize(l + v);
@@ -1695,7 +1697,7 @@ struct LitLocs {
         fogHeight, fogFalloff, fogSky, backdropScale, skinned, bones,
         shading, pxScale, toonBands, toonSoftness, toonHighlight, toonHighlightSize, rimColor, rimWidth,
         goochWarm, goochCool, hatchInk, hatchSpacing, hatchAngle, hatchWeight, reflection,
-        translucency, translucencyColor, hasRoughnessMap, hasNormalMap, normalScale;
+        translucency, translucencyColor, hasRoughnessMap, hasNormalMap, normalScale, normalTile, vertexTrans;
 };
 struct WaterLocs { int on, mode, level, eye, time, centre, count, waveA, waveB, absorb, scatter, caustics, foam,
                    open, invAmp, glint, band, filter,
@@ -1929,7 +1931,7 @@ void ensureGpu() {
               loc("toonHighlightSize"), loc("rimColor"), loc("rimWidth"), loc("goochWarm"), loc("goochCool"),
               loc("hatchInk"), loc("hatchSpacing"), loc("hatchAngle"), loc("hatchWeight"), loc("reflection"),
               loc("translucency"), loc("translucencyColor"), loc("hasRoughnessMap"), loc("hasNormalMap"),
-              loc("normalScale") };
+              loc("normalScale"), loc("normalTile"), loc("vertexTrans") };
     gpu.cutoff[0] = loc("alphaCutoff");
     gpu.wetMat = loc("wetMat");
     { const int occUnit = WET_OCC_SLOT; SetShaderValue(gpu.lit, loc("wetOcc"), &occUnit, SHADER_UNIFORM_INT); }
@@ -2098,6 +2100,11 @@ Texture2D dynamicTexture(const DynamicTexturePtr& src) {
         if (d.tex.id) UnloadTexture(d.tex);
         d.tex = LoadTextureFromImage(img);
         prepareTexture(d.tex);
+        if (src->crisp) {                           // hard texels up close, mips far away
+            rlTextureParameters(d.tex.id, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_NEAREST);
+            rlTextureParameters(d.tex.id, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_CLAMP);
+            rlTextureParameters(d.tex.id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+        }
     }
     UnloadImage(img);
     return d.tex.id ? d.tex : whiteTexture();
@@ -2122,6 +2129,10 @@ void drawCanvas(const DynamicTexturePtr& src, int t) {
         SetTextureWrap(d.canvas.texture, src->repeat ? TEXTURE_WRAP_REPEAT : TEXTURE_WRAP_CLAMP);
     }
     drawToTexture(d.canvas, (float)ss, [&] { src->draw(Ctx{ { 0, 0 }, 1, 0, 1 }, t); });
+    if (src->mipmaps) {
+        GenTextureMipmaps(&d.canvas.texture);
+        SetTextureFilter(d.canvas.texture, TEXTURE_FILTER_ANISOTROPIC_16X);
+    }
     d.tex = d.canvas.texture;
     d.tex.mipmaps = 1 + (int)std::floor(std::log2((float)std::max(w, h)));
 }
@@ -2764,6 +2775,10 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.L.hasRoughnessMap, &hasRough, SHADER_UNIFORM_INT);
     SetShaderValue(sh, gpu.L.hasNormalMap, &hasNormal, SHADER_UNIFORM_INT);
     SetShaderValue(sh, gpu.L.normalScale, &normalScale, SHADER_UNIFORM_FLOAT);
+    const Vector2 tile{ std::max(m.normalTile.x, 1e-4f), std::max(m.normalTile.y, 1e-4f) };
+    const int vertexTrans = m.vertexTranslucency ? 1 : 0;
+    SetShaderValue(sh, gpu.L.normalTile, &tile, SHADER_UNIFORM_VEC2);
+    SetShaderValue(sh, gpu.L.vertexTrans, &vertexTrans, SHADER_UNIFORM_INT);
 
     const Vector3 cn = Vector3Length(m.clip.normal) > 1e-6f ? Vector3Normalize(m.clip.normal) : Vector3{ 1, 0, 0 };
     const Vector4 plane{ cn.x, cn.y, cn.z, m.clip.offset };
@@ -3989,7 +4004,7 @@ void lineQuads(const Scene& s, const Camera& cam, const Emitting& em, const Matr
         std::vector<Vector3> pts;
         for (const Vector3& p : path.points) {
             Vector3 q = Vector3Transform(p, em.world);
-            if (L.lift != 0) q = Vector3Add(q, Vector3Scale(toward(q), L.lift));
+            if (L.lift != 0 || L.liftPx != 0) q = Vector3Add(q, Vector3Scale(toward(q), L.lift + L.liftPx * perPx(std::max(depthOf(q), 1e-4f))));
             pts.push_back(q);
         }
         if (path.closed) pts.push_back(pts.front());

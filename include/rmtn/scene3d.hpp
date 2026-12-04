@@ -90,6 +90,8 @@ struct DynamicTexture {
     std::function<void(const Ctx& c, int t)> draw;
     int width = 512, height = 512, supersample = 2;
     bool repeat = false;        // `draw` canvases clamp at the edge unless set (a tile, e.g. a facade)
+    bool crisp = false;         // hard texels when magnified (mips when small), clamped at the edges: pixel art, atlases
+    bool mipmaps = false;       // `draw` canvases: mip chain and 16x anisotropic filtering (print that stays sharp at a slant and far away)
 };
 using DynamicTexturePtr = std::shared_ptr<DynamicTexture>;
 
@@ -174,6 +176,14 @@ struct Material {
     std::string normalMap;
     DynamicTexturePtr dynamicNormalMap;     // or one made by code (wins over `normalMap`)
     float normalScale = 1;
+    // How many times the normal map repeats across the mesh's uv 0..1, per axis: a small tileable
+    // map over a big surface (paper fibre). Read with the mip level the repeat implies, so the
+    // detail fades to a smooth surface with distance instead of shimmering. Default 1 x 1.
+    Vector2 normalTile{ 1, 1 };
+    // The vertex colour's alpha scales `translucency` (light through the surface) and is not read
+    // as opacity: a mesh can say, per vertex, how much light passes (paper sheets lower it where
+    // layers overlap). 1 = full translucency; the colour's rgb still tints as usual.
+    bool vertexTranslucency = false;
     std::string roughnessMap;
 
     Shading shading = Shading::Standard;
@@ -446,6 +456,7 @@ struct Lines {
     bool worldWidth = false;
     bool onTop = false;             // ignore depth: drawn over the whole scene
     float lift = 0;                 // metres toward the camera, for lines drawn on a face
+    float liftPx = 0;               // more lift, in screen px at the line's depth: a stroke wider than a pixel on a sloping face needs it, or its far half sinks into the face
 
     // Builders: each adds a path and returns it, so it can be tuned in place.
     Path& path(std::vector<Vector3> points, Color color = WHITE, float width = 3, bool closed = false);
@@ -458,6 +469,96 @@ struct Lines {
     // An axis-aligned box's 12 edges, as 6 paths.
     void box(Vector3 min, Vector3 max, Color color = WHITE, float width = 3);
 };
+
+// ------------------------------------------------------------------ sprite stacks
+// A sprite stack is a solid built from horizontal slices of art, like a stack of pancakes:
+// slice i is a texW x texD picture of the volume at height band i. Local space: the base
+// centre is the origin, x and z span `size.x` and `size.z`, y rises to `size.y` (so a building
+// stands on the ground at the object's position and rotates about its own axis, no tipping).
+//
+// Drawn as a solid. Flat slices alone vanish edge-on, so the volume is cut three ways: the
+// horizontal slices themselves (the roofs and floors), and the same volume cut along x and
+// along z (the walls). Every plane takes its pixels from the same slice art, so the slices'
+// outermost texels are the walls and a facade painted on the rim of each slice shows from the
+// side. All planes are alpha-cut (depth-writing, shadow-casting, lit by the scene) in one
+// mesh with one atlas texture. No gap shows from any view: a ray that enters the solid meets
+// a plane within one texel pitch, and the solid is opaque.
+// One slice of art being painted: texW x texD texels, x to the right and z towards +z (the
+// picture is the slice seen from above, the back edge at the top). Transparent = BLANK.
+struct SpriteSlice {
+    int w = 0, d = 0;                   // texels along x and along z
+    int index = 0, count = 0;           // this is slice `index` of `count` (0 = the bottom slice)
+    int variant = 0;                    // SpriteStack::variant this bake is for (e.g. 0 day, 1 night)
+    std::vector<Color> px;              // w * d, row z, column x
+    Color get(int x, int z) const;      // BLANK outside the slice
+    void set(int x, int z, Color c);    // ignored outside the slice
+    void fill(Color c);
+    void rect(int x0, int z0, int x1, int z1, Color c);              // texels [x0,x1) x [z0,z1)
+    void frame(int x0, int z0, int x1, int z1, int thickness, Color c);  // the rim of that rectangle
+    void disc(float cx, float cz, float radius, Color c);            // texels whose centre is inside
+};
+
+// The baked art: w x h x d texels, h = the slices. at(x, y, z): x across, y up (slice), z depth.
+struct SpriteVolume {
+    int w = 0, h = 0, d = 0;
+    std::vector<Color> px;              // index (y * d + z) * w + x
+    Color at(int x, int y, int z) const;
+    bool solid(int x, int y, int z, float alphaCutoff = 0.5f) const;
+};
+
+// Where one slice is at frame t: shifted in its own plane (metres) and scaled about its centre.
+struct SliceMotion {
+    Vector2 offset{ 0, 0 };             // x and z shift of the whole slice, metres
+    float scale = 1;                    // 0 = not there (yet); the pop-in runs it from popScale to 1
+};
+
+struct SpriteStack {
+    int slices = 64;                    // slices up the stack (64-256 typical); files.size() wins
+    Vector3 size{ 2, 2, 2 };            // metres: x width, y height, z depth
+    int texW = 32, texD = 32;           // texels of each slice across x and along z
+
+    // Art. One of these (checked in this order): paint, image, files, sheet. All run lazily at
+    // draw time, once per `variant`, never when the scene is built.
+    std::function<void(int i, int n, SpriteSlice& slice)> paint;   // slice art by code
+    std::function<Image(int i, int n)> image;                      // a picture per slice (made by code or loaded; resized to texW x texD)
+    std::vector<std::string> files;     // one picture file per slice, bottom first
+    std::string sheet;                  // or one picture holding the slices in a grid, left to right, top to bottom...
+    int sheetColumns = 1;               // ...this many across
+    // Scripts rebuild their scene every frame: stacks with the same non-empty artKey, slices,
+    // texW and texD share one baked atlas instead of baking again. Equal key = equal art.
+    std::string artKey;
+    int variant = 0;                    // which art to show; set it from `up` (day and night, lit windows)
+
+    Material material;                  // the look: colour tint, roughness, shading, shadows. Its map is ignored
+    float alphaCutoff = 0.5f;           // texels with less alpha are empty
+
+    // Per-slice motion, absolute from t. `motion[i]` is the slice's own offset/scale (set it
+    // from `up`); with popIn, slice i also grows from popScale to 1 over popDur frames from
+    // popStart + i * popStagger (and is absent before that), so a tower rises floor by floor.
+    // Costs a wall strip per slice, so it is off unless popIn, `up` or `animated` asks for it.
+    bool animated = false;
+    bool popIn = false;
+    float popStart = 0, popStagger = 1, popDur = 12, popScale = 0.6f;
+    std::vector<SliceMotion> motion;    // grown on demand by slice()
+    std::function<void(int t, SpriteStack& self)> up;   // animate motion/variant from the frame
+
+    SliceMotion& slice(int i);          // motion[i], growing motion to fit
+};
+using SpriteStackPtr = std::shared_ptr<SpriteStack>;
+
+// The art baked on the CPU (what the atlas is made from): `variant` selects the art.
+SpriteVolume bakeSpriteVolume(const SpriteStack& s, int variant);
+inline SpriteVolume bakeSpriteVolume(const SpriteStack& s) { return bakeSpriteVolume(s, s.variant); }
+// Slice i's offset and scale at frame t: `motion[i]` times the pop-in. Pure in (s, i, t).
+SliceMotion sliceMotionAt(const SpriteStack& s, int i, int t);
+
+// The stack's mesh as plain arrays (3 floats per vertex position and normal, 2 per uv, three
+// vertices per triangle, no index): what expandSpriteStack uploads, without a GL context.
+struct SpriteMeshData {
+    std::vector<float> position, normal, uv;
+    int atlasW = 0, atlasH = 0;         // texels of the atlas the uvs point into
+};
+SpriteMeshData spriteStackMesh(const SpriteStack& s, const std::vector<SliceMotion>& motion);
 
 // ------------------------------------------------------------------ objects
 struct Object3D {
@@ -492,6 +593,7 @@ struct Object3D {
     std::shared_ptr<Splats> splats;                     // a Gaussian splat cloud
     std::shared_ptr<Surface> surface;                   // a 2D picture (with its own geometry and dynamicMap)
     std::shared_ptr<Lines> lines;                       // strokes and arrows
+    std::shared_ptr<SpriteStack> spriteStack;           // set by add(SpriteStackPtr): the stack this object holds
 
     std::function<void(int t, Object3D& self)> up;      // animate from the local frame
     std::vector<std::unique_ptr<Object3D>> children;
@@ -507,6 +609,11 @@ struct Object3D {
     Object3D* add(std::shared_ptr<Lines> l);                           // strokes and arrows
     Object3D* add();                                   // empty group
 };
+
+// Make `o` a sprite stack: one child that draws the whole solid (see SpriteStack), animated by
+// its own `up`. Any Object3D can host stacks (a city root, a group); `o` keeps its own transform.
+// Throws std::invalid_argument for sizes it cannot build. Scene::add(SpriteStackPtr) is the shorthand.
+void expandSpriteStack(Object3D& o, SpriteStackPtr s);
 
 // ------------------------------------------------------------------ lights and camera
 struct Light {
@@ -1400,6 +1507,7 @@ struct Scene {
     Object3D* add(std::shared_ptr<Splats> s);
     Object3D* add(std::shared_ptr<Surface> s);
     Object3D* add(std::shared_ptr<g3d::Lines> l);    // strokes and arrows (not `lines`, the ink outlines)
+    Object3D* add(SpriteStackPtr s);                 // a sprite stack (a group holding the solid)
     Object3D* add(Object3D* object); // takes ownership; supports procedural physics objects
     Object3D* add();
     Object3D* find(const std::string& name);         // depth-first, nullptr when absent

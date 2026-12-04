@@ -336,6 +336,29 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   canopy of Gaussian splats; one object a tree, at most 256, and casting no shadow), with
   `TreeBuild::shading` for Toon, Gooch or Hatch; `flora::toonGrass()` draws blades in flat
   colour bands (`g3d::Field::colorBands`).
+* Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
+  N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
+  from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show
+  from the side; it casts and receives shadows, rises floor by floor (`popIn`) and has per-slice motion.
+* Folding sheets (`g3d::Sheet`, `g3d::addSheet`, `docs/papercraft.md`): a flat outline (holes, slits) cut by
+  fold lines into panels hinged in a tree; the fold angles (valley +, mountain -) pose them with paper
+  thickness, a front and a back print that are never mirrored, a gap so layers never z-fight, and CPU
+  queries for where a sheet point is. `examples/scripts/folding_box.as` folds a net into a cube.
+  A paper look (`Sheet::paper`): matte material with a fibre normal map made in code, light through
+  thin paper that is darker where layers double, cut-edge colour, dashed/dash-dot ink on creases,
+  per-panel curl, and a contact shadow; `examples/scripts/paper_sampler.as` shows each.
+* Pop-up cards (`g3d::PopupCard`, `docs/papercraft.md`): two pages on a spine, the turning one rising off the desk and
+  closing on top of the fixed one, with glued parts whose poses are solved in closed form from the open angle: a v-fold,
+  a parallel-fold box, a floating layer, a pull tab (slider-crank), and a v-fold on a box. Every page and piece is a
+  paper `Sheet`; impossible pieces are refused with a reason. `examples/scripts/popup_card.as` opens and closes one.
+* Papercraft models (`g3d::unfold`, `g3d::PaperNet`, `docs/papercraft.md`): a low-poly mesh unfolds into a printed net with one
+  glue tab per cut edge (planar faces merged, overlaps split into more pieces, pieces packed), lies on a desk and folds up into the
+  solid from one number, `assemble`, within 0.1 mm of the mesh; plus a papercraft look (flat facets, inked seams, imperfection from
+  a seed) for any mesh. `examples/scripts/papercraft_model.as` folds a fox up and turns it.
+* Rigid origami and paper prefabs (`docs/papercraft.md`): a crease pattern with vertices where four or more creases meet
+  (Miura-ori, waterbomb base, a sheet folded in quarters) folds from the driving folds you set, the other angles solved so every
+  vertex closes (pure in `t`, closure error reported); plus `g3d::prefab::greetingCard`, `paperHouse`, `paperBox` and
+  `origamiCrane`, each one call from C++ or a script. `examples/scripts/origami.as` and `paper_prefabs.as`.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,
