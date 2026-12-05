@@ -351,6 +351,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   closing on top of the fixed one, with glued parts whose poses are solved in closed form from the open angle: a v-fold,
   a parallel-fold box, a floating layer, a pull tab (slider-crank), and a v-fold on a box. Every page and piece is a
   paper `Sheet`; impossible pieces are refused with a reason. `examples/scripts/popup_card.as` opens and closes one.
+* Pop-up books (`g3d::PopupBook`, `docs/papercraft.md`): several spreads on one spine, a pop-up card per spread, sharing leaves.
+  One number, `turn`, closes the spread on one side while opening the next; the two covers are thicker and coloured; pages are
+  printed by meaning (left and right page of each spread, front and back cover), each leaf is drawn once and nothing of a spread
+  can go through a neighbouring leaf. `examples/scripts/popup_book.as` opens a 3-spread book and turns its leaves.
 * Papercraft models (`g3d::unfold`, `g3d::PaperNet`, `docs/papercraft.md`): a low-poly mesh unfolds into a printed net with one
   glue tab per cut edge (planar faces merged, overlaps split into more pieces, pieces packed), lies on a desk and folds up into the
   solid from one number, `assemble`, within 0.1 mm of the mesh; plus a papercraft look (flat facets, inked seams, imperfection from

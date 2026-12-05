@@ -14,6 +14,7 @@
 #include "scene3d.hpp"
 #include "paper.hpp"
 #include "popup.hpp"
+#include "popup_book.hpp"
 #include "papercraft.hpp"
 #include "paper_prefabs.hpp"
 #include "media.hpp"

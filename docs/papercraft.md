@@ -5,7 +5,7 @@ that unfold to a net and fold back up, rigid origami with loops, and four ready-
 the whole page; the design notes are `docs/papercraft-plan.md`.
 
 **Contents.** [Which one do I use](#which-one-do-i-use) | [Concepts](#concepts) |
-[Folding sheets](#folding-sheets) | [Paper look](#paper-look) | [Pop-up cards](#pop-up-cards) |
+[Folding sheets](#folding-sheets) | [Paper look](#paper-look) | [Pop-up cards](#pop-up-cards) | [Pop-up books](#pop-up-books) |
 [Papercraft models](#papercraft-models) | [Loops: rigid origami](#loops-rigid-origami) |
 [Prefabs](#prefabs) | [Limits](#limits-in-one-place) | [Tests](#tests-and-examples)
 
@@ -278,6 +278,67 @@ built and as wanted, with the surface), `pageFrame(which)`, `surfacesOf(part)`, 
 pull tab. Tests: `tests/paper_tests.cpp` (glue edges within 0.1 mm over 1596 samples at 0..180; panels rigid to 1e-5 m;
 nothing through pages; pull tab against the closed form; refusals; a render at 90 and tab speckle).
 
+## Pop-up books
+
+`g3d::PopupBook` (`include/rmtn/popup_book.hpp`, `src/engine/popup_book.cpp`) is several spreads on one spine. It is built **on top of
+`PopupCard`**: one card per spread, the solver untouched. N spreads are N + 1 leaves: leaf 0 is the front cover, leaf N the back cover,
+and spread i lies between leaf i (its left page when open) and leaf i + 1 (its right page). Card i's fixed page is leaf i + 1 and its
+turning page is leaf i, so a leaf is the turning page of one card and the fixed page of the next.
+
+```cpp
+auto book = std::make_shared<g3d::PopupBook>();
+auto s0 = book->addSpread();                  // a PopupCard sized to the book: addVFold / addStep / addLayer / addPull as usual
+book->addSpread();
+book->frontCover = [](const Ctx& c, int) { /* dr:: drawing in the page frame */ };
+book->up = [](int t, g3d::PopupBook& b) { b.turn = 2.0f * smooth(t / 240.0f); };
+g3d::addPopupBook(*scene, book);
+```
+
+**The model.** Book space is the card space: the spine is the x axis (0..`width`), the right side is +z (towards the reader), the left side
+is -z, up is +y. A leaf's angle theta turns about the spine: 0 lies towards +z (on the right), 180 towards -z (on the left). The whole
+book is one number, `turn` (0..N): 0 is a closed book, cover up, every leaf on the right; turn = k has k leaves on the left and spread
+k - 1 open; a fractional value turns leaf floor(turn). For leaf j, s = clamp(turn - j, 0, 1), rightRest = (N - j) * fan,
+leftRest = 180 - j * fan, and theta_j = rightRest + s * (leftRest - rightRest): linear in s (easing is yours: set `turn` from `t`).
+Leaf N never turns; the back cover lies on the desk. `fan` (degrees, default 2, at most 10) is the small angle between neighbouring
+leaves of a pile; it makes room for the flattened pop-ups, as a real book is thicker at its free edge. Spread i is card i posed with
+`open = theta_i - theta_(i+1)` in a frame rotated about the spine by theta_(i+1), so its fixed page IS leaf i + 1 and its turning
+page IS leaf i. Everything turns about the one spine line and nothing is placed by hand. `closedAngle` of every card is set to `fan`
+(so a closed spread flattens within the gap between its leaves). `leafAngle(j)`, `spreadOpen(i)`, `spreadFrame(i)` and `pose()` are
+pure in `turn`.
+
+**Each leaf is drawn once.** Two cards share a leaf, and the two pages coincide in the plane through the spine. Card j - 1's fixed
+page is drawn for leaf j (j = 1..N) and card 0's turning page for leaf 0; the other card's turning page is hidden (`visible = false`).
+The two card pages have their bodies on opposite sides of that plane (each page's thickness is behind its own inside face), so a
+middle leaf is drawn with its **mid-plane through the spine** (shifted half a page thickness); the glued tabs of both spreads then sit
+half a page thickness inside the leaf, hidden by it, which is also what a thick page does to a glued tab. The covers keep their inside
+face on that plane and grow outwards (`coverThickness`, default 1.5 mm; `coverColor` on the outside). Tests prove that the hidden
+page lies in the drawn leaf's plane (to 1e-5 mm) and offset by exactly half a page thickness.
+
+**Which way pages read.** The reader sits on the +z side and looks down at the book. A page is painted in its **page frame**: x to the
+reader's right, y down the page as the reader sees it, in metres (0..`width` by 0..`depth`), and the page's **top is the edge farthest
+from the reader** (-z). So a right page has its top at the spine, a left page has its top at its free edge (the pages of a notepad
+bound at the top; a spread reads like an open laptop); the front cover is read from above with the spine at its top; the back cover is
+read by turning the book over about its vertical axis (spine still at the top, x mirrored). The hooks, drawn lazily into each leaf's
+texture and set before `addPopupBook`: `frontCover`, `backCover`, `leftPage[i]`, `rightPage[i]`, each `void(const Ctx&, int t)`
+(use `dr::`, or the script's `drawFront...`). The book maps them to the right face and turns the ones on a sheet's back through half a
+circle. `tests/paper_tests.cpp` paints an F on all eight faces and reads each from above (the back cover from below): all upright.
+
+**Limits.** A leaf is a slab, so within about `pageThickness / sin(fan)` of the spine (17 mm at the defaults) neighbouring leaves
+overlap, as the leaves of a real book meet at its spine. The open angle of a spread is at most 180 - (N - 1) * fan. Every spread must
+be a card that lies flat at `fan` degrees (the existing rule: a v-fold with `alphaA != alphaB` sticks out of a closed card and so out
+of a closed book). Two card limits matter more in a book, because a closed spread sits under another leaf. A **v-fold glued on a
+step** (`onPart`) lies flat when closed but reaches past the pages' free edge (the test measures 157.7 mm from the spine on 140 mm
+pages), so leave it out of books. A **pull tab's flap and link** stack 7.75 piece thicknesses high (1.9 mm at 0.25 mm); a leaf
+`fan` degrees above them leaves r * tan(fan) of room at r from the spine, so the flap's nearest point to the spine, plus half a page
+thickness, must stay under that (a flap reaching 45 mm from the spine needs about 3 degrees; at the default 2 its tips show through
+the covering leaf; the example uses 4). Spreads are added before
+`addPopupBook`; setters on the book come before the first `addSpread`. `examples/scripts/popup_book.as` opens a 3-spread book
+and turns both leaves. Tests (`tests/paper_tests.cpp`, `[book]` lines): leaf angles at half-turns against the formulas; glue edges
+within 0.1 mm of wanted over turn 0..N in 0.05 steps; every piece point of spread i between leaf i + 1 and leaf i, within half a page
+thickness of the planes (and the same check failing when a card is posed about the wrong leaf), and none past the free edge;
+duplicate leaves; a render at turn 1.5 and 2 (smooth page regions) and the
+eight-face reading test.
+
 
 ## Papercraft models
 
@@ -508,6 +569,7 @@ you pose it from its numbers each frame, as with the underlying type.
 * A trapped fold: a crease crossing nothing, a self-crossing outline, panels cut apart.
 * `curl` only on a leaf panel or a lone panel. The contact shadow only works on a horizontal surface.
 * Pop-up cards: see "Mechanisms" for what each can reach; a v-fold glued on anything but a step is refused; the nest is one level.
+* Pop-up books: see "Pop-up books"; neighbouring leaves overlap near the spine, a spread opens at most 180 - (N - 1) * fan, spreads must lie flat at `fan`.
 * Paper models: at most 4000 triangles; non-manifold edges refused; glued corners close to within 2 thicknesses.
 * Thick paper never closes exactly; loops close exactly only because they use thin hinges.
 * The crane prefab is a posed model, not a folding sequence.

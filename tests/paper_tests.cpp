@@ -7,6 +7,7 @@
 #include "rmtn/raymotion.hpp"
 #include <raymath.h>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1605,6 +1606,362 @@ static void popupRender() {
     CHECK(diff == 0);
 }
 
+// ------------------------------------------------------------------ pop-up books (one PopupCard per spread, shared leaves)
+static void bookPrintF(const Ctx& c, int) {          // an F in the page frame: x right, y down the page, 0.2 x 0.14 m
+    const float k = 0.1f / 64, ox = 0.05f, oy = 0.02f;
+    dr::rect(c, 0, 0, 0.2f, 0.14f, { 250, 224, 120, 255 });
+    dr::rect(c, ox + 14 * k, oy + 8 * k, 12 * k, 48 * k, BLACK);
+    dr::rect(c, ox + 14 * k, oy + 8 * k, 38 * k, 12 * k, BLACK);
+    dr::rect(c, ox + 14 * k, oy + 28 * k, 30 * k, 10 * k, BLACK);
+}
+
+// Three spreads: a windowed box; a tree and a floating layer; a box and a pull tab. Every one lies flat at the fan. (The fan is 3 degrees:
+// a pull tab's flap and link stack 7.75 piece thicknesses high, and at 2 degrees the gap above the flap's nearest point to the spine, 45 mm out, is less.)
+static PopupBookPtr testBook(bool plain = false, bool printed = false) {
+    auto b = std::make_shared<PopupBook>();
+    b->width = 0.20f; b->depth = 0.14f; b->fan = 3;
+    auto s0 = b->addSpread();
+    auto s1 = b->addSpread();
+    auto s2 = b->addSpread();
+    if (!plain) {
+        PopupCard::Step house; house.x0 = 0.05f; house.x1 = 0.15f;
+        house.windows = { { { 0.02f, 0.015f }, { 0.04f, 0.015f }, { 0.04f, 0.03f }, { 0.02f, 0.03f } } };
+        s0->addStep(house);
+        PopupCard::VFold tree; tree.x = 0.05f; tree.alphaA = tree.alphaB = 35; tree.phiA = tree.phiB = 45;
+        s1->addVFold(tree);
+        PopupCard::Step cloud; cloud.x0 = 0.12f; cloud.x1 = 0.18f; cloud.dA = 0.04f; cloud.dB = 0.08f;
+        s1->addLayer(cloud);
+        PopupCard::Step box; box.x0 = 0.02f; box.x1 = 0.08f;
+        s2->addStep(box);
+        PopupCard::Pull pull; pull.sliderX = 0.14f; pull.pivot = { 0.14f, 0.065f };
+        pull.flap = { { -0.02f, -0.01f }, { 0.03f, -0.01f }, { 0.03f, 0.01f }, { -0.02f, 0.01f } };
+        s2->addPull(pull);
+    }
+    if (printed) {
+        b->frontCover = b->backCover = bookPrintF;
+        for (int i = 0; i < 3; i++) b->leftPage[(size_t)i] = b->rightPage[(size_t)i] = bookPrintF;
+    }
+    return b;
+}
+
+static float bookThetaRef(int N, float fan, int j, float turn) {         // written out by cases, not by the clamped formula
+    const float rightRest = (float)(N - j) * fan, leftRest = 180 - (float)j * fan;
+    if (j == N || turn <= (float)j) return rightRest;
+    if (turn >= (float)j + 1) return leftRest;
+    return rightRest + (turn - (float)j) * (leftRest - rightRest);
+}
+
+static void bookAngles() {
+    auto b = testBook();
+    const int N = b->spreadCount();
+    float worst = 0; int rows = 0;
+    for (int k = -2; k <= 2 * N + 2; k++) {
+        const float turn = (float)k / 2;
+        b->turn = turn;
+        const float tc = std::max(0.0f, std::min((float)N, turn));
+        for (int j = 0; j <= N; j++) {
+            const float want = bookThetaRef(N, b->fan, j, tc);
+            worst = std::max(worst, std::fabs(b->leafAngle(j) - want));
+            rows++;
+        }
+        for (int i = 0; i < N; i++) {
+            const float open = b->spreadOpen(i);
+            worst = std::max(worst, std::fabs(open - (bookThetaRef(N, b->fan, i, tc) - bookThetaRef(N, b->fan, i + 1, tc))));
+            CHECK(open >= b->fan - 1e-4f);
+            CHECK(open <= 180 - (float)(N - 1) * b->fan + 1e-4f);
+            CHECK(b->leafAngle(i) - b->leafAngle(i + 1) >= b->fan - 1e-4f);
+        }
+        CHECK(b->leafAngle(N) == 0);
+        if (k >= 2 && k <= 2 * N && k % 2 == 0) {                 // a whole number of leaves turned: spread turn - 1 lies open
+            const int open = (int)turn - 1;
+            CHECK(std::fabs(b->spreadOpen(open) - (180 - (float)(N - 1) * b->fan)) < 1e-4f);
+            CHECK(std::fabs(b->leafAngle(open) - (180 - (float)open * b->fan)) < 1e-4f);
+        }
+    }
+    std::printf("[book] %d leaf angles over turn -1..%d in steps of 0.5 (including past both ends): worst difference from the formulas %.2g degrees\n", rows, N + 1, worst);
+    b->turn = 1.5f;
+    std::printf("[book] turn 1.5 (fan %g): leaves %.2f %.2f %.2f %.2f degrees; spreads open %.2f %.2f %.2f\n", b->fan,
+                b->leafAngle(0), b->leafAngle(1), b->leafAngle(2), b->leafAngle(3), b->spreadOpen(0), b->spreadOpen(1), b->spreadOpen(2));
+    CHECK(worst < 1e-4f);
+    b->turn = 0;                                                   // closed: every leaf on the right, `fan` apart, the cover on top
+    CHECK(std::fabs(b->leafAngle(0) - (float)N * b->fan) < 1e-5f);
+    // the frame: a leaf at theta lies along (0, sin theta, cos theta): the frame of spread i takes +z to leaf i + 1
+    for (float turn : { 0.0f, 0.7f, 1.0f, 2.5f }) {
+        b->turn = turn;
+        for (int i = 0; i < N; i++) {
+            const Vector3 z = Vector3Transform({ 0, 0, 1 }, b->spreadFrame(i)), y = Vector3Transform({ 0, 1, 0 }, b->spreadFrame(i));
+            const float th = b->leafAngle(i + 1) * DEG2RAD;
+            CHECK(dist3(z, { 0, std::sin(th), std::cos(th) }) < 1e-6f);
+            CHECK(dist3(y, { 0, std::cos(th), -std::sin(th) }) < 1e-6f);        // the inside face of the right page (card up) turns to -z over the top
+        }
+    }
+}
+
+// Spread i's pieces between leaf i + 1 (right, its inside face towards +n) and leaf i (left), measured in book space. `frameLeaf(i)`
+// is the leaf whose angle the card is posed about (the right one is i + 1). Returns the number of sample points and those outside.
+struct Wedge { long points = 0, outside = 0, beyond = 0; float worst = 1e9f, maxR = 0; int spread = -1, part = -1; float turn = 0; };
+static void bookWedge(PopupBook& b, const std::function<int(int)>& frameLeaf, Wedge& w) {
+    const float tol = b.pageThickness / 2 + 2e-6f;          // a point may not pass a leaf's far face (the slab is centred on the plane through the spine)
+    for (int i = 0; i < b.spreadCount(); i++) {
+        PopupCard& c = *b.cards[(size_t)i];
+        const Matrix frame = MatrixRotateX(-b.leafAngle(frameLeaf(i)) * DEG2RAD);
+        const float tr = b.leafAngle(i + 1) * DEG2RAD, tl = b.leafAngle(i) * DEG2RAD;
+        const Vector3 nr{ 0, std::cos(tr), -std::sin(tr) }, nl{ 0, -std::cos(tl), std::sin(tl) };    // into the wedge
+        for (int p = 0; p < c.partCount(); p++)
+            for (float h : { -c.partThickness / 2, c.partThickness / 2 }) {
+                for (const Vector3& q : partPoints(c, p, h)) {
+                    const Vector3 x = Vector3Transform(q, frame);
+                    const float d = std::min(Vector3DotProduct(x, nr), Vector3DotProduct(x, nl));
+                    w.points++;
+                    if (d < w.worst) { w.worst = d; w.spread = i; w.part = p; w.turn = b.turn; }
+                    if (d < -tol) w.outside++;
+                    const float r = std::sqrt(x.y * x.y + x.z * x.z);          // out from the spine: no piece reaches past the pages' free edge
+                    w.maxR = std::max(w.maxR, r);
+                    if (r > b.depth + 2e-4f) w.beyond++;
+                }
+            }
+    }
+}
+
+static void bookSweep() {
+    const auto t0 = std::chrono::steady_clock::now();
+    auto b = testBook();
+    const int N = b->spreadCount();
+    const float Tq = b->partThickness;
+    float glueWorst = 0, staleWorst = 0; long glueSamples = 0, turns = 0;
+    Wedge good, wrong;
+    for (int k = 0; k <= 20 * N; k++) {
+        b->turn = (float)k * 0.05f;
+        turns++;
+        b->pose();
+        bookWedge(*b, [](int i) { return i + 1; }, good);
+        bookWedge(*b, [](int i) { return i; }, wrong);               // the defect: every card posed about its turning page's leaf
+        for (int i = 0; i < N; i++) {
+            PopupCard& c = *b->cards[(size_t)i];
+            const Matrix frame = b->spreadFrame(i);
+            const float savedTurn = b->turn;
+            b->turn = savedTurn + 0.05f;
+            const Matrix stale = b->spreadFrame(i);                  // the frame of the next sample: what a pose one step out of date would use
+            b->turn = savedTurn;
+            for (int p = 0; p < c.partCount(); p++) {
+                if (c.kind(p) == PopupCard::Kind::Pull) continue;
+                for (const auto& g : c.glueEdges(p)) {
+                    const bool layer = c.kind(p) == PopupCard::Kind::Step && c.step(p).supportWidth > 0;
+                    for (int s = 0; s <= 6; s++) {
+                        const float f = s / 6.0f;
+                        if (layer && f > 0.25f && f < 0.75f) continue;
+                        const Vector2 uv{ g.uvA.x + (g.uvB.x - g.uvA.x) * f, g.uvA.y + (g.uvB.y - g.uvA.y) * f };
+                        const Vector3 got = Vector3Transform(c.point(p, 0, g.panel, uv, -Tq / 2), frame);
+                        const Vector3 want = Vector3Transform(Vector3Lerp(g.wantA, g.wantB, f), frame);
+                        glueWorst = std::max(glueWorst, dist3(got, want));
+                        staleWorst = std::max(staleWorst, dist3(got, Vector3Transform(Vector3Lerp(g.wantA, g.wantB, f), stale)));
+                        glueSamples++;
+                    }
+                }
+            }
+        }
+    }
+    const double sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[book] glue: %ld samples along every glue edge of every spread over %ld turns (0..%d in steps of 0.05): worst %.4f mm (limit 0.1); against a pose one step stale %.2f mm\n",
+                glueSamples, turns, N, glueWorst * 1000, staleWorst * 1000);
+    std::printf("[book] wedge: %ld piece points between their two leaves (tolerance %.3f mm, half a page): %ld outside, worst signed distance from the leaf planes %.4f mm; posed about the wrong leaf: %ld of %ld outside, worst %.2f mm  [%.1f s]\n",
+                good.points, b->pageThickness / 2 * 1000, good.outside, good.worst * 1000, wrong.outside, wrong.points, wrong.worst * 1000, sec);
+    std::printf("[book] wedge: the worst point is in spread %d, part %d, at turn %.2f\n", good.spread, good.part, good.turn);
+    std::printf("[book] reach: the farthest piece point from the spine is %.2f mm (pages are %.0f mm deep): %ld points beyond the free edge\n", good.maxR * 1000, b->depth * 1000, good.beyond);
+    CHECK(glueSamples > 1000);
+    CHECK(glueWorst < 1e-4f);
+    CHECK(staleWorst > 1e-3f);
+    CHECK(good.points > 10000);
+    CHECK(good.outside == 0);
+    CHECK(wrong.outside > good.points / 20);
+    CHECK(good.beyond == 0);
+    {   // control for the reach check: a v-fold glued on a box sticks out past the free edge when the book is closed (a PopupCard limit, see docs/papercraft.md)
+        auto c = std::make_shared<PopupBook>();
+        auto s = c->addSpread();
+        PopupCard::Step box; box.x0 = 0.02f; box.x1 = 0.08f;
+        const int bi = s->addStep(box);
+        PopupCard::VFold pen; pen.onPart = bi; pen.x = 0.05f; pen.alphaA = pen.alphaB = 40; pen.phiA = pen.phiB = 50; pen.foldLength = 0.025f; pen.glueLength = 0.020f; pen.tabWidth = 0.006f;
+        s->addVFold(pen);
+        c->turn = 0; c->pose();
+        Wedge w; bookWedge(*c, [](int i) { return i + 1; }, w);
+        std::printf("[book] reach control: a v-fold on a box in a closed book reaches %.1f mm from the spine (%ld points beyond the %.0f mm free edge)\n", w.maxR * 1000, w.beyond, c->depth * 1000);
+        CHECK(w.beyond > 0);
+    }
+}
+
+// The page objects as drawn: one group per spread; a point of a child's object space in the book's space.
+static Object3D& bookSpreadGroup(Object3D* sceneRoot, int i) { return *sceneRoot->children[0]->children[(size_t)i]; }
+static Vector3 bookObjPoint(Object3D& g, int child, Vector3 p) {
+    Object3D& c = *g.children[(size_t)child];
+    const Matrix rc = MatrixRotateXYZ({ c.rotation.x * DEG2RAD, c.rotation.y * DEG2RAD, c.rotation.z * DEG2RAD });
+    const Matrix rg = MatrixRotateXYZ({ g.rotation.x * DEG2RAD, g.rotation.y * DEG2RAD, g.rotation.z * DEG2RAD });
+    const Vector3 q = Vector3Add(Vector3Transform(p, rc), c.position);
+    return Vector3Add(Vector3Transform(q, rg), g.position);
+}
+
+static void bookDuplicates() {
+    auto b = testBook();
+    const int N = b->spreadCount();
+    Scene scene;
+    Object3D* root = addPopupBook(scene, b);
+    const float Tp = b->pageThickness, Tc = b->coverThickness, W_ = b->width, D_ = b->depth;
+    float inPlane = 0, normalErr = 0, planeErr = 0, coverErr = 0; int corners = 0, visibleMin = 99, visibleMax = 0;
+    for (int k = 0; k <= 2 * N; k++) {
+        b->turn = (float)k / 2;
+        for (int i = 0; i < N; i++) { Object3D& g = bookSpreadGroup(root, i); g.up(0, g); }
+        int visible = 0;
+        for (int i = 0; i < N; i++) for (int w = 0; w < 2; w++) visible += bookSpreadGroup(root, i).children[(size_t)w]->visible ? 1 : 0;
+        visibleMin = std::min(visibleMin, visible); visibleMax = std::max(visibleMax, visible);
+        for (int j = 1; j < N; j++) {
+            Sheet& shown = b->cards[(size_t)j - 1]->page(0);
+            Sheet& hidden = b->cards[(size_t)j]->page(1);
+            const float th = b->leafAngle(j) * DEG2RAD;
+            const Vector3 nR{ 0, std::cos(th), -std::sin(th) };
+            for (Vector2 uv : { Vector2{ 0, 0 }, Vector2{ W_, 0 }, Vector2{ W_, D_ }, Vector2{ 0, D_ } }) {
+                const Vector3 ps = bookObjPoint(bookSpreadGroup(root, j - 1), 0, shown.point(shown.rootPanel(), uv, 0));
+                const Vector3 ph = bookObjPoint(bookSpreadGroup(root, j), 1, hidden.point(hidden.rootPanel(), { uv.x, D_ - uv.y }, 0));
+                const Vector3 d = Vector3Subtract(ps, ph);
+                const float along = Vector3DotProduct(d, nR);
+                inPlane = std::max(inPlane, Vector3Length(Vector3Subtract(d, Vector3Scale(nR, along))));
+                normalErr = std::max(normalErr, std::fabs(along + Tp / 2));      // the drawn leaf is half a thickness below the other card's page
+                planeErr = std::max(planeErr, std::fabs(Vector3DotProduct(ps, nR)));  // and its mid-plane passes through the spine
+                corners++;
+            }
+        }
+        {   // the covers keep their inside faces on the plane through the spine and grow outwards
+            Sheet& front = b->cards[0]->page(1);
+            Sheet& back = b->cards[(size_t)N - 1]->page(0);
+            for (Vector2 uv : { Vector2{ 0, 0 }, Vector2{ W_, D_ } }) {
+                const float t0 = b->leafAngle(0) * DEG2RAD, tn = b->leafAngle(N) * DEG2RAD;
+                const Vector3 pf = bookObjPoint(bookSpreadGroup(root, 0), 1, front.point(front.rootPanel(), uv, 0));
+                const Vector3 pb = bookObjPoint(bookSpreadGroup(root, N - 1), 0, back.point(back.rootPanel(), uv, 0));
+                coverErr = std::max(coverErr, std::fabs(Vector3DotProduct(pf, { 0, std::cos(t0), -std::sin(t0) }) - Tc / 2));
+                coverErr = std::max(coverErr, std::fabs(Vector3DotProduct(pb, { 0, std::cos(tn), -std::sin(tn) }) + Tc / 2));
+            }
+        }
+    }
+    std::printf("[book] duplicate leaves (%d corners over 7 turns): the hidden page lies in the drawn leaf's plane to %.2g mm, its offset from the drawn mid-plane is half a page thickness to %.2g mm; "
+                "the drawn mid-plane passes through the spine to %.2g mm; covers' inside faces on the plane to %.2g mm; visible pages per frame %d..%d (leaves %d)\n",
+                corners, inPlane * 1000, normalErr * 1000, planeErr * 1000, coverErr * 1000, visibleMin, visibleMax, N + 1);
+    CHECK(corners == 4 * (N - 1) * (2 * N + 1));
+    CHECK(inPlane < 1e-6f);
+    CHECK(normalErr < 1e-6f);
+    CHECK(planeErr < 1e-6f);
+    CHECK(coverErr < 1e-6f);
+    CHECK(visibleMin == N + 1 && visibleMax == N + 1);
+}
+
+// ---- books, rendered. A page's F must read upright to the reader above it (top away from the reader), whichever side of which leaf it is on.
+static Ink bookFace(Stage& st, std::shared_ptr<float> tp, PopupBook& b, float turn, int leaf, bool below, const char* png) {
+    *tp = turn;
+    b.turn = turn;
+    const float th = b.leafAngle(leaf) * DEG2RAD;
+    const Vector3 c{ b.width / 2, 0.5f * b.depth * std::sin(th), 0.5f * b.depth * std::cos(th) };
+    st.scene->camera.orthographic = true;
+    st.scene->camera.orthoHeight = 0.15f;
+    st.scene->camera.position = { c.x, c.y + (below ? -5.f : 5.f), c.z };
+    st.scene->camera.target = c;
+    st.scene->camera.upVector = { 0, 0, -1 };
+    static int t = 1;
+    Image img = st.at(t++);
+    if (png) ExportImage(img, png);
+    const Ink k = inkOf(img);
+    UnloadImage(img);
+    return k;
+}
+
+// A region of a leaf (u along the spine, r from it, both metres on its mid-plane): its high-pass rms, its mean luminance, and the
+// share of its pixels whose chromaticity (r, b over r + g + b: lighting-free for white light) is that of the colour printed there.
+static float flatRegion(const Image& img, const Camera3& cam, PopupBook& b, int leaf, float u0, float u1, float r0, float r1, float* mean, Color want, float* purity) {
+    const float th = b.leafAngle(leaf) * DEG2RAD;
+    auto at = [&](float u, float r) { return project({ u, r * std::sin(th), r * std::cos(th) }, cam); };
+    const Vector2 q[4] = { at(u0, r0), at(u1, r0), at(u1, r1), at(u0, r1) };
+    float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+    for (const Vector2& p : q) { x0 = std::min(x0, p.x); x1 = std::max(x1, p.x); y0 = std::min(y0, p.y); y1 = std::max(y1, p.y); }
+    const int ix0 = (int)std::ceil(x0) + 3, ix1 = (int)x1 - 3, iy0 = (int)std::ceil(y0) + 3, iy1 = (int)y1 - 3;
+    if (ix1 - ix0 < 4 || iy1 - iy0 < 4) return -1;
+    *mean = meanLum(img, ix0, iy0, ix1, iy1);
+    const float ws = (float)(want.r + want.g + want.b), wr = want.r / ws, wb = want.b / ws;
+    int match = 0, n = 0;
+    for (int y = iy0; y < iy1; y++) for (int x = ix0; x < ix1; x++) {
+        const Color p = GetImageColor(img, x, y);
+        const float s = (float)(p.r + p.g + p.b) + 1e-3f;
+        n++;
+        if (std::fabs(p.r / s - wr) < 0.04f && std::fabs(p.b / s - wb) < 0.04f) match++;
+    }
+    *purity = (float)match / (float)std::max(n, 1);
+    return highPassRms(img, ix0, iy0, ix1, iy1);
+}
+
+static void bookRender() {
+    std::filesystem::create_directories("out/paper");
+    const auto t0 = std::chrono::steady_clock::now();
+    {   // reading: eight faces, each seen the way its reader sees it
+        Stage st;
+        st.scene->lights.push_back(Light::directional({ 1, 5, 3 }, WHITE, 1.0f, false));
+        st.scene->lights.push_back(Light::directional({ 1, -5, 3 }, WHITE, 1.0f, false));        // the book turned over is lit from below
+        st.scene->ambient = 0.7f;
+        auto b = testBook(true, true);
+        auto tp = std::make_shared<float>(0.0f);
+        b->up = [tp](int, PopupBook& pb) { pb.turn = *tp; };
+        addPopupBook(*st.scene, b);
+        struct View { const char* name; float turn; int leaf; bool below; };
+        const View views[] = {
+            { "front cover, outside", 0, 0, false }, { "spread 0 left page", 1, 0, false }, { "spread 0 right page", 1, 1, false },
+            { "spread 1 left page (the back of leaf 1)", 2, 1, false }, { "spread 1 right page", 2, 2, false },
+            { "spread 2 left page", 3, 2, false }, { "spread 2 right page", 3, 3, false }, { "back cover, outside (book turned over)", 0, 3, true } };
+        int n = 0;
+        for (const View& v : views) {
+            char png[96];
+            std::snprintf(png, sizeof png, "out/paper/book-read-%d.png", n++);
+            const Ink k = bookFace(st, tp, *b, v.turn, v.leaf, v.below, png);
+            std::printf("[book] %-42s F: %5d ink px, centroid offset (%+.3f, %+.3f); an upright F is about (-0.13, -0.10)\n", v.name, k.n, k.dx, k.dy);
+            CHECK(k.n > 300);
+            CHECK(k.dx < -0.04f && k.dy < -0.05f);
+        }
+    }
+    {   // two moments: a leaf mid-turn (turn 1.5) and spread 1 open (turn 2): flat page regions are smooth, not z-fought
+        Stage st;
+        const Camera3 cam{ { 0.1f, 0.62f, 0.06f }, { 0.1f, 0, 0 }, 30 };
+        st.scene->camera.position = cam.pos; st.scene->camera.target = cam.target; st.scene->camera.fov = cam.fov;
+        st.scene->lights.push_back(Light::directional({ 1, 5, 3 }, WHITE, 0.8f, false));
+        st.scene->ambient = 0.35f;
+        g3d::Material desk; desk.color = mkColor(0x30a050);
+        st.scene->add(Geometry::box(2, 0.2f, 2), desk)->position = { 0.1f, -0.1f - 0.0016f, 0 };
+        auto b = testBook();
+        const Color orange{ 235, 160, 100, 255 }, blue{ 110, 160, 235, 255 };           // right pages orange, left pages blue: a duplicate leaf showing through changes the colour
+        for (int i = 0; i < 3; i++) {
+            b->rightPage[(size_t)i] = [orange](const Ctx& c, int) { dr::rect(c, 0, 0, 0.2f, 0.14f, orange); };
+            b->leftPage[(size_t)i] = [blue](const Ctx& c, int) { dr::rect(c, 0, 0, 0.2f, 0.14f, blue); };
+        }
+        auto tp = std::make_shared<float>(0.0f);
+        b->up = [tp](int, PopupBook& pb) { pb.turn = *tp; };
+        addPopupBook(*st.scene, b);
+        const struct { float turn; int leaf; const char* what; Color want; } regions[] = {
+            { 1.5f, 0, "turn 1.5, leaf 0 (spread 0's left page)", blue }, { 1.5f, 2, "turn 1.5, leaf 2 (spread 1's right page)", orange },
+            { 2.0f, 1, "turn 2, leaf 1 (spread 1's left page)", blue }, { 2.0f, 2, "turn 2, leaf 2 (spread 1's right page)", orange } };
+        int frameNo = 100;
+        float lastTurn = -1; Image img{};
+        for (const auto& r : regions) {
+            if (r.turn != lastTurn) {
+                if (lastTurn >= 0) UnloadImage(img);
+                *tp = r.turn; b->turn = r.turn; lastTurn = r.turn;
+                img = st.at(frameNo++);
+                char png[64]; std::snprintf(png, sizeof png, "out/paper/book-turn-%.1f.png", r.turn);
+                ExportImage(img, png);
+            }
+            float mean = 0, purity = 0;
+            const float rms = flatRegion(img, cam, *b, r.leaf, 0.03f, 0.17f, 0.095f, 0.135f, &mean, r.want, &purity);
+            std::printf("[book] flat page region, %s: mean luminance %.0f, high-pass rms %.2f, %.1f%% of pixels in the printed colour\n", r.what, mean, rms, purity * 100);
+            CHECK(rms >= 0 && rms < 2.0f);
+            CHECK(mean > 100);
+            CHECK(purity > 0.99f);
+        }
+        UnloadImage(img);
+    }
+    std::printf("[book] render checks took %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
 // ------------------------------------------------------------------ papercraft models (P4)
 struct CraftMesh { const char* name; PaperMesh mesh; bool convexSolid; };
 
@@ -2496,6 +2853,9 @@ int main() try {
     popupPull();
     popupRefused();
     popupPureInOpen();
+    bookAngles();
+    bookSweep();
+    bookDuplicates();
     foldDirections();
     hingePoints();
     accordion();
@@ -2518,6 +2878,7 @@ int main() try {
     craftCubeRender();
     craftLookSeams();
     popupRender();
+    bookRender();
     printOrientation();
     drawnEdgeIsCrisp();
     lyingOnASlab();
