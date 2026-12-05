@@ -300,7 +300,7 @@ sphere. It works from orbit down to a street, with terrain heights and, if you g
   direction-based; the small ones use the tile's own metre coordinates, so they are periodic and do not swim.
 - **Your own raster.** `rasterXyz("folder")` reads `folder/z/x/y.png` (or `.jpg`) Web Mercator tiles. It samples a
   256 x 256 picture per tile, with alpha as coverage (the procedural colour shows where the raster has none).
-  MBTiles and PMTiles rasters are not read here; they come with S4's reader.
+  MBTiles and PMTiles rasters are read by `rasterArchive` (S4).
 - With atmosphere off, tiles use flat vertex colours from the same colour function.
 
 ### Terrain
@@ -377,7 +377,7 @@ image anyway, so its numbers are small but not zero.
 
 ### S3 limits
 
-- Imagery: procedural, or XYZ PNG/JPG raster folders. MBTiles and PMTiles rasters wait for S4's reader.
+- Imagery: procedural, XYZ PNG/JPG folders, or PMTiles/MBTiles of pictures (S4).
 - The procedural large-scale noise is direction-based but the fine noise is per tile and per cube face, so the fine
   detail is discontinuous across the twelve cube-face edges (it is not visible at street scale, but a close crop
   at a face edge shows the change).
@@ -394,4 +394,98 @@ image anyway, so its numbers are small but not zero.
   and the first frame of a view pays for all of them (50 to 80 ms).
 - `planetCamera` takes metres above the sphere, not above the ground: use `planetHeight` for a camera or a
   `planetPlace` anchor near the ground, or it ends up under the hill.
-- No water bodies, roads or buildings from the tiles (the tile layer is ground only; S4 reads vector data).
+- Water bodies, roads and buildings from vector tiles are flat paint on the ground (S4); S5 builds the 3D city.
+
+## S4: data at every scale
+
+What ships, what is fetched, and how the engine reads it. Nothing touches the network at render time: the data is
+files, fetched once by hand with `tools/fetch_geo.py` (Python standard library only, idempotent, a generic
+User-Agent, prints each source's licence).
+
+### What is bundled (exact sizes)
+
+| Path | Bytes | Licence |
+|---|---|---|
+| `assets/data/geo/*-110m.geojson` (S1 data) | as before | Natural Earth, public domain |
+| `assets/data/geo/{countries,land,lakes,rivers,cities}-50m.geojson` | 1 719 187 + 1 136 890 + 369 615 + 473 962 + 218 701 = 3 918 355 | Natural Earth, public domain |
+| `assets/data/geo/vienna/vienna.pmtiles` (30 tiles, zoom 0..15) | 3 293 521 | ODbL 1.0, credit "(c) OpenStreetMap contributors" |
+| `assets/data/geo/vienna/dem/` (53 Terrarium PNG tiles, zoom 8..14) | 5 200 431 | AWS Terrain Tiles; for Austria "(c) offene Daten Oesterreichs - DGM Oesterreich", plus EU-DEM and SRTM credits |
+| `tests/data/geo/` (three small fixtures for the tests) | 491 520 + 86 016 + 71 647 | the same OSM and test pictures |
+
+The Vienna sample (OSM plus DEM) is 8 493 952 bytes, under the 10 MB budget. The 10m Natural Earth files (about
+25 MB), larger DEMs and other cities are fetched, not shipped (`.gitignore`). The credit text is in
+`assets/data/geo/ATTRIBUTION.md` and `assets/data/geo/vienna/ATTRIBUTION.md`.
+
+### Three scales and the cross-fade
+
+`geo::Detail { M110, M50, M10 }`; `geo::countries(Detail)`, `land`, `lakes`, `rivers`, `cities` (the plain
+`geo::land()` is still 110m). `geo::detailFor(metresPerPixel)` gives the scale pair and the weight: 110m below
+6 km a pixel is replaced by 50m, which gives way to 10m below 1.5 km a pixel when the 10m files are present (else 50m
+stays). Each change is a half octave of ground resolution wide, smoothstepped. The blend is of coverage, not of
+outlines: `geo::coverage(geometry, box, w, h)` rasterises polygons to a share per cell, and `(1 - w) a + w b` of two
+scales never opens a gap inside land that both have (two layers drawn one over the other dip to 0.75).
+
+### The planet's coast
+
+Tiles used to read their coast from the 4096 x 2048 map the atmosphere paints (110m, blurred about 10 km). Now each
+tile finer than 9 km a texel (`TileOptions::coast`, default `Auto`) carries a 256 x 256 picture whose alpha is the land
+share from Natural Earth at the scale `detailFor` gives for the tile's texel size (picture mode 3 in the earth shader;
+colour still comes from the global map, with fallback colours for an island the global map lacks). From orbit every
+tile is coarser than that, so the S3 look is untouched (a test compares 129 600 pixels and finds them identical).
+`CoastScale::{Global, Auto, M110, M50, M10}`; script `planetCoast("auto")`.
+
+### Archives and vector tiles
+
+`geo::vt` (`rmtn/geo_vt.hpp`): `openArchive(path)` reads **PMTiles v3** (header, root and leaf directories, run
+lengths, Hilbert ids; gzip) and **MBTiles** (a minimal SQLite b-tree reader: the `tiles` table, overflow pages, TMS row
+flip; no dependency). Brotli and zstd tiles and view-based MBTiles layouts are refused with a message. `vt::decode`
+reads Mapbox Vector Tiles (zigzag, geometry commands, tag tables, polygon rings by signed area) and
+`vt::classify` maps the Protomaps basemap v4 and OpenMapTiles schemas to one set of kinds (water, park, landuse, rail,
+road class, building with height). `planet::tiles::rasterArchive` draws picture archives as imagery, and
+`rasterVector` draws vector tiles flat (`vt::render`): the ground-draped debug picture of the data. Imagery now also
+splits the tile tree until a texel is about a pixel, so a raster stays sharp, and the vector drape draws nothing
+coarser than zoom 14 (`Style::minZoom`).
+
+### Fetching more
+
+    python tools/fetch_geo.py ne10                       Natural Earth 1:10m (used automatically when present)
+    python tools/fetch_geo.py dem --bbox W,S,E,N --zoom 8-14
+    python tools/fetch_geo.py osm --bbox W,S,E,N         an OSM extract read by HTTP range from a Protomaps build
+    python tools/fetch_geo.py cut BIG.pmtiles --bbox ... a smaller extract of an archive you already have
+    python tools/fetch_geo.py city vienna                dem + osm for a named place
+    python tools/fetch_geo.py info FILE.pmtiles | licences
+
+### S4 tests
+
+`raymotion_geodata_tests` (no window, a few seconds) and the `coast` and `s4` checks of `raymotion_planet_tests`. Each
+guard is run again with the defect put in and must then fail.
+
+- MVT: a tile built by hand (every wire type, a hole) and a bundled Vienna tile against counts and coordinates from
+  an independent Python decoder (`tools/mvt_dump.py`). Without the zigzag sign or with every ring outer, the same
+  checks fail. Water polygons rendered from the tile cover 100.04% of their area.
+- PMTiles: 30 of 30 present tiles found and 0 of 13 absent ones; the same lookup with x and y swapped finds 1 of 30;
+  80 of 80 ids in a two-leaf archive with a run and a gap. MBTiles equals the PMTiles bytes for four tiles; with the TMS row
+  unflipped the tile is not found. Raster tiles equal the PNG file byte for byte.
+- 110m against 50m: 4.31% of the land cells over Europe differ (11.60% with the 50m mask moved 0.7 degrees); land area
+  ratio 0.9958. The worst 2-degree block is the Lofoten coast (110m draws the fjords as a straight shore).
+- Cross-fade (Austria, 181 steps): worst pixel change between steps 0.022, no gap inside land (lowest coverage 1.000), area
+  change per step at most 0.025%. A hard switch changes a pixel by 1.000; drawn over each other the interior falls to 0.750.
+- DEM: Stephansplatz 171.58 m, Kahlenberg 480.98 m, Neue Donau 157.33 m, all equal to the independent decoder
+  (`tools/dem_probe.py`) to 0.0000 m and within the real heights' tolerance; read one pixel to the side, 479.86 m.
+- Planet (GL): in the Adriatic from 330 km, a rendered pixel classified sea or land agrees with the 50m polygons at 99.7% with
+  the 50m coast, 95.5% with the 110m coast and 95.5% with the global map. Dalmatia's islands appear. The Dalmatia tile picture agrees
+  with 50m at 99.9% (92.3% for the 110m picture). In the Vienna drape, buildings are warm, water is blue, and the view
+  without the vector layers differs everywhere.
+
+Stills in `out/s4/`: `region_110m_330km.png` and `region_50m_330km.png` (before and after), `border_crossfade_austria.png`
+(110m, the half blend and 50m), `vienna_draped_1500m.png` and `vienna_draped_280m.png` (the vector debug render over the DEM and an
+enlarged crop), `script_planet_data_*.png` (the example).
+
+### S4 limits
+
+- The Vienna archive holds only the 2 km patch at full detail; the drape stops at its edge. The DEM sample ends the same way: its edge is a
+  cliff down to the procedural ground.
+- The drape is flat paint, not geometry (S5 builds buildings from the same tiles). Labels, icons and `pois` are not drawn.
+- Vector style is fixed colours (`geo::vt::Style`); schemas other than Protomaps v4 and OpenMapTiles are not mapped.
+- MBTiles in the deduplicated view layout, Brotli and zstd archives, and WebP and AVIF pictures are refused.
+- Coast detail follows Natural Earth: at 10 m a pixel it is still the 1:10m shoreline (about 100 m features), not a survey.

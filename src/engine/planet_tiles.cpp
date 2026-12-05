@@ -271,26 +271,27 @@ private:
     std::vector<float> h_;
 };
 
-// ---------------------------------------------------------------- imagery: XYZ folder
+// ---------------------------------------------------------------- imagery: tiles from a folder, an archive or vector data
+// A pyramid of Web Mercator pictures, read through `Loader` (a folder of files, a PMTiles or MBTiles raster, or vector
+// tiles drawn flat). A missing tile falls back to a coarser zoom; where picture alpha varies, the mix between pixels
+// is weighted by it, so a transparent pixel adds no colour of its own.
 class RasterXyz : public RasterSource {
 public:
-    explicit RasterXyz(const std::string& folder) : folder_(directory(folder)) { pyr_.scan(folder_); }
+    using Loader = std::function<std::shared_ptr<Rgba>(int z, long long x, long long y)>;
+    RasterXyz(Pyramid pyr, std::string key, Loader load) : pyr_(pyr), key_(std::move(key)), load_(std::move(load)) {}
     bool sample(double lon, double lat, double resolution, Color& c) const override {
         if (pyr_.zmax < 0) return false;
         for (int z = pyr_.zoomFor(lat, resolution); z >= pyr_.zmin; z--)
             if (bilinear(z, lon, lat, c)) return true;
         return false;
     }
-    std::string key() const override { return "raster:" + folder_; }
+    std::string key() const override { return key_; }
 private:
     std::shared_ptr<const Rgba> tile(int z, long long x, long long y) const {
         const uint64_t key = tileKey(z, x, y);
         std::shared_ptr<const Rgba> t;
         if (cache_.find(key, t)) return t;
-        for (const char* ext : { ".png", ".jpg", ".jpeg" }) {
-            t = readPicture(folder_ + "/" + std::to_string(z) + "/" + std::to_string(x) + "/" + std::to_string(y) + ext);
-            if (t) break;
-        }
+        t = load_(z, x, y);
         cache_.put(key, t);
         return t;
     }
@@ -315,15 +316,57 @@ private:
         for (int j = 0; j < 2; j++)                              // a corner in a missing tile takes its neighbour's value
             for (int i = 0; i < 2; i++)
                 if (!pixel(z, (long long)fx + i, (long long)fy + j, px[j][i])) std::memcpy(px[j][i], px[ty < 0.5 ? 0 : 1][tx < 0.5 ? 0 : 1], 4);
-        double v[4];
-        for (int k = 0; k < 4; k++) v[k] = mixd(mixd(px[0][0][k], px[0][1][k], tx), mixd(px[1][0][k], px[1][1][k], tx), ty);
-        out = { (unsigned char)std::lround(v[0]), (unsigned char)std::lround(v[1]), (unsigned char)std::lround(v[2]), (unsigned char)std::lround(v[3]) };
+        double sum[3] = { 0, 0, 0 }, alpha = 0, weight = 0;
+        for (int j = 0; j < 2; j++)
+            for (int i = 0; i < 2; i++) {
+                const double w = (i ? tx : 1 - tx) * (j ? ty : 1 - ty), a = px[j][i][3];
+                alpha += w * a;
+                weight += w * a;
+                for (int k = 0; k < 3; k++) sum[k] += w * a * px[j][i][k];
+            }
+        if (weight <= 0) return false;
+        out = { (unsigned char)std::lround(sum[0] / weight), (unsigned char)std::lround(sum[1] / weight), (unsigned char)std::lround(sum[2] / weight), (unsigned char)std::lround(alpha) };
         return out.a > 0;
     }
-    std::string folder_;
     Pyramid pyr_;
+    std::string key_;
+    Loader load_;
     mutable TileCache<Rgba> cache_;
 };
+
+// A picture from the bytes of a PNG or JPEG tile (empty: not a picture this build can read).
+std::shared_ptr<Rgba> pictureFromMemory(const std::vector<unsigned char>& bytes) {
+    const char* kind = nullptr;
+    if (bytes.size() > 8 && bytes[0] == 0x89 && bytes[1] == 'P' && bytes[2] == 'N' && bytes[3] == 'G') kind = ".png";
+    else if (bytes.size() > 3 && bytes[0] == 0xff && bytes[1] == 0xd8) kind = ".jpg";
+    if (!kind) return nullptr;
+    Image img = LoadImageFromMemory(kind, bytes.data(), (int)bytes.size());
+    if (!img.data) return nullptr;
+    ImageFormat(&img, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8);
+    auto out = std::make_shared<Rgba>();
+    out->w = img.width; out->h = img.height;
+    out->px.assign((unsigned char*)img.data, (unsigned char*)img.data + (size_t)img.width * img.height * 4);
+    UnloadImage(img);
+    return out;
+}
+
+Pyramid pyramidOf(const geo::vt::Archive& a) {
+    Pyramid p;
+    p.zmin = a.info().minZoom;
+    p.zmax = a.info().maxZoom;
+    p.size = a.info().tileSize;
+    if (p.size <= 0) {                                           // the size of the first picture at the finest zoom
+        p.size = 256;
+        int x, y;
+        std::vector<unsigned char> bytes;
+        for (int z = p.zmax; z >= p.zmin; z--)
+            if (a.anyTile(z, x, y) && a.tile(z, x, y, bytes)) {
+                if (auto pic = pictureFromMemory(bytes)) p.size = pic->w;
+                break;
+            }
+    }
+    return p;
+}
 
 // Sources are shared by what they were told, so a script that asks for the same folder every frame reads it once.
 template <class P, class F>
@@ -343,7 +386,63 @@ DemPtr demAscii(const std::string& path, int debugBreak) {
     return sharedSource<DemPtr>("asc|" + path + "|" + std::to_string(debugBreak), [&] { return DemPtr(std::make_shared<DemAscii>(path, debugBreak)); });
 }
 RasterPtr rasterXyz(const std::string& folder) {
-    return sharedSource<RasterPtr>("raster|" + folder, [&] { return RasterPtr(std::make_shared<RasterXyz>(folder)); });
+    return sharedSource<RasterPtr>("raster|" + folder, [&] {
+        const std::string dir = directory(folder);
+        Pyramid pyr;
+        pyr.scan(dir);
+        return RasterPtr(std::make_shared<RasterXyz>(pyr, "raster:" + dir, [dir](int z, long long x, long long y) -> std::shared_ptr<Rgba> {
+            for (const char* ext : { ".png", ".jpg", ".jpeg" })
+                if (auto t = readPicture(dir + "/" + std::to_string(z) + "/" + std::to_string(x) + "/" + std::to_string(y) + ext)) return t;
+            return nullptr;
+        }));
+    });
+}
+
+RasterPtr rasterArchive(const std::string& path) {
+    return sharedSource<RasterPtr>("archive|" + path, [&] {
+        const std::shared_ptr<const geo::vt::Archive> a = geo::vt::openArchive(path);
+        const auto type = a->info().type;
+        if (type == geo::vt::ArchiveInfo::TileType::Mvt)
+            throw std::runtime_error("planet: " + path + " holds vector tiles; use rasterVector for those, rasterArchive is for PNG and JPEG pictures");
+        if (type == geo::vt::ArchiveInfo::TileType::Webp || type == geo::vt::ArchiveInfo::TileType::Avif)
+            throw std::runtime_error("planet: " + path + " holds WebP or AVIF tiles, which this build does not decode (PNG and JPEG are read)");
+        return RasterPtr(std::make_shared<RasterXyz>(pyramidOf(*a), "archive:" + path, [a](int z, long long x, long long y) -> std::shared_ptr<Rgba> {
+            std::vector<unsigned char> bytes;
+            if (x < 0 || y < 0 || !a->tile(z, (int)x, (int)y, bytes)) return nullptr;
+            return pictureFromMemory(bytes);
+        }));
+    });
+}
+
+RasterPtr rasterVector(const std::string& path, const geo::vt::Style& style) {
+    char tag[160];
+    std::snprintf(tag, sizeof tag, "%08x%08x%08x%08x%08x%08x%08x%08x%08x%d%d%d%g%d", style.earth, style.water, style.park, style.landuse, style.natural, style.building,
+                  style.road, style.minorRoad, style.rail, style.roads, style.buildings, style.outlines, style.roadScale, style.minZoom);
+    return sharedSource<RasterPtr>("vector|" + path + "|" + tag, [&] {
+        const std::shared_ptr<const geo::vt::Archive> a = geo::vt::openArchive(path);
+        if (a->info().type != geo::vt::ArchiveInfo::TileType::Mvt && a->info().type != geo::vt::ArchiveInfo::TileType::Unknown)
+            throw std::runtime_error("planet: " + path + " holds picture tiles; use rasterArchive for those");
+        Pyramid pyr;
+        pyr.zmin = a->info().minZoom;
+        pyr.zmax = 22;
+        pyr.size = 256;
+        const int dataMax = a->info().maxZoom;
+        return RasterPtr(std::make_shared<RasterXyz>(pyr, "vector:" + path + ":" + tag, [a, style, dataMax](int z, long long x, long long y) -> std::shared_ptr<Rgba> {
+            if (z < style.minZoom) return nullptr;
+            const int dz = std::min(z, dataMax), k = std::min(z - dz, 10);
+            if (z - dz > 10 || x < 0 || y < 0) return nullptr;
+            const long long r = 1LL << k;
+            geo::vt::Tile data;
+            if (!a->vector(dz, (int)(x >> k), (int)(y >> k), data)) return nullptr;
+            const int extent = data.layers.empty() ? 4096 : data.layers[0].extent;
+            const geo::LonLat centre = geo::vt::tileToLonLat(dz, (int)(x >> k), (int)(y >> k), extent / 2.0, extent / 2.0, extent);
+            const double metresPerUnit = 40075016.686 * std::cos(centre.lat * DEG) / (double)(1LL << dz) / extent;
+            auto out = std::make_shared<Rgba>();
+            out->w = out->h = 256;
+            geo::vt::render(data, style, 256, (double)(x & (r - 1)) * extent / (double)r, (double)(y & (r - 1)) * extent / (double)r, (double)extent / (double)(r * 256), metresPerUnit, out->px);
+            return out;
+        }));
+    });
 }
 
 void mercatorTile(double lon, double lat, int zoom, int tileSize, int& x, int& y, double& px, double& py) {
@@ -519,6 +618,7 @@ struct TileData : TileMesh {
     std::vector<unsigned char> plain;                    // flat colours for a scene without the earth material (made on first need)
     std::vector<unsigned char> picture;                  // RASTER x RASTER RGBA, when the user's imagery covers the tile
     bool hasPicture = false;
+    int pictureMode = 0;                                 // 2: the user's colours, 3: land share in alpha (the coast from Natural Earth)
     std::vector<double> lon, lat;                        // per vertex
 };
 
@@ -531,6 +631,7 @@ struct Config {
     int index = 0;
     std::shared_ptr<const Terrain> terrain;
     RasterPtr raster;
+    CoastScale coast = CoastScale::Auto;
     std::string key;
     std::unordered_map<uint64_t, Node> nodes;
     struct Entry { std::shared_ptr<TileData> data; unsigned long long used = 0; };
@@ -545,13 +646,14 @@ std::shared_ptr<const Terrain> defaultTerrain() {
 std::shared_ptr<Config> configFor(const TileOptions& o) {
     static std::map<std::string, std::shared_ptr<Config>> all;
     const std::shared_ptr<const Terrain> terrain = o.terrain ? o.terrain : defaultTerrain();
-    const std::string key = terrain->key() + "|" + (o.raster ? o.raster->key() : "") + "|g" + std::to_string(N);
+    const std::string key = terrain->key() + "|" + (o.raster ? o.raster->key() : "") + "|g" + std::to_string(N) + "|c" + std::to_string((int)o.coast) + (geo::available(geo::Detail::M10) ? "t" : "");
     auto it = all.find(key);
     if (it != all.end()) return it->second;
     auto c = std::make_shared<Config>();
     c->index = (int)all.size();
     c->terrain = terrain;
     c->raster = o.raster;
+    c->coast = o.coast;
     c->key = key;
     return all[key] = c;
 }
@@ -615,7 +717,8 @@ void visit(Ctx& x, const TileId& id, double parentDistance, double parentErr, do
     const Node& n = nodeOf(x.cfg, id);
     const double dist = length(n.centre - x.cam.position);
     if (!visible(x, n, dist)) return;
-    const double err = id.level == 0 ? n.err : std::min(n.err, 0.95 * parentErr);
+    double err = id.level == 0 ? n.err : std::min(n.err, 0.95 * parentErr);
+    if (x.o.raster) err = std::max(err, tileSizeMetres(id.level) / 256.0);       // imagery: a tile's 256 texels set the sharpest the picture can be, so split until a texel is about a pixel
     const double d = std::max({ dist - n.radius, parentDistance, 1e-3 });
     const double split = err * x.K / x.tau;                      // the distance inside which the tile is replaced by its children
     if (id.level < x.o.maxLevel && split > d && x.out->size() < 6000) {
@@ -659,6 +762,92 @@ DVec3 gridNormal(const Grid& g, int i, int j) {
     return normalize(n);
 }
 void put3(std::vector<float>& v, int i, const DVec3& p) { v[3 * (size_t)i] = (float)p.x; v[3 * (size_t)i + 1] = (float)p.y; v[3 * (size_t)i + 2] = (float)p.z; }
+
+// ---------------------------------------------------------------- the coast from Natural Earth
+// A picture with transparent texels takes the colour of its covered neighbours there (two rings), so that the GPU's
+// bilinear filter does not darken the edge of the covered part.
+void bleedColour(std::vector<unsigned char>& rgba) {
+    std::vector<char> has((size_t)RASTER * RASTER);
+    for (size_t i = 0; i < has.size(); i++) has[i] = rgba[i * 4 + 3] != 0;
+    for (int pass = 0; pass < 2; pass++) {
+        const std::vector<unsigned char> src = rgba;
+        const std::vector<char> was = has;
+        for (int j = 0; j < RASTER; j++)
+            for (int i = 0; i < RASTER; i++) {
+                if (was[(size_t)j * RASTER + i]) continue;
+                int sum[3] = { 0, 0, 0 }, n = 0;
+                for (int dj = -1; dj <= 1; dj++)
+                    for (int di = -1; di <= 1; di++) {
+                        const int x = i + di, y = j + dj;
+                        if (x < 0 || y < 0 || x >= RASTER || y >= RASTER || !was[(size_t)y * RASTER + x]) continue;
+                        for (int k = 0; k < 3; k++) sum[k] += src[((size_t)y * RASTER + x) * 4 + k];
+                        n++;
+                    }
+                if (!n) continue;
+                for (int k = 0; k < 3; k++) rgba[((size_t)j * RASTER + i) * 4 + k] = (unsigned char)(sum[k] / n);
+                has[(size_t)j * RASTER + i] = 1;
+            }
+    }
+}
+
+const geo::Geometry& landOf(geo::Detail s) { static std::map<int, geo::Geometry> all; auto it = all.find((int)s); return it != all.end() ? it->second : all.emplace((int)s, geo::land(s).merged()).first->second; }
+const geo::Geometry& lakesOf(geo::Detail s) { static std::map<int, geo::Geometry> all; auto it = all.find((int)s); return it != all.end() ? it->second : all.emplace((int)s, geo::lakes(s).merged()).first->second; }
+
+// The share of each cell of `box` that is land at one scale (lakes taken out).
+geo::Coverage landCoverage(geo::Detail s, const geo::Bounds& box, int w, int h) {
+    geo::Coverage land = geo::coverage(landOf(s), box, w, h);
+    const geo::Coverage lakes = geo::coverage(lakesOf(s), box, w, h);
+    for (size_t i = 0; i < land.v.size(); i++) land.v[i] = std::max(0.f, land.v[i] - lakes.v[i]);
+    return land;
+}
+
+// The land share of tile `id`'s texels as alpha (RGB zero), or empty when the tile keeps the global map: too coarse (9 km a
+// pixel or more), too near a pole, or too wide for a lon/lat window.
+std::vector<unsigned char> coastTexels(const TileId& id, double size, CoastScale mode) {
+    const double mpp = size / RASTER;
+    if (mpp >= 9000.0) return {};
+    geo::DetailMix mix;
+    if (mode == CoastScale::Auto) mix = geo::detailFor(mpp, true);
+    else {
+        const geo::Detail s = mode == CoastScale::M110 ? geo::Detail::M110 : (mode == CoastScale::M10 && geo::available(geo::Detail::M10)) ? geo::Detail::M10 : geo::Detail::M50;
+        mix.coarse = mix.fine = s;
+    }
+    double lonC, latC;
+    lonLat(tileDirection(id, 0.5, 0.5), lonC, latC);
+    double dlMin = 1e9, dlMax = -1e9, latMin = 1e9, latMax = -1e9;
+    for (int j = 0; j <= 8; j++)
+        for (int i = 0; i <= 8; i++) {
+            double lon, lat;
+            lonLat(tileDirection(id, i / 8.0, j / 8.0), lon, lat);
+            double dl = lon - lonC;
+            while (dl > 180) dl -= 360;
+            while (dl < -180) dl += 360;
+            dlMin = std::min(dlMin, dl); dlMax = std::max(dlMax, dl);
+            latMin = std::min(latMin, lat); latMax = std::max(latMax, lat);
+        }
+    if (latMax > 86 || latMin < -86 || dlMax - dlMin > 80) return {};
+    const double mLon = 0.08 * (dlMax - dlMin) + 1e-6, mLat = 0.08 * (latMax - latMin) + 1e-6;
+    geo::Bounds box;
+    box.west = lonC + dlMin - mLon; box.east = lonC + dlMax + mLon;
+    box.south = latMin - mLat; box.north = latMax + mLat;
+    while (box.west < -180) { box.west += 360; box.east += 360; }
+    if (box.east > 180) box.east -= 360;                       // west > east: the window wraps the antimeridian
+    const int cells = 384;
+    geo::Coverage cov = landCoverage(mix.coarse, box, cells, cells);
+    if (mix.fineWeight > 0 && mix.fine != mix.coarse) {
+        const geo::Coverage fine = landCoverage(mix.fine, box, cells, cells);
+        const float w = (float)mix.fineWeight;
+        for (size_t i = 0; i < cov.v.size(); i++) cov.v[i] = (1 - w) * cov.v[i] + w * fine.v[i];
+    }
+    std::vector<unsigned char> out((size_t)RASTER * RASTER * 4, 0);
+    for (int j = 0; j < RASTER; j++)
+        for (int i = 0; i < RASTER; i++) {
+            double lon, lat;
+            lonLat(tileDirection(id, (double)i / (RASTER - 1), (double)j / (RASTER - 1)), lon, lat);
+            out[((size_t)j * RASTER + i) * 4 + 3] = (unsigned char)std::lround(255.0 * std::clamp((double)cov.sample({ lon, lat }), 0.0, 1.0));
+        }
+    return out;
+}
 
 std::shared_ptr<TileData> makeTile(Config& c, const TileId& id) {
     auto t = std::make_shared<TileData>();
@@ -762,16 +951,23 @@ std::shared_ptr<TileData> makeTile(Config& c, const TileId& id) {
             }
         if (covered > 0) {
             t->hasPicture = true;
+            t->pictureMode = 2;
             t->picture.assign((size_t)RASTER * RASTER * 4, 0);
+            bool partial = false;
             for (int j = 0; j < RASTER; j++)
                 for (int i = 0; i < RASTER; i++) {
                     double lon, lat;
                     lonLat(tileDirection(id, (double)i / (RASTER - 1), (double)j / (RASTER - 1)), lon, lat);
                     Color col{ 0, 0, 0, 0 };
                     if (!c.raster->sample(lon, lat, size / RASTER, col)) col = { 0, 0, 0, 0 };
+                    partial |= col.a < 255;
                     std::memcpy(&t->picture[((size_t)j * RASTER + i) * 4], &col, 4);
                 }
+            if (partial) bleedColour(t->picture);
         }
+    } else if (c.coast != CoastScale::Global) {
+        t->picture = coastTexels(id, size, c.coast);
+        if (!t->picture.empty()) { t->hasPicture = true; t->pictureMode = 3; }
     }
     return t;
 }
@@ -949,6 +1145,15 @@ TileMesh buildTile(const TileId& id, const TileOptions& options) {
     return *makeTile(*cfg, id);
 }
 
+std::vector<unsigned char> coastPicture(const TileId& id, const TileOptions& options) {
+    if (options.coast == CoastScale::Global) return {};
+    std::vector<unsigned char> rgba = coastTexels(id, tileSizeMetres(id.level), options.coast);
+    std::vector<unsigned char> out;
+    out.reserve(rgba.size() / 4);
+    for (size_t i = 3; i < rgba.size(); i += 4) out.push_back(rgba[i]);
+    return out;
+}
+
 std::shared_ptr<Layer> addTiles(World& world, g3d::Scene& scene, const TileOptions& options) {
     auto state = std::make_shared<LayerState>();
     state->options = options;
@@ -985,7 +1190,7 @@ std::shared_ptr<Layer> addTiles(World& world, g3d::Scene& scene, const TileOptio
             ob->material = o.material;
             ob->material.castShadow = false;
             ob->material.earth = o.earth;
-            ob->material.earthTile = data->hasPicture ? 2 : 1;
+            ob->material.earthTile = data->hasPicture ? data->pictureMode : 1;
             ob->material.dynamicMap = data->hasPicture ? slot.picture : nullptr;
             ob->visible = true;
             ob->position = v.point(data->origin);

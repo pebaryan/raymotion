@@ -1203,12 +1203,280 @@ static void levelsAgree() {
     CHECK(bad > 100.0);
 }
 
+
+// ------------------------------------------------------------------------------------------ S4: data at every scale
+static void saveS4(const Image& img, const std::string& name) {
+    std::filesystem::create_directories("out/s4");
+    ExportImage(img, ("out/s4/" + name).c_str());
+}
+
+// The tile of `level` that holds (lon, lat): the child whose centre is nearest, level by level.
+static tl::TileId tileAt(double lon, double lat, int level) {
+    const pl::DVec3 d = pl::normalize(pl::toEcef({ lon, lat, 0 }));
+    tl::TileId best{ 0, 0, 0, 0 };
+    double bd = -2;
+    for (int f = 0; f < 6; f++) {
+        const double dd = pl::dot(tl::tileDirection({ f, 0, 0, 0 }, 0.5, 0.5), d);
+        if (dd > bd) { bd = dd; best = { f, 0, 0, 0 }; }
+    }
+    for (int l = 1; l <= level; l++) {
+        tl::TileId pick = best;
+        double pd = -2;
+        for (int c = 0; c < 4; c++) {
+            const tl::TileId id{ best.face, l, best.x * 2 + (c & 1), best.y * 2 + (c >> 1) };
+            const double dd = pl::dot(tl::tileDirection(id, 0.5, 0.5), d);
+            if (dd > pd) { pd = dd; pick = id; }
+        }
+        best = pick;
+    }
+    return best;
+}
+
+// The share of the 32 x 32 texels sampled from a coast picture that agree with the polygons (land minus lakes) of `scale`.
+static double coastAgreement(const std::vector<unsigned char>& pic, const tl::TileId& id, geo::Detail scale) {
+    const geo::Geometry land = geo::land(scale).merged(), lakes = geo::lakes(scale).merged();
+    int agree = 0, total = 0;
+    for (int j = 4; j < 256; j += 8)
+        for (int i = 4; i < 256; i += 8) {
+            const pl::DVec3 d = tl::tileDirection(id, i / 255.0, j / 255.0);
+            const pl::Geo g = pl::toGeo(d * pl::radius);
+            const geo::LonLat p{ g.lon, g.lat };
+            const bool truth = geo::contains(land, p) && !geo::contains(lakes, p);
+            const bool drawn = pic[(size_t)j * 256 + i] > 127;
+            agree += truth == drawn;
+            total++;
+        }
+    return (double)agree / total;
+}
+
+static void coastPictures() {
+    // Dalmatia: the islands of the Adriatic coast are in 50m and mostly missing in 110m. Level 6 is about 0.6 km a texel.
+    const tl::TileId dalmatia = tileAt(16.2, 43.4, 6);
+    tl::TileOptions o50, o110, oauto, oglobal;
+    o50.coast = tl::CoastScale::M50;
+    o110.coast = tl::CoastScale::M110;
+    oauto.coast = tl::CoastScale::Auto;
+    oglobal.coast = tl::CoastScale::Global;
+    const auto p50 = tl::coastPicture(dalmatia, o50), p110 = tl::coastPicture(dalmatia, o110), pauto = tl::coastPicture(dalmatia, oauto);
+    CHECK(p50.size() == 256 * 256 && p110.size() == 256 * 256 && pauto.size() == 256 * 256);
+    CHECK(tl::coastPicture(dalmatia, oglobal).empty());
+    const double a50 = coastAgreement(p50, dalmatia, geo::Detail::M50), a110on50 = coastAgreement(p110, dalmatia, geo::Detail::M50);
+    const double a110 = coastAgreement(p110, dalmatia, geo::Detail::M110), a50on110 = coastAgreement(p50, dalmatia, geo::Detail::M110);
+    std::printf("[s4] Dalmatia tile (level 6): the 50m picture agrees with the 50m polygons at %.1f%% of the texels, the 110m picture with the 50m polygons at %.1f%%; the 110m picture with 110m at %.1f%%, the 50m picture with 110m at %.1f%%\n",
+                100 * a50, 100 * a110on50, 100 * a110, 100 * a50on110);
+    CHECK(a50 > 0.97);
+    CHECK(a110 > 0.97);
+    CHECK(a50 > a110on50 + 0.015);                              // the finer coast really is the finer data
+    CHECK(a110 > a50on110 + 0.015);
+    // Auto at this size (0.6 km a texel) is 50m, or 10m when that is fetched.
+    const bool ten = geo::available(geo::Detail::M10);
+    tl::TileOptions o10;
+    o10.coast = tl::CoastScale::M10;
+    const auto pExpected = ten ? tl::coastPicture(dalmatia, o10) : p50;
+    std::printf("[s4] Auto at level 6 equals the %s picture: %s\n", ten ? "10m" : "50m", pauto == pExpected ? "yes" : "NO");
+    CHECK(pauto == pExpected);
+    // A coarser tile (level 3, 4.9 km a texel) blends 110m and 50m at the weight detailFor gives, and level 1 (20 km) keeps the global map.
+    const tl::TileId coarse = tileAt(16.2, 43.4, 3);
+    const double texel = pl::kPi / 2 * pl::radius / 8 / 256;
+    const geo::DetailMix mix = geo::detailFor(texel);
+    const auto c50 = tl::coastPicture(coarse, o50), c110 = tl::coastPicture(coarse, o110), cauto = tl::coastPicture(coarse, oauto);
+    int worst = 0, between = 0;
+    for (size_t i = 0; i < cauto.size(); i++) {
+        const double want = (1 - mix.fineWeight) * c110[i] + mix.fineWeight * c50[i];
+        worst = std::max(worst, (int)std::lround(std::fabs(want - cauto[i])));
+        between += c110[i] != c50[i];
+    }
+    std::printf("[s4] level 3 (%.2f km a texel): fine weight %.3f; the Auto picture is the blend of the two to within %d of 255 (%d texels differ between 110m and 50m)\n", texel / 1000, mix.fineWeight, worst, between);
+    CHECK(worst <= 2 && between > 200 && mix.fineWeight > 0 && mix.fineWeight < 1);
+    CHECK(tl::coastPicture(tileAt(16.2, 43.4, 1), oauto).empty());
+    CHECK(tl::coastPicture(tileAt(10, 89, 6), oauto).empty());                     // a polar tile keeps the global map
+    // A tile across the antimeridian (Fiji) is drawn: the window wraps.
+    const tl::TileId fiji = tileAt(179.9, -16.9, 6);
+    const auto pf = tl::coastPicture(fiji, o50);
+    int land = 0;
+    for (unsigned char v : pf) land += v > 127;
+    std::printf("[s4] Fiji tile at the antimeridian: %zu texels, %d of them land (%.1f%%), agreement with the polygons %.1f%%\n", pf.size(), land, 100.0 * land / 65536.0, pf.empty() ? 0.0 : 100 * coastAgreement(pf, fiji, geo::Detail::M50));
+    CHECK(pf.size() == 65536 && land > 2000 && land < 63000 && coastAgreement(pf, fiji, geo::Detail::M50) > 0.95);
+}
+
+// The frame from `cam` with the coast of `coast`, sun and air as in the S3 looks.
+static Image coastFrame(tl::CoastScale coast, const pl::Camera& cam, std::shared_ptr<tl::Layer>* layer = nullptr, const char* still = nullptr) {
+    const pl::DVec3 sun = pl::normalize(pl::enu({ 40, 30, 0 }).up);
+    tl::TileOptions o;
+    o.terrain = std::make_shared<tl::Terrain>();
+    o.coast = coast;
+    TileRig rig(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; });
+    Image img = rig.s.at(0, 2);
+    if (layer) *layer = rig.layer;
+    if (still) saveS4(img, still);
+    return img;
+}
+
+// Sea or land by the colour of a lit pixel: the sea is the blue one.
+static bool looksSea(Color c) { return c.b > c.r + 14 && c.b > c.g - 6; }
+
+static double renderedCoastAgreement(const Image& img, const pl::Camera& cam, geo::Detail scale, int* counted) {
+    const geo::Geometry land = geo::land(scale).merged(), lakes = geo::lakes(scale).merged();
+    int agree = 0, total = 0;
+    for (int y = 6; y < H; y += 6)
+        for (int x = 6; x < W; x += 6) {
+            pl::DVec3 hit;
+            if (!pixelGround(cam, x, y, hit)) continue;
+            const pl::Geo g = pl::toGeo(hit);
+            const geo::LonLat p{ g.lon, g.lat };
+            const bool truthSea = !(geo::contains(land, p) && !geo::contains(lakes, p));
+            agree += truthSea == looksSea(GetImageColor(img, x * img.width / W, y * img.height / H));
+            total++;
+        }
+    if (counted) *counted = total;
+    return total ? (double)agree / total : 0;
+}
+
+static void coastRender() {
+    // The region view: the Adriatic from 330 km, straight down.
+    const pl::Camera region = pl::Camera::orbit({ 15.6, 43.6, 0 }, 3.3e5, 0, 90, 38);
+    std::shared_ptr<tl::Layer> layer;
+    Image g = coastFrame(tl::CoastScale::Global, region, &layer, "region_global_330km.png");
+    Image a110 = coastFrame(tl::CoastScale::M110, region, nullptr, "region_110m_330km.png");
+    Image a50 = coastFrame(tl::CoastScale::M50, region, nullptr, "region_50m_330km.png");
+    int n = 0;
+    const double r50 = renderedCoastAgreement(a50, region, geo::Detail::M50, &n), r110on50 = renderedCoastAgreement(a110, region, geo::Detail::M50, nullptr);
+    const double rg = renderedCoastAgreement(g, region, geo::Detail::M50, nullptr), r110 = renderedCoastAgreement(a110, region, geo::Detail::M110, nullptr);
+    int diff = 0;
+    for (int y = 0; y < a50.height; y++) for (int x = 0; x < a50.width; x++) {
+        const Color p = GetImageColor(a50, x, y), q = GetImageColor(a110, x, y);
+        diff += std::abs(p.r - q.r) + std::abs(p.g - q.g) + std::abs(p.b - q.b) > 60;
+    }
+    std::printf("[s4] Adriatic from 330 km (%d tiles), %d ground pixels classified sea or land and compared with the 50m polygons: 50m coast %.1f%%, 110m coast %.1f%%, the global map %.1f%%; the 110m picture against the 110m polygons %.1f%%; 110m and 50m frames differ by more than 60 levels at %d px\n",
+                layer->selected(), n, 100 * r50, 100 * r110on50, 100 * rg, 100 * r110, diff);
+    CHECK(r50 > 0.90);
+    CHECK(r50 > r110on50 + 0.01 && r50 > rg + 0.01);
+    CHECK(diff > 150);
+    UnloadImage(g); UnloadImage(a110); UnloadImage(a50);
+    // The orbit view keeps the S3 look: from 12 000 km every tile is coarser than 9 km a texel, so Auto and Global are the same frame.
+    const pl::Camera orbit = pl::Camera::orbit({ 12, 40, 0 }, 1.2e7, 180, 90, 40);
+    Image oa = coastFrame(tl::CoastScale::Auto, orbit, nullptr, "orbit_auto_12000km.png"), og = coastFrame(tl::CoastScale::Global, orbit);
+    int same = 0, total = 0;
+    for (int y = 0; y < oa.height; y++) for (int x = 0; x < oa.width; x++) { const Color p = GetImageColor(oa, x, y), q = GetImageColor(og, x, y); same += p.r == q.r && p.g == q.g && p.b == q.b; total++; }
+    std::printf("[s4] orbit from 12 000 km: %d of %d pixels identical with the global coast\n", same, total);
+    CHECK(same == total);
+    UnloadImage(oa); UnloadImage(og);
+}
+
+// A mid-cross-fade view: 110m and 50m at weight 0.5 on one tile (a camera from 1 500 km, the tiles of level 3 and 4).
+static void coastFade() {
+    const pl::Camera cam = pl::Camera::orbit({ 14.0, 45.5, 0 }, 1.1e6, 0, 90, 38);
+    std::shared_ptr<tl::Layer> layer;
+    Image img = coastFrame(tl::CoastScale::Auto, cam, &layer, "region_auto_fade_1100km.png");
+    std::printf("[s4] Auto from 1 100 km: %d tiles drawn\n", layer->selected());
+    CHECK(layer->selected() > 3);
+    UnloadImage(img);
+}
+
+// Vienna's OpenStreetMap tiles draped on the DEM: the pixels over a building are building-coloured, over water water-coloured.
+struct ViennaRig {
+    tl::TileOptions o;
+    ViennaRig() {
+        const std::string dem = std::filesystem::path(media::resolve("data/geo/vienna/vienna.pmtiles")).parent_path().string() + "/dem";
+        tl::TerrainOptions to;
+        to.dem.push_back(tl::demXyz(dem));
+        o.terrain = std::make_shared<tl::Terrain>(to);
+        o.raster = tl::rasterVector("data/geo/vienna/vienna.pmtiles");
+    }
+};
+
+static void viennaDraped() {
+    ViennaRig v;
+    const pl::Camera cam = pl::Camera::at({ 16.3750, 48.2105, v.o.terrain->height(16.3750, 48.2105, 1) + 1500 }, 0, -90, 0, 40);
+    const pl::DVec3 sun = pl::normalize(pl::enu({ 16.375, 48.21, 0 }).up * 0.9 + pl::enu({ 16.375, 48.21, 0 }).east * 0.3);
+    TileRig rig(Color{ 0, 0, 0, 255 }, v.o, [cam](int) { return cam; }, true, [sun](int) { return sun; });
+    Image img = rig.s.at(0, 2);
+    saveS4(img, "vienna_draped_1500m.png");
+    // Truth from the vector tile itself: the z15 tiles round the centre, decoded here.
+    const auto archive = geo::vt::openArchive("data/geo/vienna/vienna.pmtiles");
+    std::map<std::pair<int, int>, geo::vt::Tile> tilesByXY;
+    auto lookup = [&](const geo::LonLat& p, bool wantBuilding, bool wantWater) {
+        int tx, ty;
+        double px, py;
+        geo::vt::lonLatToTile(p, 15, tx, ty, px, py);
+        auto it = tilesByXY.find({ tx, ty });
+        if (it == tilesByXY.end()) { geo::vt::Tile t; archive->vector(15, tx, ty, t); it = tilesByXY.emplace(std::make_pair(tx, ty), std::move(t)).first; }
+        auto inside = [&](const geo::vt::Feature& f) {
+            for (const auto& poly : f.polygons) {
+                bool in = false;
+                for (size_t r = 0; r < poly.size(); r++) {
+                    bool ringIn = false;
+                    const auto& ring = poly[r];
+                    for (size_t a = 0, b = ring.size() - 1; a < ring.size(); b = a++)
+                        if ((ring[a].y > py) != (ring[b].y > py) && px < (double)(ring[b].x - ring[a].x) * (py - ring[a].y) / (double)(ring[b].y - ring[a].y) + ring[a].x) ringIn = !ringIn;
+                    in = r == 0 ? ringIn : (in && !ringIn);
+                }
+                if (in) return true;
+            }
+            return false;
+        };
+        const geo::vt::Layer* layer = it->second.find(wantBuilding ? "buildings" : "water");
+        if (!layer) return false;
+        for (const auto& f : layer->features)
+            if (f.type == 3 && (!wantBuilding || f.text("kind") == "building") && inside(f)) return true;
+        return false;
+    };
+    double bR = 0, bB = 0, wR = 0, wB = 0, oR = 0, oB = 0;
+    int nb = 0, nw = 0, no = 0;
+    for (int y = 3; y < H - 3; y += 3)
+        for (int x = 3; x < W - 3; x += 3) {
+            pl::DVec3 hit;
+            if (!pixelGround(cam, x, y, hit)) continue;
+            const pl::Geo g = pl::toGeo(hit);
+            const geo::LonLat p{ g.lon, g.lat };
+            if (p.lon < 16.3655 || p.lon > 16.3845 || p.lat < 48.2035 || p.lat > 48.2175) continue;          // inside the sample's 2 km patch, with its edge excluded
+            const Color c = GetImageColor(img, x * img.width / W, y * img.height / H);
+            if (lookup(p, true, false)) { bR += c.r; bB += c.b; nb++; }
+            else if (lookup(p, false, true)) { wR += c.r; wB += c.b; nw++; }
+            else { oR += c.r; oB += c.b; no++; }
+        }
+    const double building = (bR - bB) / std::max(nb, 1), water = (wB - wR) / std::max(nw, 1), other = (oR - oB) / std::max(no, 1), otherBlue = (oB - oR) / std::max(no, 1);
+    std::printf("[s4] Vienna draped at 1 500 m: %d building pixels (mean red - blue %.1f), %d water pixels (mean blue - red %.1f), %d other pixels (red - blue %.1f)\n", nb, building, nw, water, no, other);
+    CHECK(nb > 300 && nw > 40 && no > 300);
+    CHECK(building > 40);                                          // buildings are the warm colour (roads and land use are warm too, so only the park and water areas tell apart)
+    CHECK(water > otherBlue + 25);                                 // water is the blue one
+    // The enlarged crop: the same data from 250 m, over the cathedral quarter, looking down.
+    {
+        const pl::Camera close = pl::Camera::at({ 16.3735, 48.2086, v.o.terrain->height(16.3735, 48.2086, 1) + 280 }, 0, -90, 0, 40);
+        TileRig rig3(Color{ 0, 0, 0, 255 }, v.o, [close](int) { return close; }, true, [sun](int) { return sun; });
+        Image img3 = rig3.s.at(0, 2);
+        saveS4(img3, "vienna_draped_280m.png");
+        UnloadImage(img3);
+    }
+    // Without the vector raster the same pixels are plain ground.
+    tl::TileOptions plain = v.o;
+    plain.raster = nullptr;
+    TileRig rig2(Color{ 0, 0, 0, 255 }, plain, [cam](int) { return cam; }, true, [sun](int) { return sun; });
+    Image img2 = rig2.s.at(0, 2);
+    saveS4(img2, "vienna_terrain_only_1500m.png");
+    int changed = 0;
+    for (int y = 0; y < img.height; y++) for (int x = 0; x < img.width; x++) { const Color p = GetImageColor(img, x, y), q = GetImageColor(img2, x, y); changed += std::abs(p.r - q.r) + std::abs(p.g - q.g) + std::abs(p.b - q.b) > 50; }
+    std::printf("[s4] the same view without the vector layers: %d of %d pixels differ by more than 50 levels\n", changed, img.width * img.height);
+    CHECK(changed > img.width * img.height / 8);
+    UnloadImage(img); UnloadImage(img2);
+}
+
+static void dataScales() {
+    coastPictures();
+}
+static void dataRender() {
+    coastRender();
+    coastFade();
+    viennaDraped();
+}
+
 int main(int argc, char** argv) try {
     SetTraceLogLevel(LOG_WARNING);
     const bool only = argc > 1;                                   // a name picks one S2 check (for work in progress)
     const auto want = [&](const char* n) { return !only || std::string(argv[1]) == n; };
     if (!only) { geodesy(); frames(); relative(); }
     if (want("dem")) demChecks();
+    if (want("coast")) dataScales();
     if (want("select")) selectionChecks();
     if (failures) { std::printf("[planet] %d CPU check(s) failed\n", failures); return 1; }
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
@@ -1228,6 +1496,7 @@ int main(int argc, char** argv) try {
     if (want("close")) closeUp();
     if (want("cost")) cost();
     if (want("levels")) levelsAgree();
+    if (want("s4")) dataRender();
     CloseWindow();
     std::printf("[planet] %s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

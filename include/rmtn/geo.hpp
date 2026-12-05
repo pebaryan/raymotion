@@ -83,6 +83,43 @@ const Layer& lakes();
 const Layer& rivers();
 const Layer& cities();      // 243 populated places, largest first: name, country, iso_a2, pop, capital
 
+// ---- three scales (S4 of 0.16). Natural Earth 1:110m and 1:50m ship with the engine; 1:10m is fetched by
+// tools/fetch_geo.py into assets/data/geo/*-10m.geojson (gitignored) and used when it is there.
+enum class Detail { M110, M50, M10 };
+const char* name(Detail s);                      // "110m", "50m", "10m"
+bool available(Detail s);                        // the files exist (always true for 110m and 50m)
+// The layer at a scale: countries (242 at 50m: name, iso_a2, iso_a3, ... as at 110m), land, lakes, rivers, cities
+// (1 251 populated places at 50m). Loaded on first use; throws std::runtime_error naming the file when 10m is missing.
+const Layer& countries(Detail s);
+const Layer& land(Detail s);
+const Layer& lakes(Detail s);
+const Layer& rivers(Detail s);
+const Layer& cities(Detail s);
+
+// Which scale suits a map whose pixels cover `metresPerPixel` metres of ground, and how to blend two. The data is
+// drawn at its own scale below 6 km a pixel (110m up to there, then 50m, then 10m below 1.5 km a pixel); across a
+// band of a factor 2 round each limit (half an octave each way) the finer scale fades in over the coarser one. With
+// the 10m files absent, 50m stays down to the finest zoom (`allow10` = false does the same).
+struct DetailMix {
+    Detail coarse = Detail::M110, fine = Detail::M110;
+    double fineWeight = 0;                      // 0: only `coarse`; 1: only `fine`; both are the same scale when it is 0
+};
+DetailMix detailFor(double metresPerPixel, bool allow10 = true);
+
+// How much of each cell of a lon/lat grid `g`'s polygons cover (0..1, even-odd, anti-aliased 4 x vertically and exactly
+// across). `box` is the lon/lat window (west > east wraps the antimeridian); the grid is `width` x `height` cells, row 0
+// at the north. The blend of two coverages, `(1 - w) * a + w * b`, is how two scales cross-fade without a gap: a pixel
+// that is land in both stays land at every w.
+struct Coverage {
+    int width = 0, height = 0;
+    Bounds box;
+    std::vector<float> v;                       // width * height
+    float at(int x, int y) const { return v[(size_t)y * width + x]; }
+    // Bilinear between cell centres, clamped at the edges.
+    float sample(LonLat p) const;
+};
+Coverage coverage(const Geometry& g, const Bounds& box, int width, int height);
+
 // ---- on the sphere (radius 6371 km)
 constexpr double EARTH_RADIUS_KM = 6371.0;
 double distance(LonLat a, LonLat b);                  // great-circle distance, km

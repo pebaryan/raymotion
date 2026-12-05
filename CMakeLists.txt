@@ -141,6 +141,9 @@ add_library(rmtn_engine STATIC
   src/engine/icons.cpp
   src/engine/flags.cpp
   src/engine/geo.cpp
+  src/engine/geo_scale.cpp
+  src/engine/geo_mvt.cpp
+  src/engine/geo_archive.cpp
   src/engine/geomap.cpp
   src/engine/city.cpp
   src/engine/globe.cpp
@@ -340,6 +343,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   add_executable(raymotion_geo_tests tests/geo_tests.cpp)
   target_link_libraries(raymotion_geo_tests PRIVATE rmtn_engine)
   add_test(NAME geo COMMAND raymotion_geo_tests)
+
+  # S4 (0.16): vector tiles (MVT, PMTiles, MBTiles), the three Natural Earth scales and the Vienna sample. No window needed.
+  add_executable(raymotion_geodata_tests tests/geodata_tests.cpp)
+  target_link_libraries(raymotion_geodata_tests PRIVATE rmtn_engine)
+  add_test(NAME geodata COMMAND raymotion_geodata_tests)
+  set_tests_properties(geodata PROPERTIES TIMEOUT 300)
   add_executable(raymotion_city_tests tests/city_tests.cpp)
   target_link_libraries(raymotion_city_tests PRIVATE rmtn_engine)
   add_test(NAME city COMMAND raymotion_city_tests)

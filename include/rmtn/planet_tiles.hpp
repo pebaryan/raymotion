@@ -24,6 +24,8 @@
 #include <memory>
 #include <string>
 #include <vector>
+#include <functional>
+#include "geo_vt.hpp"
 #include "planet.hpp"
 
 namespace rmtn {
@@ -92,8 +94,16 @@ struct RasterSource {
 };
 using RasterPtr = std::shared_ptr<const RasterSource>;
 // A folder of Web Mercator PNG (or JPG) tiles `folder/z/x/y.png`. Coarser zooms fill in where a finer tile is
-// missing. MBTiles and PMTiles rasters come with the S4 reader.
+// missing.
 RasterPtr rasterXyz(const std::string& folder);
+// Picture tiles (PNG or JPEG) in a PMTiles or MBTiles file (by extension), with the same fall back and the same alpha as
+// rasterXyz. Throws std::runtime_error if the file holds vector tiles, or WebP or AVIF pictures.
+RasterPtr rasterArchive(const std::string& path);
+// Vector tiles (OpenStreetMap in the Protomaps or OpenMapTiles schema, in a PMTiles or MBTiles file) drawn flat as
+// imagery: water, parks, land use, rail, roads and buildings in `style`'s colours over transparent, so the terrain's
+// own colour shows where nothing is mapped. It is the ground-draped debug picture of the data (S5 builds the 3D city
+// from the same tiles). Data zoomed past the archive's finest zoom is drawn larger, not blurred.
+RasterPtr rasterVector(const std::string& path, const geo::vt::Style& style = {});
 
 // ---------------------------------------------------------------- the cube sphere
 
@@ -109,6 +119,14 @@ DVec3 faceDirection(int face, double a, double b);
 // The direction at the fraction (fx, fy) of tile `id` (0..1 each, beyond them continues over the neighbour).
 DVec3 tileDirection(const TileId& id, double fx, double fy);
 
+// Where a tile's coast (the edge of land and sea) comes from.
+//   Global: the 4096 x 2048 land map the atmosphere paints (Natural Earth 110m, blurred over about ten kilometres): the S3 look.
+//   Auto:   Natural Earth rasterised into each tile's own picture at the scale `geo::scaleFor` picks for the tile's ground
+//           resolution (110m, then 50m, then 10m when fetched), the two cross-faded over a factor of two in resolution.
+//           Tiles coarser than 9 km a pixel keep the global map.
+//   M110, M50, M10: that scale on every tile finer than 9 km a pixel (10m falls back to 50m when the files are absent).
+enum class CoastScale { Global, Auto, M110, M50, M10 };
+
 struct TileOptions {
     std::shared_ptr<const Terrain> terrain;    // null: Terrain with the defaults
     RasterPtr raster;                          // optional imagery; where it covers, it replaces the procedural colour
@@ -117,6 +135,7 @@ struct TileOptions {
     int viewportHeight = 1080;                 // the height in pixels the error is measured against
     double aspect = 16.0 / 9.0;                // for dropping tiles out of view
     bool earth = true;                         // the earth material when Scene::atmosphere is on; else flat vertex colours
+    CoastScale coast = CoastScale::Auto;       // where the coast comes from (above)
     g3d::Material material;                    // multiplied with the colours
     // For tests: switch a safeguard off to show what it prevents.
     bool skirts = true;
@@ -149,6 +168,9 @@ struct TileMesh {
 };
 // Builds tile `id` (for the tests; the layer caches these). Heights from options.terrain.
 TileMesh buildTile(const TileId& id, const TileOptions& options);
+// The land share of tile `id`'s 256 x 256 texels (0..255, row by row, texel k at k / 255 of the tile's width) as the coast
+// of `options.coast` draws it; empty when the tile keeps the global land map (Global, or a tile coarser than 9 km a pixel).
+std::vector<unsigned char> coastPicture(const TileId& id, const TileOptions& options);
 
 // ---------------------------------------------------------------- the layer
 

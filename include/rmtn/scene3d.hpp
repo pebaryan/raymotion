@@ -233,7 +233,8 @@ struct Material {
     bool earth = false;
     // With `earth`: 0 the planet's global maps only (the polar ground); 1 a tile of planet::tiles (heights, biome by
     // height and slope, snow, fine detail, the mesh's own normals); 2 a tile that also carries a picture of the
-    // ground in `dynamicMap` (alpha: where it covers), read with the grid indices in the vertex colour's red and green.
+    // ground in `dynamicMap` (alpha: where it covers), read with the grid indices in the vertex colour's red and green;
+    // 3 a tile whose `dynamicMap` holds the land share of the coast in its alpha (Natural Earth, planet::tiles::CoastScale).
     int earthTile = 0;
 };
 

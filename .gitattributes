@@ -5,3 +5,5 @@
 *.lib binary
 *.dll binary
 *.exe binary
+*.pmtiles binary
+*.mbtiles binary

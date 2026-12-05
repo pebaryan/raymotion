@@ -1381,11 +1381,21 @@ void tileSurface(inout vec4 base, vec4 m, vec3 e, float foot) {
     // The coast: the global map's sea share is a blur ten kilometres wide; close up, take its half level with some wobble.
     float wob = (tileNoise3(earthUp * (earthRadius / 3000.0), 5u) - 0.5) * 0.30 + (tileNoise3(earthUp * (earthRadius / 400.0), 6u) - 0.5) * 0.16;
     float w = clamp(foot / 4900.0, 0.02, 0.5);
-    float sea = mix(smoothstep(0.5 - w, 0.5 + w, m.a + wob * (1.0 - smoothstep(1500.0, 9000.0, foot))), m.a, far01);
+    float coastSea = m.a;                                          // the sea share the coast follows: the global map, or (mode 3) the tile's own picture of Natural Earth
+    if (earthTile == 3) {
+        vec2 cuv = (vec2(0.5) + fragColor.rg * (255.0 / 224.0) * 255.0) / 256.0;
+        coastSea = 1.0 - textureGrad(texture0, cuv, dFdx(cuv), dFdy(cuv)).a;
+    }
+    float sea = mix(smoothstep(0.5 - w, 0.5 + w, coastSea + wob * (1.0 - smoothstep(1500.0, 9000.0, foot))), coastSea, far01);
     vec3 seaEst = vec3(0.055, 0.18, 0.345), landEst = vec3(0.36, 0.44, 0.23);
     float a = min(m.a, 0.75), b = min(1.0 - m.a, 0.75);
     vec3 landC = mix(clamp((m.rgb - seaEst * a) / (1.0 - a), 0.0, 1.0), m.rgb, far01);
     vec3 seaC = mix(clamp((m.rgb - landEst * b) / (1.0 - b), 0.0, 1.0), m.rgb, far01);
+    if (earthTile == 3) {                                          // land the global map has as sea (a small island), or the reverse: the colour of the kind
+        landC = mix(landEst, landC, smoothstep(0.1, 0.45, 1.0 - m.a));
+        seaC = mix(seaEst, seaC, smoothstep(0.1, 0.45, m.a));
+    }
+)" R"(
     // Noise: bigger octaves by direction, the small ones by tile coordinate.
     float n1 = tileNoise3(earthUp * (earthRadius / 60000.0), 11u), n2 = tileNoise3(earthUp * (earthRadius / 8000.0), 12u);
     float n3 = tileNoise3(earthUp * (earthRadius / 1000.0), 13u), n4 = tileNoise3(earthUp * (earthRadius / 250.0), 14u);
@@ -1421,6 +1431,7 @@ void tileSurface(inout vec4 base, vec4 m, vec3 e, float foot) {
         detailGain *= 1.0 - 0.7 * cover;
     }
     base.rgb = rgb;
+    base.a = 1.0;                                                    // the picture's alpha is its coverage, not the ground's opacity
     earthSea = sea;
     // The normal: the mesh's, with the fine octaves as a bump (finer ones fade with the pixel size), the sphere's on the sea.
     float bump = (n5 - 0.5) * 0.5 * f5 + (n6 - 0.5) * 0.12 * f6 + (n7 - 0.5) * 0.025 * f7 + (n8 - 0.5) * 0.006 * f8;
@@ -1943,7 +1954,7 @@ struct Gpu {
     AirGpu air;
     AtmoGpu atmo;
     int earthOn = -1;                    // the lit program's earthOn: whether this material is the planet's surface
-    int earthTile = -1;                  // and its earthTile: 0 the global maps, 1 and 2 a planet::tiles tile
+    int earthTile = -1;                  // and its earthTile: 0 the global maps, 1, 2 and 3 a planet::tiles tile
     CloudLitLocs cll;
     Shader lit{}, depth{}, dof{}, gbuf{}, line{}, particle{}, sky{}, bolt{}, rainbow{};
     LitLocs L{};
@@ -2996,7 +3007,7 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.wetMat, &weathers, SHADER_UNIFORM_INT);
     const int earth = m.earth && gpu.atmo.earthActive ? 1 : 0;
     SetShaderValue(sh, gpu.earthOn, &earth, SHADER_UNIFORM_INT);
-    const int tileMode = earth ? std::clamp(m.earthTile, 0, 2) : 0;
+    const int tileMode = earth ? std::clamp(m.earthTile, 0, 3) : 0;
     SetShaderValue(sh, gpu.earthTile, &tileMode, SHADER_UNIFORM_INT);
     const float translucency = std::max(m.translucency, 0.f), normalScale = m.normalScale;
     const Vector3 tc = linear(m.translucencyColor);

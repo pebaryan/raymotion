@@ -49,6 +49,7 @@
 #include "icons.hpp"
 #include "flags.hpp"
 #include "geo.hpp"
+#include "geo_vt.hpp"
 #include "geomap.hpp"
 #include "city.hpp"
 #include "devices.hpp"
