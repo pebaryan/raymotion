@@ -91,6 +91,8 @@ struct DynamicTexture {
     int width = 512, height = 512, supersample = 2;
     bool repeat = false;        // `draw` canvases clamp at the edge unless set (a tile, e.g. a facade)
     bool crisp = false;         // hard texels when magnified (mips when small), clamped at the edges: pixel art, atlases
+    unsigned version = 0;       // `make` textures: change it to have `make` called again before the next draw, whatever `every` says
+                                // (a texture that stands for something that changes rarely: make() may return an empty image to keep the last)
     bool mipmaps = false;       // `draw` canvases: mip chain and 16x anisotropic filtering (print that stays sharp at a slant and far away)
 };
 using DynamicTexturePtr = std::shared_ptr<DynamicTexture>;
@@ -229,6 +231,10 @@ struct Material {
     // colour, the sea's shine, the night lights and the cloud shadows per pixel from the planet's maps and the
     // sphere's true normal, instead of the mesh's vertex colours. Off elsewhere.
     bool earth = false;
+    // With `earth`: 0 the planet's global maps only (the polar ground); 1 a tile of planet::tiles (heights, biome by
+    // height and slope, snow, fine detail, the mesh's own normals); 2 a tile that also carries a picture of the
+    // ground in `dynamicMap` (alpha: where it covers), read with the grid indices in the vertex colour's red and green.
+    int earthTile = 0;
 };
 
 // ------------------------------------------------------------------ instancing

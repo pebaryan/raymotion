@@ -398,6 +398,8 @@ void World::frame(int t, g3d::Scene& scene, g3d::Camera& cam) {
         reach = std::max(reach, length(toEcef(p.geo, shape) - c.position) + a.bound);
     }
 
+    for (const Hook& h : hooks_) reach = std::max(reach, h(t, scene, v, c));
+
     const Planes pl = planes(c, nearest, reach);
     cam.position = v.point(c.position);                 // the origin, unless cameraRelative is off
     const Vector3 look = v.direction(c.forward);

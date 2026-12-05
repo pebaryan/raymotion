@@ -30,6 +30,7 @@
 #include "rmtn/textfx.hpp"
 #include "rmtn/scene3d.hpp"
 #include "rmtn/planet.hpp"
+#include "rmtn/planet_tiles.hpp"
 #include "rmtn/render3d.hpp"
 #include "rmtn/render.hpp"
 #include "rmtn/city.hpp"
@@ -1762,6 +1763,16 @@ lon,lat}
     void planetSea(double glint,double windMetresPerSecond){planetFinite(glint+windMetresPerSecond,"planetSea");if(glint<0||glint>20||windMetresPerSecond>60)throw std::runtime_error("planetSea needs a glint of 0..20 and a wind of at most 60 m/s (negative: the weather's)");planetOf();value->atmosphere.glint=(float)glint;value->atmosphere.seaWind=(float)windMetresPerSecond;}
     void planetClouds(double far,double cover,int seed,double heightMetres,double fadeFrom,double fadeTo){planetFinite(far+cover+heightMetres+fadeFrom+fadeTo,"planetClouds");if(far<0||far>2||cover<0||cover>1||heightMetres<100||heightMetres>20000||fadeTo<0||fadeFrom<fadeTo)throw std::runtime_error("planetClouds needs far 0..2, cover 0..1, a height of 100..20000 m and fadeFrom >= fadeTo >= 0");planetOf();auto& a=value->atmosphere;a.farClouds=(float)far;a.cloudCover=(float)cover;a.cloudSeed=(unsigned)seed;a.cloudHeight=(float)heightMetres;a.farCloudsFrom=(float)fadeFrom;a.farCloudsTo=(float)fadeTo;}
     void planetCloudLayer(bool on,double cover,double base,double top,bool shadows){planetFinite(cover+base+top,"planetCloudLayer");if(cover<0||cover>1||base<50||top<=base||top>20000)throw std::runtime_error("planetCloudLayer needs cover 0..1 and 50 <= base < top <= 20000 metres");planetOf();auto& c=value->clouds;c.enabled=on;c.cover=(float)cover;c.base=(float)base;c.top=(float)top;c.shadows=shadows;}
+    // The surface of the planet (docs/planet.md, "S3"): a cube-sphere tile layer. Stage planetTerrain / planetDem / planetDemAscii / planetRaster first, then planetTiles once.
+    planet::tiles::TerrainOptions tileTerrain;std::vector<std::string> tileDemKeys;planet::tiles::RasterPtr tileRaster;std::shared_ptr<planet::tiles::Layer> tileLayer;
+    static void planetPath(const std::string& p,bool folder,const char* what){if(p.empty()||p.size()>1024)throw std::runtime_error(std::string(what)+" needs a path of up to 1024 characters");std::error_code ec;if(folder?!std::filesystem::is_directory(p,ec):!std::filesystem::is_regular_file(p,ec))throw std::runtime_error(std::string(what)+": "+(folder?"folder":"file")+" not found: "+p);}
+    void planetNoTilesYet(const char* what){if(tileLayer)throw std::runtime_error(std::string(what)+" must come before planetTiles");}
+    void planetTerrain(double heightScale,bool procedural,int seed){planetFinite(heightScale,"planetTerrain");if(heightScale<0||heightScale>20)throw std::runtime_error("planetTerrain needs a height scale of 0..20");planetNoTilesYet("planetTerrain");tileTerrain.heightScale=heightScale;tileTerrain.procedural=procedural;tileTerrain.seed=(unsigned)seed;}
+    void planetDem(const std::string& folder,const std::string& encoding){planetNoTilesYet("planetDem");planetPath(folder,true,"planetDem");planet::tiles::DemEncoding e;if(encoding=="terrarium")e=planet::tiles::DemEncoding::Terrarium;else if(encoding=="mapbox")e=planet::tiles::DemEncoding::MapboxRgb;else throw std::runtime_error("planetDem encoding must be \"terrarium\" or \"mapbox\"");if(tileTerrain.dem.size()>=16)throw std::runtime_error("planetDem takes at most 16 sources");tileTerrain.dem.push_back(planet::tiles::demXyz(folder,e));}
+    void planetDemAscii(const std::string& path){planetNoTilesYet("planetDemAscii");planetPath(path,false,"planetDemAscii");if(tileTerrain.dem.size()>=16)throw std::runtime_error("planetDemAscii takes at most 16 sources");try{tileTerrain.dem.push_back(planet::tiles::demAscii(path));}catch(const std::invalid_argument& e){throw std::runtime_error(e.what());}}
+    void planetRaster(const std::string& folder){planetNoTilesYet("planetRaster");planetPath(folder,true,"planetRaster");tileRaster=planet::tiles::rasterXyz(folder);}
+    void planetTiles(double pixelError,int maxLevel){planetFinite(pixelError,"planetTiles");if(pixelError<0.5||pixelError>64||maxLevel<1||maxLevel>20)throw std::runtime_error("planetTiles needs a pixel error of 0.5..64 and a deepest level of 1..20");if(tileLayer)throw std::runtime_error("planetTiles was already called for this scene");planet::tiles::TileOptions o;o.terrain=std::make_shared<planet::tiles::Terrain>(tileTerrain);o.raster=tileRaster;o.pixelError=pixelError;o.maxLevel=maxLevel;o.viewportHeight=1080;auto& w=planetOf();tileLayer=planet::tiles::addTiles(w,*value,o);}
+    double planetHeight(double lon,double lat){planetPlace3(lon,lat,0,"planetHeight");return planet::tiles::Terrain(tileTerrain).height(lon,lat,10);}
     void cameraPlanes(float nearPlane,float farPlane){
 if(!std::isfinite(nearPlane)||!std::isfinite(farPlane)||nearPlane<=0||farPlane<=nearPlane)throw std::runtime_error("camera clipping planes need 0 < near < far"); value->camera.nearPlane=nearPlane; value->camera.farPlane=farPlane; }
     void orthographic(float height){
@@ -7509,6 +7520,12 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("Scene3D","void planetSea(double glint = 1, double windMetresPerSecond = -1)",asMETHOD(ScriptScene3D,planetSea),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","void planetClouds(double far = 1, double cover = 0.5, int seed = 1, double heightMetres = 2000, double fadeFrom = 150000, double fadeTo = 60000)",asMETHOD(ScriptScene3D,planetClouds),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","void planetCloudLayer(bool on, double cover = 0.5, double base = 1500, double top = 3200, bool shadows = true)",asMETHOD(ScriptScene3D,planetCloudLayer),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetTerrain(double heightScale = 1, bool procedural = true, int seed = 1)",asMETHOD(ScriptScene3D,planetTerrain),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetDem(const string &in folder, const string &in encoding = \"terrarium\")",asMETHOD(ScriptScene3D,planetDem),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetDemAscii(const string &in path)",asMETHOD(ScriptScene3D,planetDemAscii),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetRaster(const string &in folder)",asMETHOD(ScriptScene3D,planetRaster),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetTiles(double pixelError = 3, int maxLevel = 17)",asMETHOD(ScriptScene3D,planetTiles),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","double planetHeight(double lon, double lat)",asMETHOD(ScriptScene3D,planetHeight),asCALL_THISCALL));
         check(e->RegisterObjectType("PopupCard",0,asOBJ_REF));
         check(e->RegisterObjectBehaviour("PopupCard",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptPopupCard,addRef),asCALL_THISCALL));
         check(e->RegisterObjectBehaviour("PopupCard",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptPopupCard,release),asCALL_THISCALL));

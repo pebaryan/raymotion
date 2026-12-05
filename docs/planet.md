@@ -256,9 +256,116 @@ orange-brown a little darker and muddier than a photograph's pink undersides.
 | clouds with log depth: box under the cloud / box above it | pure red (255,14,19) / hidden (86,90,98, the cloud's own) | red, not green | depth read as an ordinary one (`compare = 4`): the far box shows (26,249,49) |
 
 The descent check skips the frames inside the cloud layer (1.2 to 4.2 km), where the camera flies into real cloud. Stills go to `out/planet/` when the tests run.
+## S3: the surface (`planet::tiles`)
+
+`planet::tiles::addTiles(world, scene, options)` replaces the polar ground mesh with a quadtree of tiles over the
+sphere. It works from orbit down to a street, with terrain heights and, if you give it some, your own imagery.
+`planetGround` still works and is cheaper when you want a smooth globe.
+
+### Model
+
+- **Cube sphere.** Six faces (+X, -X, +Y, -Y, +Z, -Z), each split as a quadtree with the equal-angle mapping.
+  Tile `(face, level, x, y)` is a 32 x 32 grid of quads. Level 17 is a tile 76 m wide, its grid 2.4 m.
+- **One origin per tile.** Each tile has a double-precision ECEF origin (the centre of its bounding sphere) and float
+  vertices relative to it, so a vertex is good to a few millimetres at any level. A frame places the tile objects
+  with `View::point(origin)`, as S1 does for anchors.
+- **Selection is a pure function of the camera.** A tile splits while `err * K / d > pixelError`, where
+  `K = viewportHeight / (2 tan(fov / 2))`, `d` is the distance to the tile's bounding sphere, and `err` is the
+  tile's sag below the sphere plus a term for the relief inside it (from a 9 x 9 sample of the tile's heights:
+  a quarter of a grid segment, or half the height range if that is less). `d` is made monotone down the tree (a child is never
+  treated as closer than its parent), so a tile that splits never merges back at the same camera. Tiles behind the
+  camera, outside the view cone and past the horizon are dropped. `select(camera, options)` returns the list; the
+  same camera always gives the same list.
+- **Geomorphing.** Every vertex carries its position and normal in this tile and in its parent's coarser grid. The
+  vertex shader blends them with `morph = smoothstep(D_self, D_parent, d)`, where `D = err * K / pixelError` is the
+  distance at which that tile would split. The tile is at its parent's shape at the moment the parent hands over,
+  and at its own shape once it is `D_self` from the camera, so a split does not pop.
+- **Skirts.** Each tile has a vertical skirt on every edge, shifted down along the radius by twice the largest
+  height mismatch measured between this tile's edge and the coarser grids it meets (strides of 4 and 8), plus 0.2 % of the tile size.
+  This hides the T-junction cracks between tiles of different levels, with no stitching of index buffers.
+- **Mesh slots.** A `Geometry` is never freed until shutdown, so the layer keeps a global pool of slots with
+  fixed topology and rewrites the vertex data of a slot when a tile is built into it. A slot also owns a
+  256 x 256 picture (`DynamicTexture`, uploaded once per tile through its new `version` field).
+- **Far plane.** The layer tells the world the highest ground (`maxHeight`, default 9 000 m), so the far plane
+  clears mountains over the horizon.
+
+### Imagery
+
+- **Default: procedural.** With atmosphere on, tiles use the S2 earth material (land mask, coasts, sea, clouds,
+  lights) in a tile mode (`Material::earthTile`). It adds: biome colours by latitude and height (grass, scrub,
+  rock, desert), grey-brown rock on steep slopes and above the treeline, white snow above a latitude-dependent snowline (3.0 km at 47 N) that slides off faces steeper than about 40 degrees; the snow edge widens with the pixel size, and the rock and olive scrub bands by height fade out beyond about 12 to 50 km so a coarse mesh does not show its facets as dark rims. Seen from under 40 km, the colour thresholds move out six times, so the far ground keeps its colour and relief, a bumped
+  normal from derivatives, a sharper coast with a wobble, and fine detail whose octaves fade out by the pixel's
+  footprint (full detail below 1.5 km per pixel, gone above 6 km, the biome fades between 6 and 30 km, and the
+  global map is untouched beyond 5 to 20 km per pixel, so the orbit view equals S2). The large octaves are
+  direction-based; the small ones use the tile's own metre coordinates, so they are periodic and do not swim.
+- **Your own raster.** `rasterXyz("folder")` reads `folder/z/x/y.png` (or `.jpg`) Web Mercator tiles. It samples a
+  256 x 256 picture per tile, with alpha as coverage (the procedural colour shows where the raster has none).
+  MBTiles and PMTiles rasters are not read here; they come with S4's reader.
+- With atmosphere off, tiles use flat vertex colours from the same colour function.
+
+### Terrain
+
+`Terrain(TerrainOptions)` gives metres above the sphere at `(lon, lat, resolution)`:
+the first DEM source that covers the place, else the procedural relief, times `heightScale`, then the sea clamp.
+
+- `demXyz(folder, DemEncoding::Terrarium | MapboxRgb)`: `folder/z/x/y.png`, Web Mercator, 256 or 512 pixels.
+  Terrarium: `R * 256 + G + B / 256 - 32768`. Mapbox-RGB: `-10000 + (R * 65536 + G * 256 + B) * 0.1`.
+  The zoom follows the wanted resolution; a missing tile falls back to a coarser zoom, then to "not covered".
+  Heights are bilinear between pixel centres. Caches are LRU and shared between layers.
+- `demAscii("grid.asc")`: an ESRI ASCII grid in degrees (`ncols`, `nrows`, `xllcorner` or `xllcenter`, `yllcorner` or
+  `yllcenter`, `cellsize`, `NODATA_value`), bilinear between cell centres. A NODATA cell is "not covered".
+- Procedural fallback: relief over the land mask. Mountain ranges come from a ridged multifractal (each octave is a crease pattern, weighted by the one before, so high ground carries the detail and valley floors stay smooth), from 40 km down to 10 m wavelengths, inside a low-frequency mask that leaves plains as plains. In the ranges the valleys sit at a few hundred metres and the peaks reach 3 to 4.5 km, with a soft foot so a range rises from the plain over tens of kilometres. Measured over the 3 x 2 degree box 24 to 27 E, 46 to 48 N, 15.1 % of the land (9 095 of 60 300 samples at 0.01 degree) lies above the snowline; median height 1 378 m, 95th percentile 3 786 m. It is deterministic and pure.
+  The height does not depend on the resolution asked for, except for tiles whose grid spacing is over 60 km (orbit), which drop the octaves below 2.5 spacings so a single vertex cannot spike (tiles of different levels have to agree where they meet; an earlier version cut octaves by resolution and left walls of hundreds of metres at level changes). It is an illustration, not a survey.
+- No download code. You give folders and files you already have.
+
+### Script keys
+
+On `Scene3D`: `planetTerrain(heightScale = 1, procedural = true, seed = 1)`, `planetDem(folder, encoding =
+"terrarium")` (or `"mapbox"`), `planetDemAscii(path)`, `planetRaster(folder)`, then `planetTiles(pixelError = 3,
+maxLevel = 17)`, which adds the layer (once per scene). The first four stage options and must come before
+`planetTiles`; a missing folder or file is an error that names the path. `planetHeight(lon, lat)` returns the
+terrain height there in metres, for placing a camera above ground: `planetCamera` takes metres above the sphere,
+so a camera at 2 m over Vienna is under the hill. See `examples/scripts/planet_terrain.as`.
+
+### Per-frame cost (1080p, 4x supersampled 480 x 270 test frames, dev GPU)
+
+Tile selection and morph values are cheap (a quadtree walk of a few hundred nodes). Building a tile costs about
+1 to 2 ms of CPU (mesh, parent grid, normals, 256 x 256 colour picture) and is paid once per tile, then it sits in a cache of up
+to 1 800 tiles. A camera that moves builds a few tiles per frame; the first frame of a view builds them all.
+
+| camera | tiles drawn | built on the first frame | first frame | later frames |
+|---|---|---|---|---|
+| orbit, 12 000 km | 6 | 6 | 1 071 ms (includes shader compile and GL start-up) | 5.2 ms |
+| 10 km up | 69 | 69 | 95 ms | 6.2 ms |
+| 2 m up | 298 | 249 | 320 ms | 8.9 ms |
+
+The times include rendering and read-back at 1920 x 1080 through `frameOf(..., 4)`. They are one machine's numbers.
+
+### S3 tests (`raymotion_planet_tests`, about 14 s)
+
+| check | measured | bound | with the feature broken |
+|---|---|---|---|
+| Terrarium DEM, zoom 8: 195 points at pixel centres vs the formula | worst 0.0039 m | 0.02 m | read one pixel off: 43 m; decoded as Mapbox: 905 752 m |
+| the same, between pixel centres (bilinear) | 0.117 m | 0.15 m | |
+| Mapbox-RGB DEM, zoom 7, pixel centres | 0.049 m | 0.06 m | |
+| ASCII grid, 100 cell centres; NODATA cell and outside covered | 0.0049 m; 0, 0 | 0.02 m | one cell off: 58.8 m |
+| a level 12 tile's 81 vertices vs the formula | worst 0.164 m | 0.5 m | DEM read one pixel off: 41.6 m |
+| selection from 2 km: same camera twice, with two other cameras between | identical; 399 tiles, levels 1 to 16 | identical | |
+| background-coloured pixels in a ground-filled frame, heights 1 000 km to 100 m (7 heights), pixel error 3 | 0 in every frame | 0 | |
+| the same at pixel error 12 (coarser tiles, more level changes) | 0 | 0 | skirts off: 285 pixels (103 at 10 km, 72 at 100 km, 74 at 3 km) |
+| slow descent 9 km to 6 km, 40 frames: pixels changing by more than 14 levels of luma between frames | worst 0.140 %, mean 0.080 % | worst < 0.3 % | geomorph off: worst 0.371 %, mean 0.243 % (must be > 2x and > 2.5x) |
+| Earth from 12 000 km, tiles against the polar ground | mean difference 0.19 of 765; 6 pixels differ by more than 60; disc 60 175 against 60 175 px | 6; 600; 2 % | |
+| procedural height at 10, 160 and 2560 m resolution against 4x coarser, 780 points | worst 0.000 m | 0.01 m | octaves cut by resolution: 2940 m (must be > 100 m) |
+| ground detail, luma spread over the lower third at 10 km / at 2 m | tiles 5.81 / 2.44, polar ground 0.56 / 0.23 | > 1.5 and > 3x the polar ground (the fine-detail amplitude was halved in round 2) | |
+
+The crack frames are rendered on a magenta background, pitched down just far enough that every ray meets the ground.
+The stills go to `out/s3/`. The pop check is a bound on how much of the frame changes, and a descent changes the
+image anyway, so its numbers are small but not zero.
+
 ## Limits and what comes next
 
-- The ground is a sphere and one polar mesh (S3: tiles, terrain, imagery, cracks, skirts).
+- The ground is a sphere and one polar mesh unless the scene calls `planetTiles` (S3, above).
+  The limits of the tiles are under "S3 limits" below.
 - The atmosphere is single scattering, fitted to the noon preset (see the S2 limits). Sunset volumetric clouds
   are a muddy orange-brown rather than pink-lit undersides; to revisit with the flight look (S7).
 - Log depth: the atmosphere and clouds decode it (S2); depth of field, ink, fog, water refraction and particles
@@ -267,3 +374,24 @@ The descent check skips the frames inside the cloud layer (1.2 to 4.2 km), where
   render frame. Anything that needs a world position over a large area (a flight path) takes `View::local`.
 - Floats still bound the **extent of one object**: an anchor's children should be a few kilometres at most
   (a vertex 6 000 km from the anchor is good to 0.5 m). Big surfaces carry their own origin, as the ground does.
+
+### S3 limits
+
+- Imagery: procedural, or XYZ PNG/JPG raster folders. MBTiles and PMTiles rasters wait for S4's reader.
+- The procedural large-scale noise is direction-based but the fine noise is per tile and per cube face, so the fine
+  detail is discontinuous across the twelve cube-face edges (it is not visible at street scale, but a close crop
+  at a face edge shows the change).
+- The coast unmix (estimating land and sea colours to sharpen the shoreline) is approximate near the poles.
+- Procedural heights are illustrative: ridged ranges with rounded crests, no rivers cutting valleys, no true cliffs.
+  Use a DEM for real mountains. Heights in a range region run from about 0.3 to 4 km, 0 to 0.5 km on plains.
+- A DEM's own edge is a cliff down to the procedural ground unless the DEM tapers to the same height.
+- Sea is flat (`clampSea`): negative heights are 0.
+- From high up (about 80 km) the outline where a range meets the plain follows the coarse tile grid, so the
+  mountain patches have polygonal edges (soft, not dark rims); to revisit with the flight (S7).
+- The cost figures above were measured before the round 4 terrain shaping; the round 4 run measured 5.3 ms a frame
+  at orbit, 69 tiles at 10 km and 297 tiles and 10.3 ms a frame at 2 m.
+- Tile builds are on the render thread: a fast camera move over new ground pays 1 to 2 ms per new tile in that frame,
+  and the first frame of a view pays for all of them (50 to 80 ms).
+- `planetCamera` takes metres above the sphere, not above the ground: use `planetHeight` for a camera or a
+  `planetPlace` anchor near the ground, or it ends up under the hill.
+- No water bodies, roads or buildings from the tiles (the tile layer is ground only; S4 reads vector data).

@@ -1331,6 +1331,103 @@ vec3 hatch(vec3 albedo, vec3 n) {
 )" R"(
 // The planet's surface at fragPos: sets the exact sphere normal, the sea mask, the night lights and the clouds' shadow.
 vec3 earthUp = vec3(0.0, 1.0, 0.0); float earthSea = 0.0; float earthShade = 1.0; vec3 earthEmit = vec3(0.0); float earthMu = 1.0;
+// The planet's tiles (planet::tiles, Material::earthTile): fine detail, biome by height and slope, snow, a sharper
+// coast, the user's picture where there is one. The large noise octaves come from the point's direction (no seams, no
+// repeat), the small ones from the tile's own metre coordinates (periodic over 65 km, exact to millimetres).
+uniform int earthTile;
+vec3 earthN = vec3(0.0, 1.0, 0.0);
+uint tileHash(uvec3 c) { uint h = c.x * 374761393u + c.y * 668265263u + c.z * 2147483647u + 144665u; h = (h ^ (h >> 13u)) * 1274126177u; return h ^ (h >> 16u); }
+float tileRand(uvec3 c) { return float(tileHash(c) & 16777215u) * (1.0 / 16777215.0); }
+float tileNoise2(vec2 p, float cell, uint salt) {
+    vec2 q = p / cell, fl = floor(q), f = q - fl;
+    float period = 65536.0 / cell;
+    uint msk = uint(period) - 1u;
+    uvec2 a = uvec2(mod(fl, vec2(period))) & uvec2(msk), b = (a + 1u) & uvec2(msk);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float x0 = mix(tileRand(uvec3(a.x, a.y, salt)), tileRand(uvec3(b.x, a.y, salt)), f.x);
+    float x1 = mix(tileRand(uvec3(a.x, b.y, salt)), tileRand(uvec3(b.x, b.y, salt)), f.x);
+    return mix(x0, x1, f.y);
+}
+float tileNoise3(vec3 p, uint salt) {
+    vec3 fl = floor(p), f = p - fl;
+    uvec3 a = uvec3(ivec3(fl) + 4194304);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float z0 = mix(mix(tileRand(a + uvec3(0u, 0u, salt)), tileRand(a + uvec3(1u, 0u, salt)), f.x), mix(tileRand(a + uvec3(0u, 1u, salt)), tileRand(a + uvec3(1u, 1u, salt)), f.x), f.y);
+    uvec3 a1 = a + uvec3(0u, 0u, 1u);
+    float z1 = mix(mix(tileRand(a1 + uvec3(0u, 0u, salt)), tileRand(a1 + uvec3(1u, 0u, salt)), f.x), mix(tileRand(a1 + uvec3(0u, 1u, salt)), tileRand(a1 + uvec3(1u, 1u, salt)), f.x), f.y);
+    return mix(z0, z1, f.z);
+}
+float tileVis(float cell, float foot) { return smoothstep(1.0, 3.0, cell / max(foot, 1e-4)); }   // an octave finer than a few pixels is dropped
+vec3 bumpNormal(vec3 n, vec3 p, float height) {                    // Mikkelsen's bump from the screen derivatives of a height (metres)
+    vec3 dpx = dFdx(p), dpy = dFdy(p);
+    float dhx = dFdx(height), dhy = dFdy(height);
+    vec3 r1 = cross(dpy, n), r2 = cross(n, dpx);
+    float det = dot(dpx, r1);
+    vec3 grad = sign(det) * (dhx * r1 + dhy * r2);
+    return normalize(abs(det) * n - grad);
+}
+)" R"(
+// `m`: the global map at the point (rgb, sea share in a); `e`: the point's ECEF direction (z north); `up`: the sphere's normal.
+void tileSurface(inout vec4 base, vec4 m, vec3 e, float foot) {
+    float lowAlt = 1.0 - smoothstep(40000.0, 400000.0, length(viewPos - earthCentre) - earthRadius);   // a camera under 40 km looks at ground, not at a globe
+    float footC = foot / mix(1.0, 6.0, lowAlt);                    // so the colour thresholds below move out: far ground keeps its colour and relief
+    float far01 = smoothstep(5000.0, 20000.0, footC);            // 1: the global map as it is (orbit)
+    float detailGain = 1.0 - smoothstep(1500.0, 6000.0, foot);
+    float biomeGain = 1.0 - smoothstep(6000.0, 30000.0, footC);
+    float hgt = length(fragPos - earthCentre) - earthRadius;
+    vec3 meshN = normalize(fragNormal);
+    float slope = 1.0 - clamp(dot(meshN, earthUp), 0.0, 1.0);        // 0 flat, 1 vertical
+    vec2 tp = fragTexCoord;
+    // The coast: the global map's sea share is a blur ten kilometres wide; close up, take its half level with some wobble.
+    float wob = (tileNoise3(earthUp * (earthRadius / 3000.0), 5u) - 0.5) * 0.30 + (tileNoise3(earthUp * (earthRadius / 400.0), 6u) - 0.5) * 0.16;
+    float w = clamp(foot / 4900.0, 0.02, 0.5);
+    float sea = mix(smoothstep(0.5 - w, 0.5 + w, m.a + wob * (1.0 - smoothstep(1500.0, 9000.0, foot))), m.a, far01);
+    vec3 seaEst = vec3(0.055, 0.18, 0.345), landEst = vec3(0.36, 0.44, 0.23);
+    float a = min(m.a, 0.75), b = min(1.0 - m.a, 0.75);
+    vec3 landC = mix(clamp((m.rgb - seaEst * a) / (1.0 - a), 0.0, 1.0), m.rgb, far01);
+    vec3 seaC = mix(clamp((m.rgb - landEst * b) / (1.0 - b), 0.0, 1.0), m.rgb, far01);
+    // Noise: bigger octaves by direction, the small ones by tile coordinate.
+    float n1 = tileNoise3(earthUp * (earthRadius / 60000.0), 11u), n2 = tileNoise3(earthUp * (earthRadius / 8000.0), 12u);
+    float n3 = tileNoise3(earthUp * (earthRadius / 1000.0), 13u), n4 = tileNoise3(earthUp * (earthRadius / 250.0), 14u);
+    float n5 = tileNoise2(tp, 32.0, 21u), n6 = tileNoise2(tp, 4.0, 22u), n7 = tileNoise2(tp, 0.5, 23u), n8 = tileNoise2(tp, 0.125, 24u);
+    float f1 = tileVis(60000.0, foot), f2 = tileVis(8000.0, foot), f3 = tileVis(1000.0, foot), f4 = tileVis(250.0, foot);
+    float f5 = tileVis(32.0, foot), f6 = tileVis(4.0, foot), f7 = tileVis(0.5, foot), f8 = tileVis(0.125, foot);
+    float variation = (n1 - 0.5) * 0.22 * f1 + (n2 - 0.5) * 0.24 * f2 + (n3 - 0.5) * 0.22 * f3 + (n4 - 0.5) * 0.18 * f4
+                    + (n5 - 0.5) * 0.10 * f5 + (n6 - 0.5) * 0.08 * f6 + (n7 - 0.5) * 0.07 * f7 + (n8 - 0.5) * 0.06 * f8;
+    float dry = smoothstep(0.35, 0.75, n2 * 0.6 + n4 * 0.4);
+    vec3 land = landC * (1.0 + variation * detailGain);
+    land = mix(land, land * vec3(1.14, 1.04, 0.80), dry * 0.55 * detailGain * (1.0 - smoothstep(0.30, 0.5, abs(e.z))));
+    // Altitude and slope: bare rock above the tree line and on steep ground, snow above the snow line.
+    float snowLine = 5300.0 - 4300.0 * pow(abs(e.z), 2.0) + (n2 - 0.5) * 300.0;   // by height, with only broad variation
+    float treeLine = snowLine - 900.0;
+    float rockH = 1.0 - smoothstep(12000.0, 50000.0, length(viewPos - fragPos));          // the rock-by-height band needs mesh finer than its width, or it shows the facets
+    float tundra = smoothstep(treeLine - 500.0, treeLine + 800.0, hgt + (n3 - 0.5) * 150.0);      // above the trees: olive-brown scrub, a soft band
+    land = mix(land, vec3(0.44, 0.41, 0.30) * (0.90 + 0.20 * n5), 0.55 * tundra * rockH * biomeGain);
+    float rockS = mix(1.0, 0.3, smoothstep(12000.0, 50000.0, length(viewPos - fragPos)));     // facets of a coarse mesh are not cliffs: the slope rock fades with distance
+    float rock = max(rockS * smoothstep(0.24, 0.46, slope), 0.35 * rockH * smoothstep(snowLine - 700.0, snowLine + 100.0, hgt));
+    vec3 rockC = mix(vec3(0.47, 0.42, 0.37), vec3(0.34, 0.31, 0.29), n6 * 0.6 + n3 * 0.4) * (0.88 + 0.24 * n5) * (0.96 + 0.08 * n7);
+    land = mix(land, rockC, clamp(rock, 0.0, 1.0) * biomeGain);
+    float band = 110.0 + foot * 4.0;                                 // the snow edge: crisp close up, a soft gradient from far
+    float snow = smoothstep(snowLine - 0.2 * band, snowLine + band, hgt + (n4 - 0.5) * 90.0 * f4) * (1.0 - smoothstep(0.28, 0.42, slope));   // by height; slides off steep faces
+    land = mix(land, vec3(0.93, 0.95, 1.0) * (0.97 + 0.05 * n6), clamp(snow, 0.0, 1.0) * biomeGain);
+    vec3 rgb = mix(seaC, land, 1.0 - sea);
+    float cover = 0.0;
+    if (earthTile == 2) {                                            // the user's picture: its texel at the grid's own fraction (texel centres at k / 255)
+        vec2 ruv = fragColor.rg * (255.0 / 224.0);
+        vec2 uv = (vec2(0.5) + ruv * 255.0) / 256.0;
+        vec4 pic = textureGrad(texture0, uv, dFdx(uv), dFdy(uv));
+        cover = pic.a;
+        rgb = mix(rgb, pic.rgb, cover);
+        detailGain *= 1.0 - 0.7 * cover;
+    }
+    base.rgb = rgb;
+    earthSea = sea;
+    // The normal: the mesh's, with the fine octaves as a bump (finer ones fade with the pixel size), the sphere's on the sea.
+    float bump = (n5 - 0.5) * 0.5 * f5 + (n6 - 0.5) * 0.12 * f6 + (n7 - 0.5) * 0.025 * f7 + (n8 - 0.5) * 0.006 * f8;
+    vec3 bumped = bumpNormal(meshN, fragPos, bump * detailGain);
+    earthN = normalize(mix(bumped, earthUp, sea));
+}
+
 vec3 airmassT(float mu) {                                          // the sun's light through the air to the ground, by Kasten-Young's air mass
     float m = mu <= 0.0 ? 40.0 : 1.0 / (mu + 0.50572 * pow(max(96.07995 - degrees(acos(clamp(mu, 0.0, 1.0))), 0.01), -1.6364));
     return exp(-earthTau * min(m, 40.0));
@@ -1344,6 +1441,8 @@ void earthSurface(inout vec4 base) {
     vec4 m = textureLod(earthMap, vec2(u, v), lod);
     base.rgb = m.rgb;
     earthSea = m.a;
+    earthN = earthUp;
+    if (earthTile > 0) tileSurface(base, m, e, foot);
     earthMu = dot(earthUp, earthSun);
     // Cloud shadow: the ray to the sun through the cloud layer, found where it crosses the layer's height.
     if (cloudK > 0.0 && earthMu > 0.02) {
@@ -1390,7 +1489,7 @@ void main() {
     vec3 albedo = pow(base.rgb, vec3(2.2));
     vec3 n = normalize(fragNormal);
     if ((reflClip == 1 ? gl_FrontFacing : !gl_FrontFacing) && fieldOn == 0) n = -n;   // a field's blades face the camera already; mirrored, the winding is too
-    if (earthOn == 1) n = earthUp;
+    if (earthOn == 1) n = earthN;
     vec3 v = normalize(viewPos - fragPos);
     vec3 ng = n;
     if (hasNormalMap >= 1 && shading == 0) n = mapNormal(n, fragPos, fragTexCoord);
@@ -1844,6 +1943,7 @@ struct Gpu {
     AirGpu air;
     AtmoGpu atmo;
     int earthOn = -1;                    // the lit program's earthOn: whether this material is the planet's surface
+    int earthTile = -1;                  // and its earthTile: 0 the global maps, 1 and 2 a planet::tiles tile
     CloudLitLocs cll;
     Shader lit{}, depth{}, dof{}, gbuf{}, line{}, particle{}, sky{}, bolt{}, rainbow{};
     LitLocs L{};
@@ -1904,7 +2004,7 @@ struct Gpu {
     Mesh skyCube{};
     std::map<std::string, Texture2D> textures;
     std::map<const Scene*, Texture2D> generated;    // environmentGenerator results
-    struct Dynamic { DynamicTexturePtr keep; Texture2D tex{}; RenderTexture canvas{}; long long made = LLONG_MIN; };
+    struct Dynamic { DynamicTexturePtr keep; Texture2D tex{}; RenderTexture canvas{}; long long made = LLONG_MIN; unsigned version = 0; };
     std::map<const DynamicTexture*, Dynamic> dynamic;   // Material::dynamicMap textures
     int frame = 0;                                      // the frame being drawn (for dynamic maps)
     Vector3 viewCam{ 0, 0, 0 };                         // the frame's camera position (fields)
@@ -2018,6 +2118,7 @@ void buildLit(bool logDepth) {
     gpu.logC = GetShaderLocation(gpu.lit, "logC");
     gpu.logCG = GetShaderLocation(gpu.gbuf, "logC");
     gpu.earthOn = GetShaderLocation(gpu.lit, "earthOn");
+    gpu.earthTile = GetShaderLocation(gpu.lit, "earthTile");
     for (int i = 0; i < 3; i++) gpu.instState[i] = gpu.fieldState[i] = -1;
     auto loc = [](const char* name) { return GetShaderLocation(gpu.lit, name); };
     gpu.L = { loc("viewPos"), loc("skyColor"), loc("groundColor"), loc("lightCount"), loc("lightType"),
@@ -2212,8 +2313,9 @@ Texture2D dynamicTexture(const DynamicTexturePtr& src) {
     d.keep = src;                                   // the address stays this source's
     const long long turn = (long long)std::floor((double)gpu.frame / std::max(1, src->every));
     if (src->draw) return d.tex.id ? d.tex : whiteTexture();    // drawn by drawCanvases before the pass
-    if (d.made == turn && d.tex.id) return d.tex;
+    if (d.made == turn && d.version == src->version && d.tex.id) return d.tex;
     d.made = turn;
+    d.version = src->version;
     if (!src->make) return d.tex.id ? d.tex : whiteTexture();
     Image img = src->make(gpu.frame);
     if (!img.data) return d.tex.id ? d.tex : whiteTexture();
@@ -2894,6 +2996,8 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.wetMat, &weathers, SHADER_UNIFORM_INT);
     const int earth = m.earth && gpu.atmo.earthActive ? 1 : 0;
     SetShaderValue(sh, gpu.earthOn, &earth, SHADER_UNIFORM_INT);
+    const int tileMode = earth ? std::clamp(m.earthTile, 0, 2) : 0;
+    SetShaderValue(sh, gpu.earthTile, &tileMode, SHADER_UNIFORM_INT);
     const float translucency = std::max(m.translucency, 0.f), normalScale = m.normalScale;
     const Vector3 tc = linear(m.translucencyColor);
     const int hasRough = m.roughnessMap.empty() ? 0 : 1, hasNormal = m.normalMap.empty() && !m.dynamicNormalMap ? 0 : m.normalAlphaShade ? 2 : 1;

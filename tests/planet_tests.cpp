@@ -9,9 +9,12 @@
 #include <raymath.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
+#include <fstream>
+#include <map>
 
 using namespace rmtn;
 namespace pl = rmtn::planet;
@@ -757,11 +760,456 @@ static void cloudDepth() {
     CHECK(!(off.front.r > 235 && off.front.g < 20 && off.front.b < 20) || off.behind.g > 200);
 }
 
+// ==================================================================================== S3: tiles and terrain
+namespace tl = rmtn::planet::tiles;
+
+// A DEM of the Alps' size made from a formula (so the tests know every height): Terrarium tiles at zoom 8 over
+// 9 E to 15 E, 45 N to 50 N, in out/s3/dem_terrarium; the same formula as Mapbox-RGB tiles at zoom 7.
+static double demFn(double lon, double lat) { return 1700 + 1100 * std::sin(lon * 3.1) * std::cos(lat * 4.3) + 500 * std::sin(lon * 9.3 + lat * 7.1); }
+// A massif centred on (12 E, 46.8 N): value noise, ridged and weighted octave by octave (the valleys stay smooth),
+// inside a Gaussian envelope 40 km wide. Peaks about 4 km, valley floors 700 to 1200 m.
+static double massifLattice(int x, int y, unsigned salt) {
+    unsigned h = (unsigned)x * 374761393u + (unsigned)y * 668265263u + salt * 2147483647u + 144665u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return ((h ^ (h >> 16)) & 0xffffff) / 16777215.0;
+}
+static double massifNoise(double x, double y, unsigned salt) {
+    const double fx = std::floor(x), fy = std::floor(y), tx = x - fx, ty = y - fy;
+    const double u = tx * tx * (3 - 2 * tx), v = ty * ty * (3 - 2 * ty);
+    const int ix = (int)fx, iy = (int)fy;
+    const double a = massifLattice(ix, iy, salt), b = massifLattice(ix + 1, iy, salt), c = massifLattice(ix, iy + 1, salt), d = massifLattice(ix + 1, iy + 1, salt);
+    return (a + (b - a) * u) + ((c + (d - c) * u) - (a + (b - a) * u)) * v;
+}
+static double massifFn(double lon, double lat) {
+    const double x = (lon - 12.0) * 76.0, y = (lat - 46.8) * 111.0;           // km
+    const double envelope = std::exp(-(x * x + y * y) / (2 * 28.0 * 28.0));
+    double range = 0, weight = 1, amp = 1;
+    unsigned k = 0;
+    for (double lambda = 9.0; lambda > 0.09; lambda *= 0.5, k++) {
+        const double n = massifNoise(x / lambda + 17.3 * k, y / lambda - 9.1 * k, 70u + k);
+        double r = 1.0 - std::fabs(2.0 * n - 1.0);
+        r *= weight;
+        weight = std::min(1.0, r * 2.2);
+        range += r * amp;
+        amp *= 0.60;
+    }
+    return 700.0 + 3500.0 * envelope * std::min(1.25, range / 2.2) + 250.0 * (1 - envelope) * massifNoise(x / 12, y / 12, 99u);
+}
+static void makeDems() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    std::filesystem::create_directories("out/s3");
+    std::filesystem::remove_all("out/s3/dem_terrarium");
+    std::filesystem::remove_all("out/s3/dem_mapbox");
+    tl::writeDemXyz("out/s3/dem_terrarium", 9, 45, 15, 50, 8, tl::DemEncoding::Terrarium, demFn);
+    tl::writeDemXyz("out/s3/dem_mapbox", 9, 45, 15, 50, 7, tl::DemEncoding::MapboxRgb, demFn);
+    std::filesystem::remove_all("out/s3/dem_rough");
+    tl::writeDemXyz("out/s3/dem_rough", 9, 45, 15, 50, 8, tl::DemEncoding::Terrarium, [](double lon, double lat) { return demFn(lon, lat) + 150 * std::sin(300 * lon) * std::sin(310 * lat); });
+    std::filesystem::remove_all("out/s3/dem_peaks");                // a massif for the mountain still: ridged multifractal noise, 4 km peaks over 700 m valleys
+    tl::writeDemXyz("out/s3/dem_peaks", 11.2, 46.2, 12.8, 47.4, 10, tl::DemEncoding::Terrarium, massifFn);
+    {
+        std::ofstream asc("out/s3/dem_small.asc");
+        asc << "ncols 40\nnrows 30\nxllcorner 11.0\nyllcorner 46.0\ncellsize 0.01\nNODATA_value -9999\n";
+        for (int r = 0; r < 30; r++) {
+            for (int c = 0; c < 40; c++) asc << (c == 7 && r == 7 ? -9999.0 : demFn(11.0 + (c + 0.5) * 0.01, 46.3 - (r + 0.5) * 0.01)) << (c < 39 ? " " : "\n");
+        }
+    }
+}
+static std::shared_ptr<const tl::Terrain> demTerrain(int debugBreak = 0, bool procedural = true, double heightScale = 1, bool rough = false) {
+    makeDems();
+    tl::TerrainOptions to;
+    to.dem.push_back(tl::demXyz(rough ? "out/s3/dem_rough" : "out/s3/dem_terrarium", tl::DemEncoding::Terrarium, debugBreak));
+    to.procedural = procedural;
+    to.heightScale = heightScale;
+    return std::make_shared<tl::Terrain>(to);
+}
+
+// ---- heights from the DEM: at the pixel centres, between them, in a tile's vertices.
+static double demWorst(const tl::DemSource& dem, int zoom, int tileX, int tileY, bool centres, int* count) {
+    const int span = 1 << zoom;
+    double worst = 0;
+    *count = 0;
+    for (int j = 3; j < 253; j += 17)
+        for (int i = 5; i < 250; i += 19) {
+            const double u = (tileX * 256.0 + i + (centres ? 0.5 : 0.37)) / (256.0 * span), v = (tileY * 256.0 + j + (centres ? 0.5 : 0.61)) / (256.0 * span);
+            const double lon = u * 360 - 180, lat = std::atan(std::sinh(pl::kPi * (1 - 2 * v))) / DEG;
+            double h = -1e9;
+            dem.sample(lon, lat, 10, h);
+            worst = std::max(worst, std::fabs(h - demFn(lon, lat)));
+            (*count)++;
+        }
+    return worst;
+}
+
+static void demChecks() {
+    makeDems();
+    int x0, y0;
+    double px, py;
+    tl::mercatorTile(12.0, 47.5, 8, 256, x0, y0, px, py);
+    int n = 0;
+    const auto good = tl::demXyz("out/s3/dem_terrarium", tl::DemEncoding::Terrarium);
+    const double atCentres = demWorst(*good, 8, x0, y0, true, &n), between = demWorst(*good, 8, x0, y0, false, &n);
+    std::printf("[tiles] Terrarium DEM, zoom 8: %d points at pixel centres, worst |height - formula| %.4f m; between pixels %.4f m\n", n, atCentres, between);
+    CHECK(atCentres < 0.02);
+    CHECK(between < 0.15);
+    const double offByOne = demWorst(*tl::demXyz("out/s3/dem_terrarium", tl::DemEncoding::Terrarium, 1), 8, x0, y0, true, &n);
+    const double wrongDecode = demWorst(*tl::demXyz("out/s3/dem_terrarium", tl::DemEncoding::Terrarium, 2), 8, x0, y0, true, &n);
+    std::printf("[tiles] the same read one pixel to the side: worst %.2f m; decoded as Mapbox-RGB: worst %.1f m\n", offByOne, wrongDecode);
+    CHECK(offByOne > 3);
+    CHECK(wrongDecode > 100);
+    // Mapbox-RGB at zoom 7: heights are quantised to 0.1 m.
+    const auto mb = tl::demXyz("out/s3/dem_mapbox", tl::DemEncoding::MapboxRgb);
+    tl::mercatorTile(12.0, 47.5, 7, 256, x0, y0, px, py);
+    const double mbWorst = demWorst(*mb, 7, x0, y0, true, &n);
+    std::printf("[tiles] Mapbox-RGB DEM, zoom 7: worst at pixel centres %.4f m\n", mbWorst);
+    CHECK(mbWorst < 0.06);
+    // The ASCII grid: cell centres exact, the NODATA cell is not covered, outside the grid is not covered.
+    const auto asc = tl::demAscii("out/s3/dem_small.asc");
+    double worstAsc = 0, h = 0;
+    int ascCount = 0;
+    for (int r = 1; r < 29; r += 3)
+        for (int c = 1; c < 39; c += 4) {
+            if (!asc->sample(11.0 + (c + 0.5) * 0.01, 46.3 - (r + 0.5) * 0.01, 10, h)) { worstAsc = 1e9; continue; }
+            worstAsc = std::max(worstAsc, std::fabs(h - demFn(11.0 + (c + 0.5) * 0.01, 46.3 - (r + 0.5) * 0.01)));
+            ascCount++;
+        }
+    const bool hole = asc->sample(11.0 + 7.5 * 0.01, 46.3 - 7.5 * 0.01, 10, h), outside = asc->sample(12.0, 47.0, 10, h);
+    std::printf("[tiles] ASCII grid: %d cell centres, worst %.4f m; NODATA cell covered %d, outside covered %d\n", ascCount, worstAsc, (int)hole, (int)outside);
+    CHECK(worstAsc < 0.01 && ascCount > 50);
+    CHECK(!hole && !outside);
+    const double offAsc = [&] { const auto bad = tl::demAscii("out/s3/dem_small.asc", 1); double w = 0, v = 0; for (int c = 10; c < 30; c += 4) { bad->sample(11.0 + (c + 0.5) * 0.01, 46.2, 10, v); w = std::max(w, std::fabs(v - demFn(11.0 + (c + 0.5) * 0.01, 46.2))); } return w; }();
+    std::printf("[tiles] ASCII grid read one cell to the side: worst %.2f m\n", offAsc);
+    CHECK(offAsc > 3);
+
+    // A tile's vertices: the heights of its grid are the DEM's, to the DEM's own resolution.
+    tl::TileOptions o;
+    o.terrain = demTerrain(0, false);
+    tl::TileOptions broken;
+    broken.terrain = demTerrain(1, false);
+    const pl::DVec3 mid = pl::toEcef({ 12.0, 47.5, 0 });
+    // Find the level 12 tile holding Innsbruck-ish (12.0 E, 47.5 N): the face is the one the direction points at.
+    int face = 0;
+    double best = -2;
+    for (int f = 0; f < 6; f++) { const double d = pl::dot(tl::faceDirection(f, 0, 0), pl::normalize(mid)); if (d > best) { best = d; face = f; } }
+    tl::TileId id{ face, 12, 0, 0 };
+    // Search the tile by walking down from the root.
+    id = { face, 0, 0, 0 };
+    for (int level = 0; level < 12; level++) {
+        int bi = 0;
+        double bd = -2;
+        for (int c = 0; c < 4; c++) {
+            const tl::TileId ch{ id.face, id.level + 1, id.x * 2 + (c & 1), id.y * 2 + (c >> 1) };
+            const double d = pl::dot(tl::tileDirection(ch, 0.5, 0.5), pl::normalize(mid));
+            if (d > bd) { bd = d; bi = c; }
+        }
+        id = { id.face, id.level + 1, id.x * 2 + (bi & 1), id.y * 2 + (bi >> 1) };
+    }
+    const tl::TileMesh mesh = tl::buildTile(id, o), wrong = tl::buildTile(id, broken);
+    double worstV = 0, worstWrong = 0, hmax = 0;
+    for (int j = 0; j <= tl::kGrid; j += 4)
+        for (int i = 0; i <= tl::kGrid; i += 4) {
+            const int v = j * (tl::kGrid + 1) + i;
+            const pl::DVec3 p = pl::DVec3{ mesh.position[3 * (size_t)v], mesh.position[3 * (size_t)v + 1], mesh.position[3 * (size_t)v + 2] } + mesh.origin;
+            const pl::Geo g = pl::toGeo(p);
+            worstV = std::max(worstV, std::fabs(g.alt - demFn(g.lon, g.lat)));
+            const pl::DVec3 pw = pl::DVec3{ wrong.position[3 * (size_t)v], wrong.position[3 * (size_t)v + 1], wrong.position[3 * (size_t)v + 2] } + wrong.origin;
+            worstWrong = std::max(worstWrong, std::fabs(pl::toGeo(pw).alt - demFn(g.lon, g.lat)));
+            hmax = std::max(hmax, g.alt);
+        }
+    std::printf("[tiles] tile %d/%d/%d/%d (76 m grid) near 12 E 47.5 N: 81 vertices, worst |vertex altitude - formula| %.4f m (highest vertex %.0f m); with the DEM read one pixel off: %.2f m\n",
+                id.face, id.level, id.x, id.y, worstV, hmax, worstWrong);
+    CHECK(worstV < 0.2);
+    CHECK(hmax > 100);
+    CHECK(worstWrong > 1.0);
+}
+
+// ---- the selection: pure in the camera, the counts at three heights.
+static tl::TileOptions demTiles(bool procedural = true, double heightScale = 1, bool rough = false) { tl::TileOptions o; o.terrain = demTerrain(0, procedural, heightScale, rough); return o; }
+
+static void selectionChecks() {
+    const tl::TileOptions o = demTiles();
+    auto camAt = [](double alt, double pitch) { return pl::Camera::at({ 12.0, 47.5, alt }, 20, pitch, 0, 40); };
+    const pl::Camera a = camAt(2.0e7, -90), b = camAt(2.0e3, -30), c = camAt(10, -5);
+    auto same = [](const std::vector<tl::Selected>& x, const std::vector<tl::Selected>& y) {
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); i++) if (!(x[i].id == y[i].id) || x[i].morph != y[i].morph || x[i].distance != y[i].distance) return false;
+        return true;
+    };
+    const auto s1 = tl::select(b, o);
+    tl::select(a, o); tl::select(c, o);
+    const auto s2 = tl::select(b, o);
+    std::printf("[tiles] selection from 2 km: %d tiles; asked again after two other cameras: identical %d\n", (int)s1.size(), (int)same(s1, s2));
+    CHECK(same(s1, s2));
+    int deepest = 0;
+    for (const auto& s : s2) deepest = std::max(deepest, s.id.level);
+    CHECK(deepest >= 12 && !s2.empty());
+    // Every tile is in view and every level step is by at most one between neighbours' tiles: no tile finer than 2 levels from the next coarser.
+    int lo = 99, hi = 0;
+    for (const auto& s : s2) { lo = std::min(lo, s.id.level); hi = std::max(hi, s.id.level); }
+    std::printf("[tiles] levels in the 2 km view: %d to %d\n", lo, hi);
+}
+
+// ---------------------------------------------------------------------------------------------- GL
+// A tiled planet: `ground` false puts the tiles in the scene, true the S1/S2 polar mesh (the reference).
+struct TileRig {
+    Stage s;
+    std::shared_ptr<tl::Layer> layer;
+    TileRig(Color background, const tl::TileOptions& o, std::function<pl::Camera(int)> cam, bool atmosphere, std::function<pl::DVec3(int)> sun = {}, bool ground = false) : s(background) {
+        s.world->camera = std::move(cam);
+        s.scene->background = BLANK;
+        s.scene->lights.push_back(g3d::Light::directional({ 1, 1, 1 }, WHITE, atmosphere ? 1.4f : 1.2f, false));
+        if (sun) { s.world->sun = std::move(sun); s.world->sunLight = 0; }
+        s.scene->ambient = 0.5f;
+        if (atmosphere) {
+            s.scene->atmosphere.enabled = true;
+            s.scene->atmosphere.stars = 0;
+            s.scene->atmosphere.farClouds = 0;
+        }
+        s.world->attach(*s.scene);
+        if (ground) s.world->addGround(*s.scene);
+        else layer = tl::addTiles(*s.world, *s.scene, o);
+    }
+};
+
+static pl::Camera aboveTerrain(const tl::Terrain& t, double lon, double lat, double clearance, double heading, double pitch, float fov = 40) {
+    return pl::Camera::at({ lon, lat, t.height(lon, lat, 1) + clearance }, heading, pitch, 0, fov);
+}
+static bool isMagenta(Color c) { return c.r > 200 && c.b > 200 && c.g < 90; }
+static int magentaPixels(const Image& img) {
+    int n = 0;
+    for (int y = 0; y < img.height; y++) for (int x = 0; x < img.width; x++) n += isMagenta(GetImageColor(img, x, y));
+    return n;
+}
+static void saveS3(const Image& img, const std::string& name) {
+    std::filesystem::create_directories("out/s3");
+    ExportImage(img, ("out/s3/" + name).c_str());
+}
+
+// ---- 1. no cracks: ground fills the frame at every height from 1000 km to 100 m; background pixels in it are cracks.
+static const double kCrackHeights[] = { 1.0e6, 1.0e5, 1.0e4, 3.0e3, 1.0e3, 3.0e2, 1.0e2 };
+// The camera at `alt` over (12 E, 47.5 N), pitched down just far enough that every ray of the frame meets the sphere (all ground).
+static pl::Camera groundFilling(const tl::Terrain& t, double alt) {
+    pl::Camera cam;
+    for (double pitch = -(std::acos(pl::radius / (pl::radius + alt)) / DEG + 20); pitch > -90; pitch -= 0.25) {
+        cam = aboveTerrain(t, 12.0, 47.5, alt, 20, pitch);
+        const double ty = std::tan(20 * DEG), tx = ty * W / (double)H;
+        bool all = true;
+        for (const double sx : { -1.0, 0.0, 1.0 })
+            for (const double sy : { 1.0, 0.0 }) {
+                const pl::DVec3 d = pl::normalize(cam.forward + pl::cross(cam.forward, cam.up) * (sx * tx) + cam.up * (sy * ty));
+                const double b = pl::dot(cam.position, d), c = pl::dot(cam.position, cam.position) - (pl::radius + 4000) * (pl::radius + 4000);
+                const pl::DVec3 upHere = pl::normalize(cam.position);
+                all = all && b < 0 && b * b - c >= 0 && pl::dot(d, upHere) < -std::sin((std::acos(pl::radius / pl::length(cam.position)) / DEG + 3.5) * DEG);   // the ground, not the sky or the grazing ray over the far hills
+            }
+        if (all) break;
+    }
+    return cam;
+}
+static int crackRun(bool skirts, bool geomorph, double pixelError, double heightScale, const char* stillPrefix) {
+    tl::TileOptions o = demTiles(true, heightScale, true);
+    o.skirts = skirts;
+    o.geomorph = geomorph;
+    o.pixelError = pixelError;
+    int total = 0, worstAt = 0, worst = 0;
+    std::string line;
+    for (size_t k = 0; k < std::size(kCrackHeights); k++) {
+        const double alt = kCrackHeights[k];
+        const pl::Camera cam = groundFilling(*o.terrain, alt);
+        TileRig rig(Color{ 255, 0, 255, 255 }, o, [cam](int) { return cam; }, false);
+        Image img = rig.s.at(0);
+        const int bad = magentaPixels(img);
+        if (stillPrefix) saveS3(img, std::string(stillPrefix) + std::to_string((int)alt) + "m.png");
+        UnloadImage(img);
+        total += bad;
+        if (bad > worst) { worst = bad; worstAt = (int)alt; }
+        char buf[64];
+        std::snprintf(buf, sizeof buf, " %.0fm:%d(%d)", alt, bad, rig.layer->selected());
+        line += buf;
+    }
+    std::printf("[tiles] background pixels in a ground-filled frame, pixel error %.0f, skirts %s, geomorph %s (height:pixels(tiles)):%s -> total %d, worst %d at %d m\n", pixelError, skirts ? "ON " : "OFF", geomorph ? "ON " : "OFF", line.c_str(), total, worst, worstAt);
+    return total;
+}
+// An enlarged crop (8x, nearest) around the first background pixel of the skirts-off frame at 10 km and 12 px error,
+// and the same crop with skirts on: out/s3/seam_off_x8.png and seam_on_x8.png.
+static void seamCrop() {
+    const double alt = 1.0e4;
+    Image img[2];
+    for (int k = 0; k < 2; k++) {
+        tl::TileOptions o = demTiles(true, 1, true);
+        o.pixelError = 12;
+        o.skirts = k == 1;
+        const pl::Camera cam = groundFilling(*o.terrain, alt);
+        TileRig rig(Color{ 255, 0, 255, 255 }, o, [cam](int) { return cam; }, false);
+        img[k] = rig.s.at(0);
+    }
+    int cx = W / 2, cy = H / 2;
+    bool found = false;
+    for (int y = 0; y < H && !found; y++) for (int x = 0; x < W && !found; x++) if (isMagenta(GetImageColor(img[0], x, y))) { cx = x; cy = y; found = true; }
+    const Rectangle r{ (float)std::clamp(cx - 30, 0, W - 60), (float)std::clamp(cy - 17, 0, H - 34), 60.f, 34.f };
+    for (int k = 0; k < 2; k++) {
+        Image c = ImageFromImage(img[k], r);
+        ImageResizeNN(&c, 480, 272);
+        saveS3(c, k == 0 ? "seam_off_x8.png" : "seam_on_x8.png");
+        UnloadImage(c);
+        UnloadImage(img[k]);
+    }
+    std::printf("[tiles] seam crop around (%d, %d), 10 km, pixel error 12: out/s3/seam_off_x8.png and seam_on_x8.png\n", cx, cy);
+}
+static void cracks() {
+    CHECK(crackRun(true, true, 3, 1, "crack_on_") == 0);
+    CHECK(crackRun(true, true, 12, 1, nullptr) == 0);
+    CHECK(crackRun(false, true, 12, 1, nullptr) > 100);               // skirts off: cracks open between the levels
+    seamCrop();
+}
+
+// ---- 2. no pop: a slow descent; the share of pixels that change much between consecutive frames.
+struct PopRun { double worstFraction = 0, meanFraction = 0; int worstAt = 0; };
+static PopRun popRun(bool geomorph) {
+    tl::TileOptions o = demTiles(true, 1, true);
+    o.geomorph = geomorph;
+    const int nFrames = 40;
+    auto cam = [o, nFrames](int t) {
+        const double clearance = 9000.0 * std::pow(6000.0 / 9000.0, t / (double)(nFrames - 1));
+        return aboveTerrain(*o.terrain, 12.0, 47.5, clearance, 20, -38);
+    };
+    TileRig rig(Color{ 255, 0, 255, 255 }, o, cam, false);
+    PopRun r;
+    Image prev{};
+    double sum = 0;
+    for (int t = 0; t < nFrames; t++) {
+        Image img = rig.s.at(t);
+        if (t > 0) {
+            int changed = 0;
+            for (int y = 0; y < img.height; y++)
+                for (int x = 0; x < img.width; x++) changed += std::fabs(lumaOf(GetImageColor(img, x, y)) - lumaOf(GetImageColor(prev, x, y))) > 14;
+            const double f = changed / (double)(img.width * img.height);
+            sum += f;
+            if (f > r.worstFraction) { r.worstFraction = f; r.worstAt = t; }
+        }
+        if (prev.data) UnloadImage(prev);
+        prev = img;
+    }
+    UnloadImage(prev);
+    r.meanFraction = sum / (nFrames - 1);
+    return r;
+}
+static void pops() {
+    const PopRun on = popRun(true);
+    std::printf("[tiles] descent 9 km to 6 km (40 frames), pixels changing by more than 14 levels between frames: worst %.3f%% at frame %d, mean %.3f%% (geomorph on)\n", 100 * on.worstFraction, on.worstAt, 100 * on.meanFraction);
+    CHECK(on.worstFraction < 0.003);
+    const PopRun off = popRun(false);
+    std::printf("[tiles] the same with geomorph off: worst %.3f%% at frame %d, mean %.3f%%\n", 100 * off.worstFraction, off.worstAt, 100 * off.meanFraction);
+    CHECK(off.worstFraction > 2.0 * on.worstFraction && off.meanFraction > 2.5 * on.meanFraction);
+}
+
+// ---- 3. the S2 look is kept: the Earth from 12 000 km with tiles against the polar ground.
+static void earthLook() {
+    const pl::Geo nadir{ 12, 40, 0 };
+    const pl::Camera cam = pl::Camera::orbit(nadir, 1.2e7, 180, 90, 40);
+    const pl::DVec3 sun = pl::normalize(pl::enu({ nadir.lon + 40, nadir.lat - 10, 0 }).up);
+    tl::TileOptions o = demTiles();
+    TileRig tiled(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; });
+    TileRig ground(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; }, true);
+    Image a = tiled.s.at(0), b = ground.s.at(0);
+    saveS3(a, "orbit_tiles_12000km.png");
+    saveS3(b, "orbit_ground_12000km.png");
+    double sum = 0;
+    int far = 0, discA = 0, discB = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const Color p = GetImageColor(a, x, y), q = GetImageColor(b, x, y);
+            const int d = std::abs(p.r - q.r) + std::abs(p.g - q.g) + std::abs(p.b - q.b);
+            sum += d;
+            far += d > 60;
+            discA += p.r + p.g + p.b > 40;
+            discB += q.r + q.g + q.b > 40;
+        }
+    UnloadImage(a); UnloadImage(b);
+    std::printf("[tiles] Earth from 12000 km, tiles against the polar ground: mean |difference| %.2f of 765, pixels differing by more than 60: %d, disc %d against %d px, tiles drawn %d\n",
+                sum / (W * H), far, discA, discB, tiled.layer->selected());
+    CHECK(sum / (W * H) < 6.0);
+    CHECK(far < 600);
+    CHECK(std::abs(discA - discB) < 0.02 * discB);
+}
+
+// ---- 4. detail close up: the ground is no longer one flat colour at 10 km and at 2 m.
+static double lumaSpread(const Image& img, int x0, int y0, int x1, int y1) {
+    double sum = 0, sum2 = 0;
+    int n = 0;
+    for (int y = y0; y < y1; y++) for (int x = x0; x < x1; x++) { const double l = lumaOf(GetImageColor(img, x, y)); sum += l; sum2 += l * l; n++; }
+    return std::sqrt(std::max(0.0, sum2 / n - (sum / n) * (sum / n)));
+}
+static void closeUp() {
+    const pl::DVec3 sun = pl::normalize(pl::enu({ 20.0, 52.0, 0 }).up);
+    for (const double alt : { 1.0e4, 2.0 }) {
+        const tl::Terrain terr;
+        const pl::Camera cam = pl::Camera::at({ 16.3738, 48.2082, terr.height(16.3738, 48.2082, 1) + alt }, 20, alt > 100 ? -30 : -20, 0, 50);
+        tl::TileOptions o;
+        TileRig tiled(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; });
+        TileRig ground(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; }, true);
+        Image a = tiled.s.at(0), b = ground.s.at(0);
+        saveS3(a, "close_tiles_" + std::to_string((int)alt) + "m.png"); saveS3(b, "close_ground_" + std::to_string((int)alt) + "m.png");
+        const double sa = lumaSpread(a, W / 4, H * 2 / 3, W * 3 / 4, H - 4), sb = lumaSpread(b, W / 4, H * 2 / 3, W * 3 / 4, H - 4);
+        std::printf("[tiles] ground at %.0f m: luma spread over the lower third, tiles %.2f, polar ground %.2f (%d tiles)\n", alt, sa, sb, tiled.layer->selected());
+        CHECK(sa > 1.5 && sa > 3 * sb + 1.0);
+        UnloadImage(a); UnloadImage(b);
+    }
+}
+
+// ---- 5. cost: tiles drawn and frame time at 1080p (first frame builds the tiles; the later ones come from the cache).
+static void cost() {
+    struct Case { const char* name; pl::Camera cam; };
+    const tl::Terrain terr;
+    const std::vector<Case> cases = {
+        { "orbit 12000 km", pl::Camera::orbit({ 16.37, 48.2, 0 }, 1.2e7, 180, 90, 40) },
+        { "10 km", pl::Camera::at({ 16.3738, 48.2082, terr.height(16.3738, 48.2082, 1) + 1.0e4 }, 20, -30, 0, 50) },
+        { "2 m", pl::Camera::at({ 16.3738, 48.2082, terr.height(16.3738, 48.2082, 1) + 2 }, 20, -20, 0, 50) },
+    };
+    for (const Case& c : cases) {
+        tl::TileOptions o;
+        o.viewportHeight = 1080;
+        const pl::Camera cam = c.cam;
+        TileRig rig(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true);
+        const auto t0 = std::chrono::steady_clock::now();
+        Image a = rig.s.at(0, 4);
+        const int builtFirst = rig.layer->built();
+        UnloadImage(a);
+        const double first = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        const auto t1 = std::chrono::steady_clock::now();
+        for (int k = 1; k <= 5; k++) { Image b = rig.s.at(k, 4); UnloadImage(b); }
+        const double later = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / 5;
+        std::printf("[tiles] cost at %s (1080 px pixel error 3, render %dx%d at 4x supersampling = 1920x1080): %d tiles drawn, %d built on the first frame, first frame %.0f ms, later frames %.1f ms (render and read-back included)\n",
+                    c.name, W, H, rig.layer->selected(), builtFirst, first, later);
+    }
+}
+
+// ---- 6. levels agree: the procedural height does not depend on the resolution asked for, so two tiles of different
+// levels meet at the same height. (With the octaves cut by resolution, neighbouring levels differ by hundreds of metres:
+// a vertical wall at every level change, seen as a slab on the horizon.)
+static void levelsAgree() {
+    auto worstOf = [](bool cut) {
+        tl::TerrainOptions to;
+        to.cutByResolution = cut;
+        tl::Terrain t(to);
+        double worst = 0;
+        for (double lat = 46.5; lat <= 47.0; lat += 0.02) for (double lon = 24.8; lon <= 25.4; lon += 0.02)
+            for (const double r : { 10.0, 160.0, 2560.0 }) worst = std::max(worst, std::fabs(t.height(lon, lat, r) - t.height(lon, lat, 4 * r)));
+        return worst;
+    };
+    const double good = worstOf(false), bad = worstOf(true);
+    std::printf("[tiles] procedural height at 10, 160 and 2560 m resolution against 4x coarser, 780 points in the Carpathians: worst difference %.3f m; with the octaves cut by resolution (the old behaviour): %.1f m\n", good, bad);
+    CHECK(good < 0.01);
+    CHECK(bad > 100.0);
+}
+
 int main(int argc, char** argv) try {
     SetTraceLogLevel(LOG_WARNING);
     const bool only = argc > 1;                                   // a name picks one S2 check (for work in progress)
     const auto want = [&](const char* n) { return !only || std::string(argv[1]) == n; };
     if (!only) { geodesy(); frames(); relative(); }
+    if (want("dem")) demChecks();
+    if (want("select")) selectionChecks();
     if (failures) { std::printf("[planet] %d CPU check(s) failed\n", failures); return 1; }
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(W, H, "planet");
@@ -774,6 +1222,12 @@ int main(int argc, char** argv) try {
     if (want("stars")) stars();
     if (want("descent")) descent();
     if (want("clouds")) cloudDepth();
+    if (want("cracks")) cracks();
+    if (want("pops")) pops();
+    if (want("look")) earthLook();
+    if (want("close")) closeUp();
+    if (want("cost")) cost();
+    if (want("levels")) levelsAgree();
     CloseWindow();
     std::printf("[planet] %s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

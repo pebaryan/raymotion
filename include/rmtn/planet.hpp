@@ -175,6 +175,12 @@ public:
     // The ground: see GroundOptions. Returns its anchor.
     g3d::Object3D* addGround(g3d::Scene& scene, const GroundOptions& options = {});
 
+    // A function run every frame by frame(), after the anchors are placed and before the planes are set: it puts
+    // things in `scene` for this camera (tiles::addTiles uses it). It returns how far from the camera it draws, in
+    // metres (0: nothing beyond the horizon), which the far plane covers.
+    using Hook = std::function<double(int t, g3d::Scene& scene, const View& view, const Camera& camera)>;
+    void addHook(Hook hook) { hooks_.push_back(std::move(hook)); }
+
     // The scene's frame at t (the camera's position is subtracted here, in double).
     View view(int t) const { return viewOf(camera(t), shape, cameraRelative); }
 
@@ -187,6 +193,7 @@ private:
     World() = default;
     struct Anchor { g3d::Object3D* object; std::function<Placement(int)> at; double bound; Placement fixed; bool isFixed; };
     std::vector<Anchor> anchors_;
+    std::vector<Hook> hooks_;
     struct GroundState;
     std::vector<std::shared_ptr<GroundState>> grounds_;
 };
