@@ -222,6 +222,7 @@ if(RAYMOTION_BUILD_EXAMPLES)
     examples/showcase/far_and_near.cpp
     examples/showcase/weather_day.cpp
     examples/showcase/spritestack_demo.cpp
+    examples/showcase/popup_book_demo.cpp
     examples/showcase/diagrams.cpp
     examples/showcase/particles.cpp
     examples/showcase/particles3d.cpp

@@ -200,6 +200,52 @@ Thumbnail candidate: frame 420 (trees and cloud up), tested at 320x180.
 - **Out of scope:** papercraft models and origami (shown in the examples); nested v-folds beyond
   what the spreads need.
 
+## 12b. As built (2026-12-05, `examples/showcase/popup_book_demo.cpp`)
+
+Where the film differs from the brief above:
+
+- **Holds.** Spread 0 and spread 2 are held at turn 0.5 and 2.5 (open 88 and 90 degrees) as the staging rule says, but
+  **spread 1 is held at turn 1.7 (open about 120 degrees)**, not 1.5. A v-fold stands on its bisector: at 90 degrees
+  its centre fold leans 45 degrees towards the reader and, from the usual camera, the tree is seen end-on (the script
+  example's "squashed tent"). At 120 degrees the trees stand tall. Leaf 1 therefore turns 0.5 -> 1.7 (9.0-10.8 s) and leaf
+  2 turns 1.7 -> 2.5 (16.5-18.3 s). During each hold `turn` breathes by +-0.022 (about +-4 degrees) so the gauges are alive.
+- **Fan 3.5 degrees**, page colour lightened, cover print `A DAY OUT` with a gilt frame, sun and house.
+- **House:** a box (dA 0.035, dB 0.065) with two windows cut in the WALL (hole `s` is negative: down from the wall's top),
+  not in the roof; frames and flower boxes are printed around the holes. The print is symmetric about the door, so the
+  strip's u direction does not matter.
+- **Trees (revised after review):** three v-folds with alphaA = alphaB = phiA = phiB = 60 degrees. phi = alpha is the only setting
+  that lies flat inside the closed book (with phi > alpha the centre fold swings out past the spine; it showed as a green
+  wedge beside the closed pile). At the 120-degree hold the centre fold stands about 81 degrees from the spine, so each fir is
+  upright, with the fold as its straight left edge (the amber trace sits on tree 0's fold). The two panels are mirror images
+  across the page bisector and both open towards +x, so the trees are placed at x = 0.056, 0.084, 0.110 (the closed footprint of a
+  fold of length L reaches L/2 to the left of its apex, so L is 0.110, 0.075, 0.095 and the apexes stay inside the page) and the
+  tree camera sits to the right (x 0.20) and far back (0.66 m, fov 24) to see into the V and to cut perspective shear.
+- **Cloud (revised):** supports 4.5 mm wide, wall 0.07 m (plate lower), x 0.134-0.200; the supports are printed with colour
+  stops measured off the lit render (sky at the plate, haze band, green hills, meadow at the foot, each darker than the page
+  because the posts face the lamp) so they all but vanish; the plate is white and scalloped. The backdrop's hills were pushed
+  down to the spine edge so the plate hangs in clear sky.
+- **Sky gradients:** `gradV` now draws 160 bands (the sunset 220, the sea 90) instead of 14-18; no banding is visible in the
+  sweep frames.
+- **Camera:** during the three holds (4.3-8.6 s house, 11.4-16.2 s trees, 19.6-23.4 s sun) the camera orbits +4.5, -4.0 and +4.0
+  degrees about the target and rises 3.5%, as `sin(pi * smoothstep)`, so it is back on its keyframe with zero speed at both ends.
+  Traces use the same camera function, so they stay on their folds.
+- **Pull tab:** the pivot is at (0.10, 0.065); the flap is an arm and a rayed disc; `flapAngle` falls from 218 to 120
+  degrees as the stroke goes 0 -> 38 mm, so the gauge shows the **swing** (flapAngle at 0 minus flapAngle at the stroke, 0 to 93
+  degrees), not the raw angle. The sea print puts the sky strip near the spine, so the sun crosses the horizon as it swings.
+- **Trace.** Amber lines are the book's own fold points (`Sheet::foldPoint` through `sheetMatrix` and `spreadFrame`),
+  projected with `g3d::project` from the same camera function the scene uses. Spread 0: the step's three folds with a pin at
+  each end (the fourth joint of the linkage, the spine, is hidden behind the box). Spread 1: tree 0's centre fold (thick) and
+  its two glue lines (thin). Spread 2: the link, with pins. They are 2D overlays, so they ignore occlusion; each is only
+  shown while its mechanism is in clear view.
+- **Lamp and desk:** warm directional key (extent 0.45 m, bias 0.0015) from the upper left, a faint cool fill, and a warm
+  bounce from below (the undersides of turning leaves would be black without it); a plank desk drawn once into a dynamic
+  texture, fog to the background colour.
+- **Cards.** Card 0 leaves at 2.4 s so it does not overlap card 1 (the brief's 2.8 s did). End card: API lines every 0.4 s
+  from 24.8 s, logo at 26.8 s, repo line at 27.2 s.
+- **Review frames used:** 15, 60, 90, 180, 270, 292 (frame 297 lands exactly when leaf 1, at about 26 degrees, is edge-on to
+  the camera and shows as a hairline; it is not a defect of the book), 315, 420, 495, 522, 550, 640, 660, 880.
+- Not done here: `tools/qc_sweep.py`, the muted/with-sound drafts, and `docs/popup-book-demo-qc.md` (QC is the reviewer's).
+
 ## 13. Approval
 
 | Gate | Reviewer | Date | Result |
