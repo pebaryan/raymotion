@@ -1,6 +1,6 @@
 # sprite-stack-city — authoring brief
 
-> Status: `draft`, rewritten 2026-12-03 for the fixed sprite stack (docs/spritestacks.md). Engine showcase for the g3d sprite
+> Status: `draft`, rewritten 2026-12-03 for the fixed sprite stack, revised 2026-12-05 as the 0.15 release demo (section 0) (docs/spritestacks.md). Engine showcase for the g3d sprite
 > stack (a solid built from horizontal slices of art, standing on the ground), in the house of `weather-day`.
 
 | | |
@@ -9,7 +9,7 @@
 | Story mode | `utility` |
 | Owner / agent | agent, per user instruction; owner review pending |
 | Status | `draft` |
-| Runtime target | 24 s (720 frames): ~20 s of city + a 4 s end card laid over the last shot |
+| Runtime target | 24 s (720 frames): 20.5 s of city + a 3.5 s end card laid over the last shot |
 | Platform / aspect | 1920x1080, 30 fps, engine demo |
 | Voice | none: a utility clip; the labels are the script |
 | Audience | someone who makes films with raymotion and wants to see what `g3d::SpriteStack` gives a scene: a whole city built from stacked 2D slices |
@@ -31,77 +31,95 @@
 
 n/a: 16:9 only.
 
+## 0. Revision 2026-12-05 (the 0.15 release demo)
+
+The first cut (review stills out/demo-ss/) had these faults, which this revision fixes:
+
+- No proof that a building is slices: the towers simply rose. Chapter 1 now shows the slice art
+  itself next to one tower, in sync with the slice being added.
+- Chapter 1 ("A plan") already showed the towers rising, so chapters 1 and 2 said the same thing.
+- The city was a clump of 12 buildings in the middle of a large empty plane; at the plan view it
+  filled a quarter of the frame. The plan now fills the frame: a ring of low-rise stacks, kerbs and
+  pavements round the core blocks.
+- The night gauge read `windows lit 67% of blocks` (a block share labelled as windows). It now
+  counts lit windows over all windows, from the art.
+- Night was flat: no light on the street. Lamps light the street at night (point lights or emissive
+  heads plus a light pool on the ground), and lit windows glow if the engine has a bloom filter.
+
+### 0b. As built (2026-12-05, where it differs from the plan below)
+
+- The hero is a glass tower (kind 2, 2.8 x 2.8 m, 10.5 m = 84 slices) at plan (3.65, 3.65); its glass rim shows on every slice
+  from row 2 to 21 of each 24-slice storey, so the big slice on the sheet shows windows on most frames.
+- Core: 16 blocks (four quadrants of four lots) between an avenue (x = 0), a cross street (z = 0) and a ring road at +-10.6 m;
+  outside the ring road a ring of 48 low-rise stacks (3.6-6.4 m). 87 SpriteStack objects in all (64 blocks, 18 props, 5 cars).
+- The paved plan is one 1024 px DynamicTexture over 44 x 44 m: pavement, a lot under each block, asphalt, kerbs, junctions, lane dashes.
+- Slice sheet: the hero's own `paint` is called for all 84 slices at the first draw into one texture; 15 thumbnails (every 6th slice
+  and the roof), the amber marker on the thumbnail of the latest slice at or below the one being added, a leader line to the
+  big copy of the exact slice being added, and `slice i / n` counted from `sliceMotionAt` (popStart + i x popStagger).
+- Night: seven of the eight lamps carry a `Light::point` (the scene allows eight lights, one is the sun) whose intensity follows
+  t; the lamp heads are emissive-bright texels. The 3D layer carries `Filter::film(0, 0.35, 70, 0.8)` for a gentle bloom on the
+  lit windows; it is on for the whole film so day and night share one tone curve.
+- Gauge `windows lit N of M` counts (floor, face, group, tier) window groups over every block with the art's own `windowOn` rule:
+  M = 1896, N = 718 at night. `stacks` / `slices` count the SpriteStack objects with slices shown at frame t (87 / 4224 when complete).
+- The repo line on the end card was broken in the first cut (its ramp read the wrong clock); it now lands at 2.7 s of the end card.
+
 ## 1. One sentence
 
 > This is a film about **a city drawn as 2D slices** that makes the viewer **see that sprite
-> stacking turns slices of art into solid buildings with walls and windows** by **building
-> every tower out of 60 to 210 slices, rising floor by floor, then flying the camera from a plan view to the isometric angle and down to street level while
-> the labels read the layout's own numbers.**
+> stacking turns pictures into solid buildings** by **showing one tower's slice pictures beside
+> it as it rises slice by slice, then pulling back to a whole city of stacks (buildings, lamps,
+> trees, cars) that goes to night while the labels read the layout's own numbers.**
 
 ## 2. One-line argument
 
-> The city is a stack of slices: each building is N horizontal slices of art whose rims are the walls,
-> it stands on the ground with nothing tipped, and every number on screen is the layout's own.
+> A building here is a stack of pictures: show the pictures, add them one by one, and a solid city
+> stands on the ground, day or night.
 
 ## 3. Chapters
 
-Film time in seconds (frames at 30 fps in brackets). One continuous shot: chapters are beats
-inside it, not cuts. The camera eases from a plan view to the isometric angle (chapter 2) and drops to street level at the end of chapter 3.
+Film time in seconds (frames at 30 fps). One continuous shot; chapters are beats inside it.
 
 | # | Time (s) | Chapter | On-screen text | Visual action | Proof object | Sound cue |
 | --- | --- | --- | --- | --- | --- | --- |
-| 1 | 0.0-6.0 (0-180) | "A plan" | `A plan` card; `N blocks` gauge | top-down-ish view of the flat city plan: blocks and streets, no height yet; towers pop in slice by slice, bottom-up | **block gauge** (block count from the layout); the pop itself is the proof that each tower is slices | a soft pad; tick per slice pop |
-| 2 | 6.0-13.0 (180-390) | "The stack" | `The stack` card; `slices/tower` gauge, `tallest N slices (M m)` tag | the camera eases up to the isometric angle; walls and windows read on every face; the stepped towers show their set-backs | **slice gauge** (slices per tower, from the stack structs) and the **tallest tag** (max height, slices and metres from the slice pitch) | pad swells; a low kick when the city stands complete |
-| 3 | 13.0-20.0 (390-600) | "Night" | `Night` card; `lit N %` gauge | the sun sets (low, bluish light, sky darkens); windows light up in two beats (dusk, night); the camera drops to street level | **lit-window gauge** (share of lit windows, computed from the layout's lit set at draw time) | pad darkens to a minor; bell per lit block |
-| 4 | 20.0-24.0 (600-720) | End card | `ONE CITY. MANY SLICES.` and the API lines | the shot dims under a scrim; the lines come in one at a time; logo and repo line | none (packaging) | the pad resolves |
+| 1 | 0.0-7.0 (0-210) | "Slices" | `Slices` / `one building is a stack of pictures, drawn bottom to top` / `stack->paint(i, n, slice) · popIn` | close three-quarter view of ONE hero tower (about 72-100 slices, fills the right half of the frame); it rises slice by slice from 0.6 s to about 5 s; nothing else built yet (the ground plan is visible, empty) | **the slice sheet**: a panel on the left showing the hero tower's slice pictures as a vertical strip of thumbnails (every k-th slice, bottom at the bottom, drawn from the same art as the stack), a marker on the slice being added this frame, and a counter `slice i / n` computed from popStart + i x popStagger | tick per added thumbnail row |
+| 2 | 7.0-14.0 (210-420) | "A city" | `A city` / `every building, lamp, tree and car is its own stack` / `one SpriteStack per object · Scene::add` | the camera pulls up and back to the isometric angle; the rest of the city rises around the hero (staggered, about 4 s); props pop; cars start to drive; the low-rise ring fills the frame edge | gauges: `stacks N` (count of SpriteStack objects in the scene, read at draw time) and `slices N` (sum of their slice counts) | pad swells; a low kick when the city stands complete |
+| 3 | 14.0-20.5 (420-615) | "Night" | `Night` / `a second set of pictures: the same stacks, windows lit` / `stack->variant` | dusk then night (variant 1 then 2); windows light; street lamps light pools on the street; the camera drops to street level from 17.0 s | gauge `windows lit N of M` (lit window texel groups over all window groups, from the layout and the art rule) | pad to minor; a bell per lit block |
+| 4 | 20.5-24.0 (615-720) | End card | `ONE CITY. EVERYTHING A STACK.` + API lines | the street shot dims under a scrim; lines one at a time; logo; repo line | none (packaging) | the pad resolves |
 
-One idea per chapter: 1 the city starts as a plan, 2 it is a stack of slices, 3 it is a city at
-night, 4 packaging. The proof column is never "caption".
+One idea per chapter: 1 a building is slices, 2 a city of them, 3 variants (night), 4 packaging.
 
 ### 3b. Reveal map (text-only cue map)
 
-No voice. An anchor is a layout/scene event (a tower's first slice, the camera reaching the
-isometric angle, the sun setting). Cards lead the change they name by 0.20-0.40 s; readouts
-follow their event by 0.2-0.4 s. Every unit holds at least 0.8 s before the next entrance; one
-entrance at a time. Times are film seconds.
+Cards lead the change they name by 0.20-0.40 s; readouts follow their card by at least 0.6 s; one
+entrance at a time; holds of at least 0.8 s.
 
 | Scene | Unit | Anchor (beat) | Visual start | Lands | Hold |
 | --- | --- | --- | --- | --- | --- |
-| 1 | the shot itself, no text | film start: the plan, towers popping | 0.0 | 0.0 | 1.2 |
-| 1 | card `A plan` | first tower's top slice | 0.4 | 0.8 | to 5.6 |
-| 1 | `N blocks` gauge | card in | 0.6 | 1.0 | to 5.6 |
-| 2 | card `The stack` | camera starts easing up | 5.8 | 6.2 | to 12.6 |
-| 2 | `slices/tower` gauge + `tallest` tag | the camera reaches the isometric angle | 6.4 | 6.8 | to 12.6 |
-| 3 | card `Night` | sun starts to set | 12.8 | 13.2 | to 19.6 |
-| 3 | `lit N %` gauge | first window lights | 13.4 | 13.8 | to 19.6 |
-| 4 | end card | last chapter ends | 20.0 | 20.4 | to 24.0 |
+| 1 | the shot, empty plan, no text | film start | 0.0 | 0.0 | 0.4 |
+| 1 | card `Slices` | the hero's first slice (0.6 s) | 0.3 | 0.6 | to 6.6 |
+| 1 | slice sheet panel + counter | card in | 1.0 | 1.3 | to 6.6 |
+| 2 | card `A city` | the camera starts to pull back (7.0 s) | 6.8 | 7.1 | to 13.6 |
+| 2 | gauges `stacks`, `slices` | first neighbour rises | 7.8 | 8.1 | to 13.6 |
+| 3 | card `Night` | dusk starts (14.0 s) | 13.8 | 14.1 | to 16.8 |
+| 3 | gauge `windows lit` | first window lights | 14.6 | 14.9 | to 20.1 |
+| 4 | end card | 20.5 s | 20.5 | 20.9 | to 24.0 |
+
+The night card leaves at 16.8 s so the street-level shot is clear of the card.
 
 ## 4. Script
 
-Voice: none. The caption texts are the script:
-
-| # | Caption text | Frames | Notes |
-| --- | --- | --- | --- |
-| 1 | `A plan` / `the city starts flat: blocks and streets` / `SpriteStack::popIn`, one stack per building | 12-170 | card + block gauge |
-| 2 | `The stack` / `each building is N horizontal slices of art, drawn as one solid that stands on the ground` / `paint(i, n, slice) and the slice rim is the wall` | 174-380 | card + slice gauge + tallest tag |
-| 3 | `Night` / `the sun goes down, the windows light and the camera drops to the street` / `SpriteStack::variant and the layout's lit set` | 384-590 | card + lit gauge |
-| 4 | `ONE CITY. MANY SLICES.` + API lines | 600-720 | end card |
-
-Cue map: card windows in the chapter table above; gauges enter 0.4 s after their card and hold
-to the card's out; end card at 20.0 s.
+Voice: none. The caption texts in the chapter table are the script (under 20 words a card).
 
 ## 5. Sources and claims
 
 | Claim / number | Value used | Source | On-screen? | Exact or illustrative? |
 | --- | --- | --- | --- | --- |
-| block count | computed from the layout array | `CITY` blocks table in code | gauge label | exact (layout) |
-| slices per tower | tower profile table | `towerSlices(h)` in code | gauge label | exact (layout) |
-| tallest tower | max over the layout, slices and metres = slice count x 0.125 m | layout + `slicesFor(h)` (0.125 m a slice) | tag | exact (layout) |
-| lit-window share | lit set size / window count | layout's lit windows, read at draw time | gauge label | exact (layout) |
+| slice i / n | popStart + i x popStagger against the frame | the hero stack's own pop settings | counter | exact |
+| stacks in the scene | count of SpriteStack objects | the scene, read at draw time | gauge | exact |
+| total slices | sum of their `slices` | the scene | gauge | exact |
+| windows lit N of M | lit window groups / window groups | the layout's lit rule (`litShare`, block lit flags) evaluated over the art | gauge | exact |
 
-All values are the demo's own layout, computed at draw time — no external claims, nothing to
-source beyond the code. No "illustrative" labels needed because no historical/statistical
-claim is made.
+No claims about the world; nothing to source beyond the code.
 
 ## 6. Visual system
 
@@ -111,7 +129,7 @@ claim is made.
 | Type | `fonts::ui(true/false)` bold/regular (Inter); card title 60, note 28, call 26; gauge number 52, label 24, unit 26; end card 96 — same scale as `weather-day` |
 | Margins / safe area | 64 px margins; caption card bottom-left 186 px tall; gauges top-right, 380 px wide, 112 px pitch |
 | HUD / persistent frame | none beyond the caption card and gauges; the motif is the slice edge, visible at every silhouette |
-| Motion grammar | card in/out 0.4 s ease; gauges rise 0.4 s; towers rise floor by floor (popDur 10, stagger 100 / slices, so each takes about 100 frames); no turntable; camera eases from plan view to isometric over chapter 2 and to street level over 16.2-19 s |
+| Motion grammar | card in/out 0.4 s ease; gauges rise 0.4 s; towers rise floor by floor (popDur 10, stagger 100 / slices, so each takes about 100 frames); no turntable; camera starts close on the hero (chapter 1), pulls back to isometric over chapter 2 and drops to street level over 17.0-19.5 s |
 | Motif | the slice as wall: the facade of every tower is the rims of its slices |
 
 ### 6b. Metaphor map
@@ -145,33 +163,47 @@ Clean-machine test: `raymotion list` from any directory must not touch GL or the
 
 | Frame | Picture event | Sound event | Source of truth |
 | --- | --- | --- | --- |
-| 12-170 | chapter 1 card + block gauge; towers pop | ticks per pop | chapter table |
-| 180 | chapter 2 card | pad swell | chapter table |
-| 192 | gauges + tallest tag | | chapter table |
-| ~300 | the city stands complete in daylight | kick | popIn ends (start + 100 frames) |
-| 390 | chapter 3 card, sun sets | pad to minor | chapter table |
-| 402 | lit gauge | bells per lit block | layout lit set |
-| 600 | end card | pad resolves | chapter table |
+| 18-150 | hero tower rises; sheet marker climbs | tick per thumbnail row | hero popStart / popStagger |
+| 210 | chapter 2 card; camera pulls back | pad swell | chapter table |
+| 234-354 | neighbours rise | ticks, sparse | their popStart |
+| ~360 | city complete | kick | last popIn end |
+| 420 | dusk (variant 1) | pad to minor | chapter table |
+| 450 | night (variant 2) | bells per lit block | layout lit set |
+| 510 | camera starts down | | chapter table |
+| 615 | end card | pad resolves | chapter table |
 
 ## 10. Still frames to review
 
 | Frame | Chapter | What must be true |
 | --- | --- | --- |
-| 30 | 1 | plan view, first tower popping, card + block gauge in safe area, no overlap |
-| 240 | 2 | isometric angle reached, walls and windows on every tower side, set-backs on the stepped towers, slice gauge + tallest tag readable |
-| 480 | 3 | night sky, windows lit, lit gauge matches the visible lit count (lit blocks only), low light; frame 600: street-level camera |
-| 660 | 4 | end card lines in, logo + repo line, scrim over the city |
-| from MP4 | all | one encoded frame per chapter extracted from the final MP4 |
+| 20 | 1 | empty plan, hero's first slices, card landing, no panel yet |
+| 90 | 1 | hero half risen; sheet panel shows the thumbnails; the marker sits on the thumbnail of the slice now being added (compare art) |
+| 180 | 1 | hero complete, counter `n / n` |
+| 300 | 2 | camera mid pull-back, neighbours rising, gauges readable |
+| 400 | 2 | isometric, whole city: the plan fills the frame (no large empty plane), cars on the road |
+| 470 | 3 | night, windows lit, street lamps lighting the ground, gauge matches |
+| 590 | 3 | street level, clear of text |
+| 680 | 4 | end card complete |
+| from MP4 | all | one encoded frame per chapter |
+
+Thumbnail candidate: frame 470.
+
+## 10b. Scene review ledger
+
+| Scene | Review asset | Reveal / sync notes | Approved? | Re-render |
+| --- | --- | --- | --- | --- |
+| 1-4 | 2-3 stills each from the final build | | | |
 
 ## 11. Acceptance checks
 
 - [ ] `raymotion list` works from any directory; the comp appears.
-- [ ] The city stands on the ground with no tipping or counter-rotation (stack position = plan position), isometric camera, then a street-level camera.
-- [ ] Walls with windows are visible on every tower side at frames 240, 480 and 600; no background shows inside a tower's silhouette.
-- [ ] Every gauge number is computed at draw time from the layout (not typed).
+- [ ] The slice sheet shows the same art as the tower (same colours, windows on the rim rows), and the marker is in sync with the slice being added.
+- [ ] The city stands on the ground with no tipping; the plan view fills the frame.
+- [ ] Walls with windows on every tower side at 400, 470 and 590; no background inside a tower's silhouette.
+- [ ] Every gauge number computed at draw time.
 - [ ] Text-only cue map holds: one entrance at a time, 0.2-0.4 s leads, holds >= 0.8 s.
-- [ ] End card + logo + repo line present; sound generated via `c.assets`; render has audio.
-- [ ] Final MP4 ffprobe'd (1920x1080@30, 24 s), decoded fully, loudness/true peak logged, one encoded frame per chapter extracted and reviewed.
+- [ ] End card + logo + repo line; sound via `c.assets`; render has audio.
+- [ ] Final MP4 ffprobe'd (1920x1080@30, 24 s), full decode, loudness/true peak logged, frames extracted from the MP4, `tools/qc_sweep.py` run and every flag answered; QC in `docs/sprite-stack-city-qc.md`.
 
 ## 12. Risks / non-goals
 
