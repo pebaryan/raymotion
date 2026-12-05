@@ -1,0 +1,195 @@
+// rmtn/planet.hpp -- planet:: a whole Earth and a street in one scene (docs/planet.md).
+//
+//     auto world = planet::World::create();
+//     world->camera = [](int t) {                               // pure in t, in double precision
+//         return planet::Camera::at({ 16.37, 48.21, 3 }, 90, -5);   // lon, lat, metres; heading, pitch
+//     };
+//     auto scene = std::make_shared<g3d::Scene>();
+//     world->attach(*scene);                                    // camera-relative rendering + logarithmic depth
+//     world->addGround(*scene);                                 // the Earth at its true size
+//     g3d::Object3D* spot = world->place(*scene, { 16.37, 48.21, 0 });
+//     spot->add(g3d::Geometry::box(1, 1, 1), {})->position = { 0, 0.5f, 0 };   // a 1 m cube on the ground
+//
+// The problem: a float holds 7 digits. A planet is 6.4e6 m across, so a float position on it is
+// good to 0.5 m, and the ordinary depth buffer cannot hold 0.05 m and 10 000 km together. So:
+//   - Positions are double (DVec3, Geo) in ECEF: the origin at the planet's centre, x through
+//     lon 0 lat 0, y through lon 90, z through the north pole, metres.
+//   - Every frame the camera's position is subtracted IN DOUBLE, and only the difference goes to
+//     the GPU as a float: the g3d camera sits at the origin, an object 3 m away is at 3 m.
+//   - The scene's axes are those of the place under the camera: +x east, +y up, -z north (the
+//     ordinary g3d world, so lights, hemisphere ambient, `sky` and fog still mean what they do).
+//   - Scene::logDepth writes a logarithmic depth.
+// Everything is a pure function of t: the camera is a function, the anchors are functions.
+#pragma once
+#include <cmath>
+#include <functional>
+#include <memory>
+#include <vector>
+#include "scene3d.hpp"
+
+namespace rmtn {
+namespace planet {
+
+constexpr double radius = 6371000.0;               // the sphere's radius, metres (the clouds' and the sea's too)
+constexpr double wgs84A = 6378137.0;               // the ellipsoid's equatorial radius
+constexpr double wgs84F = 1.0 / 298.257223563;     // and its flattening
+constexpr double kPi = 3.14159265358979323846;
+static_assert((double)g3d::Clouds::kPlanetRadius == radius && (double)g3d::Water::kPlanetRadius == radius,
+              "planet::radius is the 0.14 weather's planet radius");
+
+struct DVec3 { double x = 0, y = 0, z = 0; };
+inline DVec3 operator+(DVec3 a, DVec3 b) { return { a.x + b.x, a.y + b.y, a.z + b.z }; }
+inline DVec3 operator-(DVec3 a, DVec3 b) { return { a.x - b.x, a.y - b.y, a.z - b.z }; }
+inline DVec3 operator*(DVec3 a, double s) { return { a.x * s, a.y * s, a.z * s }; }
+inline DVec3 operator*(double s, DVec3 a) { return a * s; }
+inline DVec3 operator-(DVec3 a) { return { -a.x, -a.y, -a.z }; }
+inline double dot(DVec3 a, DVec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+inline DVec3 cross(DVec3 a, DVec3 b) { return { a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x }; }
+inline double length(DVec3 a) { return std::sqrt(dot(a, a)); }
+inline DVec3 normalize(DVec3 a) { const double l = length(a); return l > 0 ? a * (1 / l) : a; }
+
+// A place: longitude east and latitude north in degrees, altitude in metres above the surface.
+struct Geo { double lon = 0, lat = 0, alt = 0; };
+
+// The surface the altitude is measured from: a sphere of `planet::radius` (the default, and what the
+// weather uses), or the WGS84 ellipsoid (geodetic latitude, altitude above the ellipsoid).
+enum class Shape { Sphere, WGS84 };
+
+DVec3 toEcef(const Geo& g, Shape shape = Shape::Sphere);
+Geo toGeo(const DVec3& p, Shape shape = Shape::Sphere);
+
+// The local frame at a place: unit vectors east, north and up (the surface normal), and the
+// place's ECEF position.
+struct Frame { DVec3 origin, east, north, up; };
+Frame enu(const Geo& g, Shape shape = Shape::Sphere);
+
+// Where a pose looks: `heading` degrees clockwise from north, `pitch` up from the horizon, `roll` about the
+// line of sight (positive: the right side down). Unit vectors in ECEF.
+struct Pose { DVec3 forward, up; };
+Pose pose(const Frame& f, double heading, double pitch = 0, double roll = 0);
+
+// ---- the camera
+
+// Where the near and far planes go (float, as the GPU takes them).
+struct Planes { float nearPlane, farPlane; };
+
+struct Camera {
+    DVec3 position{ radius + 1000, 0, 0 };     // ECEF, metres
+    DVec3 forward{ -1, 0, 0 }, up{ 0, 0, 1 };  // unit vectors
+    float fov = 45;                            // vertical, degrees
+
+    // At a place, looking along a heading and pitch (degrees, as pose()).
+    static Camera at(const Geo& g, double heading = 0, double pitch = 0, double roll = 0, float fov = 45, Shape shape = Shape::Sphere);
+    // At `eye` (ECEF), looking at `target` with `up` as the hint for the top of the frame.
+    static Camera lookAt(const DVec3& eye, const DVec3& target, const DVec3& up, float fov = 45);
+    // `distance` metres from the surface point `target` (alt = its height), looking at it from
+    // `heading` (the side the camera is on, degrees clockwise from north: 180 = south of it) and
+    // `elevation` degrees above its horizon: 90 looks straight down.
+    static Camera orbit(const Geo& target, double distance, double heading, double elevation, float fov = 45, Shape shape = Shape::Sphere);
+
+    double altitude(Shape shape = Shape::Sphere) const { return toGeo(position, shape).alt; }
+    // The distance to the horizon of the sphere (0 below its surface).
+    double horizon() const { return std::sqrt(std::max(0.0, dot(position, position) - radius * radius)); }
+};
+
+// The planes for a camera that must show things as near as `nearest` metres and the planet's whole
+// visible surface: the far plane is the horizon (the surface beyond it is hidden) with a margin, or
+// `reach` (the farthest thing you place, in metres from the camera) if that is farther.
+Planes planes(const Camera& c, double nearest = 0.05, double reach = 0);
+
+// ---- the render frame of one frame
+
+// The frame the scene is drawn in at one moment: origin at the camera, axes of the place below it.
+struct View {
+    Camera camera;
+    DVec3 origin;                              // subtracted (in double) from every point: the camera's position
+    DVec3 east, up, south;                     // ECEF unit vectors that are the scene's +x, +y, +z
+    double altitude = 0;                       // of the camera over the sphere
+    DVec3 local(const DVec3& ecef) const;      // an ECEF point in the scene's frame, in double
+    Vector3 point(const DVec3& ecef) const;    // the same as the GPU gets it: double subtraction, then float
+    Vector3 direction(const DVec3& ecefDir) const;
+    DVec3 toEcef(Vector3 local) const;         // the way back
+    Vector3 centre() const { return point({ 0, 0, 0 }); }   // the planet's centre: (0, -(R + altitude), 0)
+};
+// The frame for camera `c`. With cameraRelative false (a diagnostic: what rendering without this module
+// does) the origin is the planet's centre and the axes are ECEF's, so every position goes to the GPU as a
+// float of its absolute coordinates.
+View viewOf(const Camera& c, Shape shape = Shape::Sphere, bool cameraRelative = true);
+
+// ---- the world: ties a camera path, anchored objects and the ground to one g3d scene
+
+// Where an anchor stands at a frame: a place and a heading (the anchor's -z points there, clockwise from
+// north), pitch (nose up) and roll (right side down), degrees. An object's own axes are then the render
+// frame's: x east, y up, -z north at heading 0.
+struct Placement { Geo geo; double heading = 0, pitch = 0, roll = 0; };
+
+// The test planet: a sphere at true size drawn as one polar mesh of rings round a centre, each ring
+// `growth` times wider than the last, from `inner` metres out to the antipode (11 000 vertices). Vertices
+// are floats relative to the centre, so the ground under the camera has no jitter; the centre follows the
+// camera or stays at a chosen place. Vertex colours from `colour`. Tiles with their own origins, terrain
+// and imagery are S3; this is what S1 needs to stand things on. Sphere only.
+struct GroundOptions {
+    bool follow = true;                         // the centre is the point under the camera
+    Geo centre;                                 // else here (alt ignored)
+    int segments = 72;                          // round the centre
+    double inner = 0.5;                         // metres: the first ring
+    double growth = 1.12;
+    std::function<Color(double lon, double lat)> colour;   // empty: Natural Earth 110m land and sea, ice at the poles
+    g3d::Material material;                     // multiplied with the vertex colours
+    GroundOptions();
+};
+
+class World : public std::enable_shared_from_this<World> {
+public:
+    static std::shared_ptr<World> create(Shape shape = Shape::Sphere) { auto w = std::shared_ptr<World>(new World); w->shape = shape; return w; }
+
+    Shape shape = Shape::Sphere;
+    std::function<Camera(int t)> camera;        // the camera path: required, pure in t
+    double nearest = 0.05;                      // metres: the nearest thing that must draw (the near plane)
+    bool logDepth = true;                       // set Scene::logDepth in attach()
+    bool cameraRelative = true;                 // false: float absolute positions, as without this module (tests only)
+    // The sun: the unit vector (ECEF) towards it at frame t. With `sunLight` >= 0 that scene light shines
+    // from there, and (if it casts shadows) its shadow map follows the camera: it is centred on the point
+    // the camera looks at when that is on the ground within 8 x shadowExtent, else on the ground under it.
+    std::function<DVec3(int t)> sun;
+    int sunLight = -1;
+
+    // For scripts and tests that assign the camera or the sun from values each frame.
+    void fixCamera(const Camera& c) { camera = [c](int) { return c; }; }
+    void fixSun(const DVec3& towardsSun, int light) { sun = [towardsSun](int) { return towardsSun; }; sunLight = light; }
+
+    // Takes over the scene's camera and puts every anchor where it lies this frame (Scene::relative). Call once.
+    void attach(g3d::Scene& scene);
+    // A group at a place, re-placed every frame camera-relative: add the things that stand there to the
+    // returned object, in metres (x east, y up, -z north at heading 0). `bound` is a radius in metres that holds
+    // everything on it: it only widens the far plane when the anchor is farther than the horizon.
+    g3d::Object3D* place(g3d::Scene& scene, const Placement& at, double bound = 0);
+    g3d::Object3D* place(g3d::Scene& scene, std::function<Placement(int t)> at, double bound = 0);
+    // Moves a static anchor (an `up` callback may call this each frame: it assigns, it does not add).
+    void move(g3d::Object3D* anchor, const Placement& at);
+    // The ground: see GroundOptions. Returns its anchor.
+    g3d::Object3D* addGround(g3d::Scene& scene, const GroundOptions& options = {});
+
+    // The scene's frame at t (the camera's position is subtracted here, in double).
+    View view(int t) const { return viewOf(camera(t), shape, cameraRelative); }
+
+    // The hook itself, public so a test can drive it: sets `cam`, the anchors and the sun for frame t.
+    void frame(int t, g3d::Scene& scene, g3d::Camera& cam);
+
+private:
+    World() = default;
+    struct Anchor { g3d::Object3D* object; std::function<Placement(int)> at; double bound; Placement fixed; bool isFixed; };
+    std::vector<Anchor> anchors_;
+    struct GroundState;
+    std::vector<std::shared_ptr<GroundState>> grounds_;
+};
+
+// ---- helpers shared with the tests
+
+// The Euler rotation (degrees, Object3D::rotation) that turns an object's +z to `forward` and its +y to `up`
+// as the scene sees them: what an anchor gets.
+Vector3 eulerFor(Vector3 forward, Vector3 up);
+// The polar ring angles of GroundOptions (radians from the centre, 0 first, pi last).
+std::vector<double> groundRings(double inner, double growth);
+
+} } // rmtn::planet

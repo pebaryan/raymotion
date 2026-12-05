@@ -29,6 +29,7 @@
 #include "rmtn/subtitles.hpp"
 #include "rmtn/textfx.hpp"
 #include "rmtn/scene3d.hpp"
+#include "rmtn/planet.hpp"
 #include "rmtn/render3d.hpp"
 #include "rmtn/render.hpp"
 #include "rmtn/city.hpp"
@@ -1739,6 +1740,18 @@ ux,uy,uz}
 if(!std::isfinite(lon)||!std::isfinite(lat)||lat < -90||lat>90||!std::isfinite(distance)||distance<=0)throw std::runtime_error("globe camera needs finite longitude, latitude -90..90 and positive distance"); globe::look(value->camera,{
 lon,lat}
 ,distance); }
+    // planet:: (docs/planet.md): the scene's world in double precision. Each call assigns, so a Scene3D.up function may make them every frame.
+    std::shared_ptr<planet::World> planetWorld;
+    planet::World& planetOf(){if(!planetWorld){planetWorld=planet::World::create();planetWorld->fixCamera(planet::Camera{});planetWorld->attach(*value);}return *planetWorld;}
+    static void planetPlace3(double lon,double lat,double alt,const char* what){if(!std::isfinite(lon)||!std::isfinite(lat)||!std::isfinite(alt)||lat<-90||lat>90||alt<-1e4||alt>1e9)throw std::runtime_error(std::string(what)+" needs finite longitude, latitude -90..90 and altitude -10000..1e9 metres");}
+    void planetCamera(double lon,double lat,double alt,double heading,double pitch,double roll,float fov){planetPlace3(lon,lat,alt,"planetCamera");if(!std::isfinite(heading)||!std::isfinite(pitch)||!std::isfinite(roll)||!std::isfinite(fov)||fov<=1||fov>=179)throw std::runtime_error("planetCamera needs finite angles and a field of view between 1 and 179 degrees");planetOf().fixCamera(planet::Camera::at({lon,lat,alt},heading,pitch,roll,fov));}
+    void planetOrbit(double lon,double lat,double alt,double distance,double heading,double elevation,float fov){planetPlace3(lon,lat,alt,"planetOrbit");if(!std::isfinite(distance)||distance<=0||distance>1e10||!std::isfinite(heading)||!std::isfinite(elevation)||!std::isfinite(fov)||fov<=1||fov>=179)throw std::runtime_error("planetOrbit needs a distance of 0..1e10 metres, finite angles and a field of view between 1 and 179 degrees");planetOf().fixCamera(planet::Camera::orbit({lon,lat,alt},distance,heading,elevation,fov));}
+    void planetDepth(bool logarithmic){planetOf().logDepth=logarithmic;}
+    void planetNearest(double metres){if(!std::isfinite(metres)||metres<=0.001||metres>1e6)throw std::runtime_error("planetNearest must be between 0.001 and 1000000 metres");planetOf().nearest=metres;}
+    void planetSun(double lon,double lat,int light){planetPlace3(lon,lat,0,"planetSun");if(light<0||light>=(int)value->lights.size())throw std::runtime_error("planetSun needs the index of an existing light");planetOf().fixSun(planet::enu({lon,lat,0}).up,light);}
+    void planetGround(bool follow,double lon,double lat){planetPlace3(lon,lat,0,"planetGround");planet::GroundOptions o;o.follow=follow;o.centre={lon,lat,0};planetOf().addGround(*value,o);}
+    ScriptObject3D* planetPlace(double lon,double lat,double alt,double heading,double pitch,double roll){planetPlace3(lon,lat,alt,"planetPlace");auto* o=new ScriptObject3D();o->owner=value;o->value=planetOf().place(*value,planet::Placement{{lon,lat,alt},heading,pitch,roll});return o;}
+    void planetMove(ScriptObject3D* anchor,double lon,double lat,double alt,double heading,double pitch,double roll){if(!anchor||!anchor->value)throw std::runtime_error("planetMove needs an anchor from planetPlace");planetPlace3(lon,lat,alt,"planetMove");try{planetOf().move(anchor->value,planet::Placement{{lon,lat,alt},heading,pitch,roll});}catch(const std::invalid_argument& e){throw std::runtime_error(e.what());}}
     void cameraPlanes(float nearPlane,float farPlane){
 if(!std::isfinite(nearPlane)||!std::isfinite(farPlane)||nearPlane<=0||farPlane<=nearPlane)throw std::runtime_error("camera clipping planes need 0 < near < far"); value->camera.nearPlane=nearPlane; value->camera.farPlane=farPlane; }
     void orthographic(float height){
@@ -7470,6 +7483,14 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("Sheet","float panelArea(int panel)",asMETHOD(ScriptSheet,panelArea),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Sheet","float point(int panel, float u, float v, int axis)",asMETHOD(ScriptSheet,point),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addSheet(Sheet@ paper)",asMETHOD(ScriptScene3D,addSheet),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetCamera(double lon, double lat, double altitude, double heading = 0, double pitch = 0, double roll = 0, float fov = 45)",asMETHOD(ScriptScene3D,planetCamera),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetOrbit(double lon, double lat, double altitude, double distance, double heading = 180, double elevation = 30, float fov = 45)",asMETHOD(ScriptScene3D,planetOrbit),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetDepth(bool logarithmic)",asMETHOD(ScriptScene3D,planetDepth),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetNearest(double metres)",asMETHOD(ScriptScene3D,planetNearest),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetSun(double subsolarLon, double subsolarLat, int light)",asMETHOD(ScriptScene3D,planetSun),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetGround(bool follow = true, double lon = 0, double lat = 0)",asMETHOD(ScriptScene3D,planetGround),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ planetPlace(double lon, double lat, double altitude = 0, double heading = 0, double pitch = 0, double roll = 0)",asMETHOD(ScriptScene3D,planetPlace),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetMove(Object3D@ anchor, double lon, double lat, double altitude = 0, double heading = 0, double pitch = 0, double roll = 0)",asMETHOD(ScriptScene3D,planetMove),asCALL_THISCALL));
         check(e->RegisterObjectType("PopupCard",0,asOBJ_REF));
         check(e->RegisterObjectBehaviour("PopupCard",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptPopupCard,addRef),asCALL_THISCALL));
         check(e->RegisterObjectBehaviour("PopupCard",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptPopupCard,release),asCALL_THISCALL));

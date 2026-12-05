@@ -1006,6 +1006,15 @@ void main() {
 // mip level, so a card that is mostly holes keeps its coverage far away (after Ben Golus,
 // "Anti-aliased Alpha Test", 2017).
 const char* CUTOUT_FS = R"(
+// Logarithmic depth (Scene::logDepth, planet.hpp): the lit and g-buffer programs are compiled with LOG_DEPTH
+// and write depth = log2(1 + w) / log2(1 + far) per fragment, with w = the view distance along the axis
+// (1 / gl_FragCoord.w, perspective-correct). `logC` = 1 / log2(1 + far). Other programs leave it empty.
+#ifdef LOG_DEPTH
+uniform float logC;
+#define WRITE_LOG_DEPTH() gl_FragDepth = clamp(log2(1.0 + 1.0 / gl_FragCoord.w) * logC, 0.0, 1.0)
+#else
+#define WRITE_LOG_DEPTH()
+#endif
 uniform float alphaCutoff;
 // The uv's screen derivatives, taken first thing in main: after a discard (a cut-out's
 // edge, a screen-door fade) derivatives and implicit-lod texture reads are undefined, and
@@ -1312,6 +1321,7 @@ vec3 hatch(vec3 albedo, vec3 n) {
 
 )" R"(
 void main() {
+    WRITE_LOG_DEPTH();
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);           // before any discard (see uvDx)
     posDx = dFdx(fragPos); posDy = dFdy(fragPos);
     texDx = uvDx; texDy = uvDy;
@@ -1526,6 +1536,7 @@ vec2 octEncode(vec3 n) {
     return e * 0.5 + 0.5;
 }
 void main() {
+    WRITE_LOG_DEPTH();
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);
     if (fadedAway(fragFade)) discard;
     if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragColor.a, fragTexCoord)) discard;
@@ -1784,6 +1795,8 @@ struct Gpu {
     int depthSkinned = -1, depthBones = -1;
     int cutoff[3] = { -1, -1, -1 };      // alphaCutoff in the lit, depth and g-buffer programs
     int wetMat = -1;                     // the lit program's wetMat: whether this material takes the ground's weather
+    bool logDepth = false;               // the lit and g-buffer programs are the LOG_DEPTH variants (Scene::logDepth)
+    int logC = -1, logCG = -1;           // their logC uniform (1 / log2(1 + far)), -1 when ordinary
     Shader inst[3]{};                    // lit, depth, gbuf, for DrawMeshInstanced
     std::array<int, 32> instLocs[3]{};
     InstLocs il[3];
@@ -1893,31 +1906,39 @@ void releaseGpu() {
     gpu = Gpu{};
 }
 
-void ensureGpu() {
-    if (gpu.ready) return;
-    const std::string head = std::string(SKIN_VS_HEAD) + FIELD_VS;
-    auto splice = [](std::string src) {
-        for (const auto& [marker, text] : { std::pair<const char*, const char*>{ "//@WATER_COMMON@", WATER_COMMON },
-                                            { "//@RIPPLE_FS@", RIPPLE_FS }, { "//@WATER_FS@", WATER_FS }, { "//@WATER_BODY_FS@", WATER_BODY_FS }, { "//@WAKE_FS@", WAKE_FS }, { "//@WATER_SURFACE_FS@", WATER_SURFACE_FS }, { "//@WET_FS@", WET_FS }, { "//@CUTOUT_FS@", CUTOUT_FS } }) {
-            const size_t at = src.find(marker);
-            if (at != std::string::npos) src.replace(at, std::strlen(marker), text);
-        }
-        return src;
-    };
-    const std::string litFs = splice(LIT_FS), depthFs = splice(DEPTH_FS), gbufFs = splice(GBUF_FS);
-    const std::string litVs = head + WATER_COMMON + LIT_VS_BODY;
+std::string spliceShader(std::string src) {
+    for (const auto& [marker, text] : { std::pair<const char*, const char*>{ "//@WATER_COMMON@", WATER_COMMON },
+                                        { "//@RIPPLE_FS@", RIPPLE_FS }, { "//@WATER_FS@", WATER_FS }, { "//@WATER_BODY_FS@", WATER_BODY_FS }, { "//@WAKE_FS@", WAKE_FS }, { "//@WATER_SURFACE_FS@", WATER_SURFACE_FS }, { "//@WET_FS@", WET_FS }, { "//@CUTOUT_FS@", CUTOUT_FS } }) {
+        const size_t at = src.find(marker);
+        if (at != std::string::npos) src.replace(at, std::strlen(marker), text);
+    }
+    return src;
+}
+
+// `src` with `#define name` on the line after its #version line.
+std::string withDefine(std::string src, const char* name) {
+    const size_t eol = src.find('\n');
+    if (eol != std::string::npos) src.insert(eol + 1, std::string("#define ") + name + "\n");
+    return src;
+}
+
+// Compiles the lit and g-buffer programs (with LOG_DEPTH when `logDepth`: Scene::logDepth) and finds every
+// location and sets every fixed uniform that belongs to them. Called by ensureGpu, and again by useLogDepth
+// when a scene wants the other kind of depth. The depth (shadow) program is the same either way: its
+// ortho projection has no use for a logarithmic depth.
+void buildLit(bool logDepth) {
+    const std::string litVs = std::string(SKIN_VS_HEAD) + FIELD_VS + WATER_COMMON + LIT_VS_BODY;
+    std::string litFs = spliceShader(LIT_FS), gbufFs = spliceShader(GBUF_FS);
+    if (logDepth) { litFs = withDefine(litFs, "LOG_DEPTH"); gbufFs = withDefine(gbufFs, "LOG_DEPTH"); }
+    if (gpu.lit.id) UnloadShader(gpu.lit);
+    if (gpu.gbuf.id) UnloadShader(gpu.gbuf);
     gpu.lit = LoadShaderFromMemory(litVs.c_str(), litFs.c_str());
-    gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
-    gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
     gpu.gbuf = LoadShaderFromMemory(litVs.c_str(), gbufFs.c_str());
-    gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
-    gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
-    gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
-    gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.lit) || !IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) ||
-        !IsShaderValid(gpu.gbuf) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.particle) || !IsShaderValid(gpu.sky) ||
-        !IsShaderValid(gpu.splat))
-        throw std::runtime_error("g3d: shader compilation failed");
+    if (!IsShaderValid(gpu.lit) || !IsShaderValid(gpu.gbuf)) throw std::runtime_error("g3d: shader compilation failed");
+    gpu.logDepth = logDepth;
+    gpu.logC = GetShaderLocation(gpu.lit, "logC");
+    gpu.logCG = GetShaderLocation(gpu.gbuf, "logC");
+    for (int i = 0; i < 3; i++) gpu.instState[i] = gpu.fieldState[i] = -1;
     auto loc = [](const char* name) { return GetShaderLocation(gpu.lit, name); };
     gpu.L = { loc("viewPos"), loc("skyColor"), loc("groundColor"), loc("lightCount"), loc("lightType"),
               loc("lightPos"), loc("lightDir"), loc("lightColor"), loc("lightRange"), loc("lightCosInner"),
@@ -1935,7 +1956,6 @@ void ensureGpu() {
     gpu.cutoff[0] = loc("alphaCutoff");
     gpu.wetMat = loc("wetMat");
     { const int occUnit = WET_OCC_SLOT; SetShaderValue(gpu.lit, loc("wetOcc"), &occUnit, SHADER_UNIFORM_INT); }
-    gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
     gpu.cutoff[2] = GetShaderLocation(gpu.gbuf, "alphaCutoff");
     gpu.W = { loc("waterOn"), loc("waterMode"), loc("waterLevel"), loc("waterEye"), loc("waterTime"), loc("waterCentre"),
               loc("waveCount"), loc("waveA"), loc("waveB"), loc("waterAbsorb"), loc("waterScatter"), loc("waterCaustics"),
@@ -1949,14 +1969,6 @@ void ensureGpu() {
         SetShaderValue(gpu.lit, gpu.W.refrDepth, &depthUnit, SHADER_UNIFORM_INT);
     }
     gpu.C = { loc("clipPlane"), loc("clipEdge") };
-    {
-        auto sp = [](const char* name) { return GetShaderLocation(gpu.splat, name); };
-        gpu.P = { sp("splatData"), sp("viewM"), sp("worldM"), sp("projM"), sp("viewport"), sp("camObj"), sp("scaleMul"),
-                  sp("opacityMul"), sp("shDegree"), sp("clipPlane"), sp("clipBand"), sp("scatter"),
-                  GetShaderLocationAttrib(gpu.splat, "corner"), GetShaderLocationAttrib(gpu.splat, "splatIndex") };
-        const int unit = SPLAT_SLOT;
-        SetShaderValue(gpu.splat, gpu.P.data, &unit, SHADER_UNIFORM_INT);
-    }
     auto gloc = [](const char* name) { return GetShaderLocation(gpu.gbuf, name); };
     gpu.G = { gloc("objectId"), gloc("lineStyle"), gloc("skinned"), gloc("boneMatrices") };
     {
@@ -1975,6 +1987,38 @@ void ensureGpu() {
                          f("fieldFade"), f("fieldCam"), f("fieldRoot"), f("fieldTip"), f("fieldDry"), f("fieldBands"), f("fieldWiden"), f("fieldPick") };
         }
     }
+    int envUnit = ENV_SLOT, shadowUnit = SHADOW_SLOT;
+    SetShaderValue(gpu.lit, gpu.L.envMap, &envUnit, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.lit, gpu.L.shadowAtlas, &shadowUnit, SHADER_UNIFORM_INT);
+    gpu.cll = { loc("cloudShadowOn"), loc("cloudShadowLight"), loc("cloudShadowTex"), loc("cloudShadowMap"),
+                loc("cloudShadowSun"), loc("cloudShadowFloor") };
+    const int cloudUnit = CLOUD_SLOT;
+    SetShaderValue(gpu.lit, gpu.cll.tex, &cloudUnit, SHADER_UNIFORM_INT);
+}
+
+void ensureGpu() {
+    if (gpu.ready) return;
+    const std::string head = std::string(SKIN_VS_HEAD) + FIELD_VS;
+    const std::string depthFs = spliceShader(DEPTH_FS);
+    gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
+    gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
+    gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
+    gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
+    gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
+    gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
+    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.particle) ||
+        !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
+        throw std::runtime_error("g3d: shader compilation failed");
+    gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
+    buildLit(false);
+    {
+        auto sp = [](const char* name) { return GetShaderLocation(gpu.splat, name); };
+        gpu.P = { sp("splatData"), sp("viewM"), sp("worldM"), sp("projM"), sp("viewport"), sp("camObj"), sp("scaleMul"),
+                  sp("opacityMul"), sp("shDegree"), sp("clipPlane"), sp("clipBand"), sp("scatter"),
+                  GetShaderLocationAttrib(gpu.splat, "corner"), GetShaderLocationAttrib(gpu.splat, "splatIndex") };
+        const int unit = SPLAT_SLOT;
+        SetShaderValue(gpu.splat, gpu.P.data, &unit, SHADER_UNIFORM_INT);
+    }
     auto nloc = [](const char* name) { return GetShaderLocation(gpu.line, name); };
     gpu.N = { nloc("depthTex"), nloc("texel"), nloc("zNear"), nloc("zFar"), nloc("ortho"), nloc("pixelWorld"),
               nloc("pxScale"), nloc("styles"), nloc("maxRadius"), nloc("creaseCos"), nloc("depthThreshold"),
@@ -1990,18 +2034,19 @@ void ensureGpu() {
     gpu.depthSkinned = GetShaderLocation(gpu.depth, "skinned");
     gpu.depthBones = GetShaderLocation(gpu.depth, "boneMatrices");
     // Samplers live on fixed units for the whole run.
-    int envUnit = ENV_SLOT, shadowUnit = SHADOW_SLOT, depthUnit = DEPTH_SLOT;
-    SetShaderValue(gpu.lit, gpu.L.envMap, &envUnit, SHADER_UNIFORM_INT);
-    SetShaderValue(gpu.lit, gpu.L.shadowAtlas, &shadowUnit, SHADER_UNIFORM_INT);
+    int depthUnit = DEPTH_SLOT;
     SetShaderValue(gpu.dof, gpu.D.depthTex, &depthUnit, SHADER_UNIFORM_INT);
     SetShaderValue(gpu.line, gpu.N.depthTex, &depthUnit, SHADER_UNIFORM_INT);
-    gpu.cll = { loc("cloudShadowOn"), loc("cloudShadowLight"), loc("cloudShadowTex"), loc("cloudShadowMap"),
-                loc("cloudShadowSun"), loc("cloudShadowFloor") };
-    const int cloudUnit = CLOUD_SLOT;
-    SetShaderValue(gpu.lit, gpu.cll.tex, &cloudUnit, SHADER_UNIFORM_INT);
     gpu.material = LoadMaterialDefault();
     gpu.ready = true;
     onGraphicsShutdown(releaseGpu);
+}
+
+// The scene's depth: logarithmic (Scene::logDepth) or the ordinary perspective one. Switching recompiles
+// the lit and g-buffer programs (a few hundred ms), so a film that mixes the two pays it at each cut.
+void useLogDepth(bool on) {
+    ensureGpu();
+    if (gpu.logDepth != on) buildLit(on);
 }
 
 bool ensureAtlas(int size) {
@@ -5802,6 +5847,12 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         const float above = std::max(cam.position.y - s.water.level, 0.f);
         cam.farPlane = std::max(cam.farPlane, 1.5f * seaHorizon(above) + 500.f);
     }
+    useLogDepth(s.logDepth && !cam.orthographic);
+    if (gpu.logDepth) {                          // depth = log2(1 + w) * logC: the far plane is the 1.0 end of it
+        const float c = 1.f / std::log2(1.f + cam.farPlane);
+        SetShaderValue(gpu.lit, gpu.logC, &c, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(gpu.gbuf, gpu.logCG, &c, SHADER_UNIFORM_FLOAT);
+    }
     std::vector<Item> items;
     std::vector<Emitting> emitters;
     const double ft = frameTime(t);              // particles follow motion-blur subframes
@@ -6958,6 +7009,7 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
     if (s.up) s.up(t, s);
     if (cam.up) cam.up(t, cam);
     for (Light& l : s.lights) if (l.up) l.up(t, l);
+    if (s.relative) s.relative(t, s, cam);
     Cull cull;
     cull.cam = &cam;
     cull.floorY = s.cullFloor;

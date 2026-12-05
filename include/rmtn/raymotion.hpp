@@ -53,5 +53,6 @@
 #include "city.hpp"
 #include "devices.hpp"
 #include "globe.hpp"
+#include "planet.hpp"
 #include "geo3d.hpp"
 #include "calendar.hpp"

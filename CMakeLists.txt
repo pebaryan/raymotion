@@ -75,6 +75,7 @@ add_library(rmtn_engine STATIC
   src/engine/scene3d.cpp
   src/engine/spritestack.cpp
   src/engine/paper.cpp
+  src/engine/planet.cpp
   src/engine/paper_look.cpp
   src/engine/popup.cpp
   src/engine/popup_book.cpp
@@ -383,6 +384,13 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   target_link_libraries(raymotion_scene3d_tests PRIVATE rmtn_engine)
   add_test(NAME scene3d COMMAND raymotion_scene3d_tests)
   set_tests_properties(scene3d PROPERTIES TIMEOUT 3600)   # 20-30 min under Mesa's llvmpipe on the Linux runners
+
+  # S1 (0.16): double-precision planet, camera-relative rendering, logarithmic depth. The CPU half needs no
+  # window; the rendered half skips itself without one.
+  add_executable(raymotion_planet_tests tests/planet_tests.cpp)
+  target_link_libraries(raymotion_planet_tests PRIVATE rmtn_engine)
+  add_test(NAME planet COMMAND raymotion_planet_tests)
+  set_tests_properties(planet PROPERTIES LABELS gl SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   add_executable(raymotion_weather_tests tests/weather_tests.cpp)
   target_link_libraries(raymotion_weather_tests PRIVATE rmtn_engine)

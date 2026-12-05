@@ -336,6 +336,11 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   canopy of Gaussian splats; one object a tree, at most 256, and casting no shadow), with
   `TreeBuild::shading` for Toon, Gooch or Hatch; `flora::toonGrass()` draws blades in flat
   colour bands (`g3d::Field::colorBands`).
+* Planet scale (`planet::World`, `Scene::logDepth`, `docs/planet.md`, 0.16 S1): a whole Earth (6 371 km, from 40 000 km up)
+  and a 1 m cube seen from 3 m in one scene. Positions are double (`planet::Geo` lon/lat/altitude, ECEF, an optional
+  WGS84 ellipsoid), the camera is subtracted in double each frame and the GPU gets small floats (anchors put any object
+  at a place with its local east-up-north axes), depth is logarithmic, and the sun's shadow map follows the camera.
+  `Scene3D.planetCamera/planetPlace/planetDepth` and `examples/scripts/planet_scale.as` (a fall from orbit to a street).
 * Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show

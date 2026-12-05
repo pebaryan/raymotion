@@ -1482,6 +1482,19 @@ struct Scene {
     // down to here. Scenes whose shadowed lights are not all directional are never culled.
     float cullFloor = 0;
 
+    // Planet scale (planet.hpp). logDepth: the lit programs write a logarithmic depth, depth = log2(1 + w) /
+    // log2(1 + farPlane) per fragment, so one frame holds 0.05 m and 10 000 km without z-fighting. The ordinary
+    // depth buffer cannot: at 4 km with a 0.05 m near plane one 24-bit step is about 20 m. Costs early-z on the
+    // scene's lit passes, and the passes that read the depth buffer as a linear one (depth of field, ink lines,
+    // clouds, aerial perspective, volumetric fog, water refraction, the rainbow, wet-ground reflections) and
+    // billboards and particles that test against it are wrong with it: leave them off in such a scene.
+    // Ignored with an orthographic camera.
+    bool logDepth = false;
+    // Runs inside render() after `up`, the camera's `up` and the lights' `up`, before the objects' own `up`:
+    // planet::World uses it to put the camera at the origin and every anchored object where it lies relative
+    // to the camera, in float, from double positions. `cam` is the camera about to be drawn.
+    std::function<void(int t, Scene& self, Camera& cam)> relative;
+
     // Ink lines found in screen space from depth, normals and object boundaries: outer
     // silhouettes, inner contours where a surface passes in front of itself, and creases.
     // Constant width in composition px for any mesh; opaque objects only. Drawn before
