@@ -136,6 +136,9 @@ struct GroundOptions {
     double growth = 1.12;
     std::function<Color(double lon, double lat)> colour;   // empty: Natural Earth 110m land and sea, ice at the poles
     g3d::Material material;                     // multiplied with the vertex colours
+    // With Scene::atmosphere enabled and no `colour` of your own: colour, sea shine, night lights and cloud shadows
+    // per pixel from the planet's maps and the sphere's true normal (Material::earth), not from the vertex colours.
+    bool earth = true;
     GroundOptions();
 };
 
@@ -153,6 +156,8 @@ public:
     // the camera looks at when that is on the ground within 8 x shadowExtent, else on the ground under it.
     std::function<DVec3(int t)> sun;
     int sunLight = -1;
+    // The Moon: the unit vector (ECEF) towards it at frame t. Drawn when Scene::atmosphere.moon is on.
+    std::function<DVec3(int t)> moon;
 
     // For scripts and tests that assign the camera or the sun from values each frame.
     void fixCamera(const Camera& c) { camera = [c](int) { return c; }; }
@@ -175,6 +180,8 @@ public:
 
     // The hook itself, public so a test can drive it: sets `cam`, the anchors and the sun for frame t.
     void frame(int t, g3d::Scene& scene, g3d::Camera& cam);
+    // Fills Scene::atmosphere.frame (and feeds an enabled Sky from the same air): called by frame().
+    void feedAtmosphere(int t, g3d::Scene& scene, const View& v, const Camera& c, const Geo& nadir);
 
 private:
     World() = default;
@@ -183,6 +190,59 @@ private:
     struct GroundState;
     std::vector<std::shared_ptr<GroundState>> grounds_;
 };
+
+// ---- the air (S2): the model behind Scene::atmosphere, on the CPU
+// The same single-scattering model the shader integrates: Rayleigh (8 km scale height), Mie (1.2 km) and an
+// ozone layer, from the planet's surface to `top` metres up. Used to bake the transmittance table the shader
+// reads, to colour the Sky and the volumetric clouds' light from the same air, and by the tests.
+namespace air {
+struct Rgb { double r = 0, g = 0, b = 0; };
+inline Rgb operator*(Rgb a, double s) { return { a.r * s, a.g * s, a.b * s }; }
+inline Rgb operator*(Rgb a, Rgb b) { return { a.r * b.r, a.g * b.g, a.b * b.b }; }
+inline Rgb operator+(Rgb a, Rgb b) { return { a.r + b.r, a.g + b.g, a.b + b.b }; }
+
+constexpr double kRayleighHeight = 8000, kMieHeight = 1200;
+constexpr double kSkyGain = 6.0;            // the sky's gain before tone mapping (1 - exp(-gain x exposure x tint x L)), set against Sky::at(12)
+constexpr Rgb kSkyTint{ 1.0, 1.0, 1.55 };   // and its tint: the preset sky is bluer than single scattering alone
+
+// Coefficients per metre at the surface (Hillaire 2020), scaled by the Atmosphere's rayleigh, mie and ozone.
+struct Optics {
+    Rgb rayleigh, mieScatter, mieExtinction, ozone;
+    double top = 80000;                 // metres above the surface where the air ends
+    double mieG = 0.76;
+    static Optics of(const g3d::Atmosphere& a);
+};
+
+// exp(-optical depth) from `altitude` along a ray at cosine `mu` from the local vertical, to the top of the air.
+// A ray that meets the planet first is not stopped here (the caller decides what the ground blocks).
+Rgb transmittance(const Optics& o, double altitude, double mu);
+
+// The transmittance table the shader reads, 256 x 64 RGBA32F, baked by direct integration. Rows follow
+// Bruneton's parametrisation (the distance to the top of the air between its smallest and largest value at
+// the radius), so the sharp change at the horizon gets its own texels.
+struct Table { int width = 256, height = 64; std::vector<float> rgba; };
+Table transmittanceTable(const Optics& o);
+// Where (r, mu) lies in that table (texture coordinates in 0..1, half-texel inset).
+void tableUv(const Optics& o, double r, double mu, double& u, double& v);
+
+// Radiance scattered into a ray from a viewer at `altitude`, whose direction is `mu` from the vertical and `cosSun`
+// from the sun, with the sun at `sunMu` from the vertical, in units of the scene's sun light (colour x intensity, as a
+// surface lit by it at normal incidence returns albedo x 1). The ray ends at the ground if it meets it, else at the top
+// of the air. `transmit` receives the ray's transmittance. Linear, before tone mapping.
+Rgb scattered(const Optics& o, double altitude, double mu, double sunMu, double cosSun, Rgb* transmit = nullptr);
+
+// ---- maps painted on the CPU at first use (equirectangular, row 0 = north, column 0 = longitude -180)
+struct Raster { int width = 0, height = 0, channels = 0; std::vector<unsigned char> px; };
+// The surface: RGB colour (sRGB) by biome from latitude and noise over Natural Earth land and shelf-tinted sea;
+// A = 255 on the sea, 0 on land. `width` x width / 2. Cached.
+const Raster& earthAlbedo(int width = 4096);
+// The night lights: one channel, 0..255. The Natural Earth populated places by population, each with a bright
+// core and a scatter of towns round it (deterministic), land only. `image` (a path) replaces them with its luminance.
+Raster nightLights(int width, const std::string& image = "");
+// Cloud cover as the share it is under: one channel, rank-equalised so that "cover c" means the share c of the
+// globe lies above 1 - c; made from noise on the sphere (no seam) with more cloud near the equator and the storm tracks.
+Raster cloudCover(int width, unsigned seed);
+} // namespace air
 
 // ---- helpers shared with the tests
 

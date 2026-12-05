@@ -133,6 +133,9 @@ On `Scene3D` (they assign, so a `Scene3D.up` or a `draw` may call them every fra
 heading, elevation, fov)`, `planetDepth(logarithmic)`, `planetNearest(metres)`, `planetSun(subsolarLon,
 subsolarLat, light)`, `planetGround(follow, lon, lat)`, `planetPlace(lon, lat, altitude, heading, pitch,
 roll)` (returns the anchor `Object3D`), `planetMove(anchor, ...)`. See `examples/scripts/planet_scale.as`.
+The air (S2, below): `planetAtmosphere(on, rayleigh, mie, exposure)`, `planetStars(stars, milkyWay)`, `planetSunDisc(radius, glare)`,
+`planetMoon(on, lon, lat, radius)`, `planetNightLights(strength, image)`, `planetSea(glint, wind)`,
+`planetClouds(far, cover, seed, height, fadeFrom, fadeTo)`, `planetCloudLayer(on, cover, base, top, shadows)`. See `examples/scripts/planet_orbit.as`.
 
 ## Tests and numbers (dev GPU, `raymotion_planet_tests`, 15 s)
 
@@ -156,11 +159,110 @@ The edge is measured to a fraction of a pixel from the coverage of the edge pixe
 sub-pixel positions are what the 0.5 px bound needs; whole-pixel edges cannot show motion of 0.1 px a frame).
 Stills go to `out/planet/` when the tests run.
 
+## S2: the air (`Scene::atmosphere`)
+
+Item S2 of the plan. Turn it on with `scene.atmosphere.enabled = true` (script: `planetAtmosphere`) on a scene
+that has a `planet::World` and a ground; the S1 look is unchanged while it is off.
+
+**Model.** Single scattering, Rayleigh + Mie + ozone with the Hillaire coefficients (Rayleigh 5.80/13.56/33.1e-6
+per m, Mie 3.996e-6 scatter, 4.40e-6 extinction, g = 0.76, scale heights 8 km and 1.2 km, ozone tent 25 km +/- 15
+km, air to 80 km). The sun's transmittance is a lazily baked 256 x 64 RGBA32F table (Bruneton's parametrisation,
+`planet::air::transmittanceTable`, built on the first frame, about 160 ray steps per texel on the CPU). A
+full-screen pass after the scene (`drawAtmosphere`, before aerial perspective) integrates each pixel's ray in
+two stretches round its closest approach to the planet with geometric steps (20 + 20), so it needs no shell mesh
+and is the same code from 2 m and from 40 000 km. It adds the scattered light between the camera and the opaque
+surface (aerial perspective, with the surface dimmed by the view transmittance), draws the sky where the ray
+leaves, and from orbit gives the limb glow, the blue rim and the orange terminator. All sphere work is done in
+altitude form because a float holds 6371 km to only half a metre. The depth it needs is decoded from the log
+depth (`z = (1 + far)^d - 1`); so are the cloud march, the cloud upsample and aerial perspective now.
+
+**Calibration.** The tone map is `1 - exp(-L x exposure x gain x tint)`, `gain = 6` and `tint = (1, 1, 1.55)`
+(`planet::air::kSkyGain`, `kSkyTint`), set so that a camera 2 m up at noon sees `Sky::at(12)` to within 4
+levels in the worst channel of the frame mean (101,138,202 against 105,138,199). The gain and tint apply in
+proportion to the ray's optical depth, so a surface seen through little air (a nadir view) keeps a physical
+share of its own light and the horizon has no seam. `World::feedAtmosphere` also sets `Scene::sky` from the same
+model (hidden, `show = false`) so the rest of the scene (ambient, fog tint) agrees with it.
+
+**Earth mode.** `GroundOptions::earth` (default on) makes the ground a lit-shader surface: land/sea/ice come from
+a lazily painted 4096 x 2048 equirectangular texture (`planet::air::earthAlbedo`: Natural Earth 110m land, climate
+bands by latitude with noise, shallow shelf, sea in the alpha) looked up per pixel with the mip level from the
+pixel footprint. This removes the S1 ground's faint diagonal banding (the colour was per vertex). Normals are the
+sphere's own, the sun is tinted by the Kasten-Young air mass, the sea has a Cox-Munk sun glint (roughness from
+the weather's wind when it is set, else `seaWind`, default 6 m/s) and a darker deep-water colour, and the
+dark side carries the **night lights**: Natural Earth populated places splatted by population plus a
+deterministic scatter of towns on land (`rnd01`), fading in across the terminator and dimmed by cloud;
+`Atmosphere::lightsImage` replaces them with a user equirectangular picture (its luminance).
+
+**Space.** The stars are points on cube faces (magnitude-sized, deterministic) with a Milky Way band, faded out
+as the sky's own luminance rises (gone by the time the sun is a few degrees up); the sun is a disc (`sunSize`,
+default 0.27 degrees) with glare, and an optional Moon (`World::moon` gives the direction, `Atmosphere::moon`
+draws it).
+
+**Clouds.** From far away the clouds are a shell at `cloudHeight` (2 km) painted from a rank-equalised 2048 x
+1024 cover map (the share of the globe under cloud is `cloudCover`) plus shader noise for detail, lit by the same
+sun, and the lit ground receives their shadow by projecting along the sun ray to the shell. Between
+`farCloudsFrom` (150 km) and `farCloudsTo` (60 km) of camera altitude they cross-fade into the volumetric clouds
+(`Scene::clouds`); the volumetric march is skipped above 150 km. In planet mode the volumetric layer follows the
+camera's place on the globe (`Frame::pattern`) and its base and top are heights above the sphere.
+
+**Cost (1080p, the dev GPU, `raymotion render` of `planet_orbit.as`, 140 frames spread over the whole fall, PNG
+writing included).** 0.52 s a frame with everything on, 0.16 s a frame with the atmosphere, both cloud layers and
+night lights off: 0.36 s a frame more. The volumetric clouds in the last 150 km are probably a large part (preview quality
+would be cheaper); the split between the atmosphere pass and the clouds was not timed separately. The table, the Earth and the cover maps are built once
+(on the first frame; their time was not measured on its own).
+
+**Limits.** No multiple scattering (the sky is a little too dark at twilight and the shadow side of the Earth
+has no blue-hour glow beyond the ambient term); the sky gain and tint are fitted to the preset, not derived;
+the air is spherical though the ground may be WGS84 elsewhere; the volumetric clouds' pattern scale (0.82 of one
+world metre per pattern metre) is a compromise so that they do not stretch with latitude; the far clouds are a
+procedural cover, not a weather record (label them illustrative); the night lights are dimmed under cloud by one
+factor only; there is no aurora; Natural Earth 110m omits many small
+towns, which the scatter only roughly stands in for. Logarithmic depth is needed (and is the default) above a
+few kilometres. Without a window system the checks are skipped like the S1 ones.
+
+**Round 2 changes.** *Far clouds:* white (warm only when the sun is low, from the sun's transmittance), a blue
+shadow side, and translucent: the alpha ramps over a wide part of the cover range (`cloudAlpha`), the noise is
+squeezed north-south so it streaks along the parallels (both in the baked cover map and in the shader detail),
+and the cover is patchy (the stills use 0.38). *Coasts:* the shelf tint is a faint, uneven mix of a dark teal
+(0.6 at most, modulated by noise), not a constant-width bright band. *Twilight:* the ground is lit by the upper
+air from 18 degrees of solar depression to the terminator (deep blue far into the night, orange at the edge
+of day, scaled by the air's optical depth so no air means no twilight) and the night lights fade in across the
+same band. *Low sun:* the sky's blue boost and gain depend on the sun's elevation (a 3 degree sun gives an
+orange horizon and a blue-violet zenith; noon is unchanged, 4 levels off the preset). Stills: `out/s2/`
+(`banding_s1_vs_s2.png`, and `banding_s1_vs_s2_stretched.png`, the same crops normalised per image, show the S1
+rings against the S2 smooth ramp; the S2 steps left are 8-bit quantisation of the light gradient).
+**Round 3 changes.** *Twilight* is now a thin warm strip within about 3 degrees of solar depression, falling
+as `exp(-d / 1.6)` through cool blue-grey to nothing at 18 degrees (a smooth curve, no step), scaled to 0.16 of
+the sun's light so it stays far darker than the day side; the night lights come on from about 4 degrees of
+depression, so they read against it. The *air-mass tint* of the sun on the ground is gentle above a sun 14
+degrees up (`pow(T, 0.3)`; the full Kasten-Young tint only near the terminator). *Volumetric clouds in planet
+mode* are lit by the air: the sun colour is the sun's transmittance (lifted so a low sun keeps its brightness
+and only loses blue), and the ambient (zenith, horizon, haze) is the atmosphere's own sky, with the horizon
+averaged with the sun's side at dusk. This applies below a sun 30 degrees up and fades to the old preset
+colours by 55 degrees (`Atmosphere::Frame::sky`, `cloudFrame`), so noon clouds are bit-identical to before
+(PSNR inf on the sky region of `street_noon.png` against the previous build). The clouds at 3 degrees are an
+orange-brown a little darker and muddier than a photograph's pink undersides.
+
+### S2 tests (`raymotion_planet_tests`, all in about 6 s at 480 x 270)
+
+| check | measured | bound | with the feature broken |
+|---|---|---|---|
+| limb from 400 km: peak blue / half-peak height / black above | 246 / 32.6 km / 71 km | peak > 110, 5 to 45 km, < 100 km | no air (rayleigh = mie = 0): peak blue 10 |
+| terminator from 36 000 km: land R/B near it vs near noon | 1.45 vs 1.32 | at least 1.05 x noon | no air: 1.33 vs 1.49 (must be < 0.95 x noon) |
+| night lights: changed pixels on the day side / dark side | 0 of 39 774 / 538 of 6 800 | 0 / > 150 | terminator ignored (`compare = 1`): 2 681 on the day side |
+| 2 m sky at noon vs `Sky::at(12)`, worst channel | 4 (101,138,202 vs 105,138,199) | 32 | a quarter of the Rayleigh: 60 |
+| stars: pixels changed with the sun 52 deg up / 6 deg down / 40 deg down | 0 / 51 601 / 54 546 | 0 / - / > 150 | no fade (`compare = 3`): 9 971 in daylight |
+| descent 400 km to 2 m, 70 frames: worst second difference of mean luma | 4.9 | 6 | no cross-fade of the cloud layers: 21.6 |
+| clouds with log depth: box under the cloud / box above it | pure red (255,14,19) / hidden (86,90,98, the cloud's own) | red, not green | depth read as an ordinary one (`compare = 4`): the far box shows (26,249,49) |
+
+The descent check skips the frames inside the cloud layer (1.2 to 4.2 km), where the camera flies into real cloud. Stills go to `out/planet/` when the tests run.
 ## Limits and what comes next
 
 - The ground is a sphere and one polar mesh (S3: tiles, terrain, imagery, cracks, skirts).
-- No atmosphere: from the ground the sky is the background (S2).
-- Log depth: the limits above; the clouds, aerial perspective and depth of field need a decode (S2).
+- The atmosphere is single scattering, fitted to the noon preset (see the S2 limits). Sunset volumetric clouds
+  are a muddy orange-brown rather than pink-lit undersides; to revisit with the flight look (S7).
+- Log depth: the atmosphere and clouds decode it (S2); depth of field, ink, fog, water refraction and particles
+  still assume ordinary depth.
 - Double precision stops at the scene boundary: lights, `Water`, `Clouds` and fields are float and live in the
   render frame. Anything that needs a world position over a large area (a flight path) takes `View::local`.
 - Floats still bound the **extent of one object**: an anchor's children should be a few kilometres at most

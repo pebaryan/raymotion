@@ -26,6 +26,8 @@ extern "C" void UpdateModelAnimationBones(Model model, ModelAnimation anim, floa
 #include "wake_glsl.hpp"
 #include "ocean.hpp"
 #include "air_glsl.hpp"
+#include "atmosphere_glsl.hpp"
+#include "rmtn/planet.hpp"
 
 namespace rmtn {
 namespace g3d {
@@ -1093,6 +1095,13 @@ uniform sampler2D texture2; uniform int hasNormalMap; uniform float normalScale;
 out vec4 finalColor;
 //@WATER_COMMON@
 //@CUTOUT_FS@
+// The planet's own surface (Material::earth, Scene::atmosphere): the lit shader takes the colour, the sea, the night
+// lights and the cloud shadow per pixel from the planet's maps, by the point's longitude and latitude.
+uniform int earthOn; uniform sampler2D earthMap; uniform sampler2D earthLights; uniform sampler2D cloudTex;
+uniform vec3 earthCentre; uniform vec3 axE; uniform vec3 axU; uniform vec3 axS; uniform vec3 earthSun;
+uniform int earthSunLight; uniform vec3 earthTau; uniform float earthRadius; uniform float earthShin; uniform float earthNight;
+uniform float cloudK; uniform float cloudCover; uniform float cloudH; uniform float earthTexel; uniform float earthGlint; uniform int earthCompare;
+//@EARTH_SHARED@
 
 // A tangent-space normal map without stored tangents: the frame is rebuilt from the screen
 // derivatives of position and uv (Schüler, "Normal Mapping Without Precomputed Tangents", 2013).
@@ -1320,6 +1329,39 @@ vec3 hatch(vec3 albedo, vec3 n) {
 }
 
 )" R"(
+// The planet's surface at fragPos: sets the exact sphere normal, the sea mask, the night lights and the clouds' shadow.
+vec3 earthUp = vec3(0.0, 1.0, 0.0); float earthSea = 0.0; float earthShade = 1.0; vec3 earthEmit = vec3(0.0); float earthMu = 1.0;
+vec3 airmassT(float mu) {                                          // the sun's light through the air to the ground, by Kasten-Young's air mass
+    float m = mu <= 0.0 ? 40.0 : 1.0 / (mu + 0.50572 * pow(max(96.07995 - degrees(acos(clamp(mu, 0.0, 1.0))), 0.01), -1.6364));
+    return exp(-earthTau * min(m, 40.0));
+}
+void earthSurface(inout vec4 base) {
+    earthUp = normalize(fragPos - earthCentre);
+    vec3 e = axE * earthUp.x + axU * earthUp.y + axS * earthUp.z;
+    float u = atan(e.y, e.x) * 0.15915494 + 0.5, v = 0.5 - asin(clamp(e.z, -1.0, 1.0)) * 0.31830989;
+    float foot = max(length(posDx), length(posDy));                  // metres one pixel covers
+    float lod = max(log2(max(foot / earthTexel, 1e-3)), 0.0);
+    vec4 m = textureLod(earthMap, vec2(u, v), lod);
+    base.rgb = m.rgb;
+    earthSea = m.a;
+    earthMu = dot(earthUp, earthSun);
+    // Cloud shadow: the ray to the sun through the cloud layer, found where it crosses the layer's height.
+    if (cloudK > 0.0 && earthMu > 0.02) {
+        float shift = cloudH / earthMu;
+        vec3 q = normalize(earthUp * earthRadius + earthSun * shift);
+        vec3 qe = axE * q.x + axU * q.y + axS * q.z;
+        float a = cloudAlpha(coverAt(qe));
+        earthShade = 1.0 - 0.72 * a * cloudK;
+    }
+    // The night side: the cities' lights fade in across the terminator, under what cloud there is.
+    float night = earthCompare == 1 ? 1.0 : 1.0 - smoothstep(-0.12, 0.02, earthMu);   // on from about 4 degrees of depression
+    if (night > 0.0 && earthNight > 0.0) {
+        float l = textureLod(earthLights, vec2(u, v), lod).r;
+        float a = cloudAlpha(coverAt(e)) * cloudK;
+        earthEmit = vec3(1.0, 0.72, 0.42) * pow(l, 1.15) * 1.6 * night * earthNight * (1.0 - 0.85 * a);
+    }
+}
+
 void main() {
     WRITE_LOG_DEPTH();
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);           // before any discard (see uvDx)
@@ -1338,6 +1380,7 @@ void main() {
     if (fadedAway(fragFade)) discard;
     float vertTransmit = vertexTrans == 1 ? fragColor.a : 1.0;        // per-vertex share of the light that passes (paper layers)
     vec4 base = textureGrad(texture0, fragTexCoord, texDx, texDy) * colDiffuse * (vertexTrans == 1 ? vec4(fragColor.rgb, 1.0) : fragColor);
+    if (earthOn == 1) earthSurface(base);
     if (alphaCutoff > 0.0) {
         float cutA = hasNormalMap == 2 ? textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragColor.a : base.a;
         if (cutAway(cutA, fragTexCoord)) discard;
@@ -1347,6 +1390,7 @@ void main() {
     vec3 albedo = pow(base.rgb, vec3(2.2));
     vec3 n = normalize(fragNormal);
     if ((reflClip == 1 ? gl_FrontFacing : !gl_FrontFacing) && fieldOn == 0) n = -n;   // a field's blades face the camera already; mirrored, the winding is too
+    if (earthOn == 1) n = earthUp;
     vec3 v = normalize(viewPos - fragPos);
     vec3 ng = n;
     if (hasNormalMap >= 1 && shading == 0) n = mapNormal(n, fragPos, fragTexCoord);
@@ -1383,10 +1427,26 @@ void main() {
             metal *= 1.0 - gSnow;
         }
         vec3 specColor = mix(vec3(0.04), albedo, metal);
+        if (earthOn == 1) {                                          // the sea shines like water (Fresnel at the half vector), the land hardly
+            float fr = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+            specColor = vec3(earthSea * fr * earthGlint);
+            rough = mix(0.95, 0.5, earthSea);
+        }
         vec3 diffColor = albedo * (1.0 - metal);
         float sunVis = 1.0;                                         // baked self-shadow, and the spread of the normals a texel stands for
         if (hasNormalMap == 2) { vec4 bk = textureGrad(texture2, fragTexCoord, texDx, texDy); sunVis = bk.a * (255.0 / 127.0); spreadCos = clamp(length(bk.xyz * 2.0 - 1.0), 0.0, 1.0); }
-        if (hasEnv == 1) {
+        int sunI = earthOn == 1 ? (earthSunLight >= 0 ? earthSunLight : 0) : -1;
+        if (earthOn == 1) {                                          // sky light on the ground: bluish, fading through twilight
+            vec3 skyAmb = vec3(0.16, 0.24, 0.40) * sqrt(airmassT(max(earthMu, 0.02)));       // the sky's light is reddened by the same air path
+            color = diffColor * lightColor[sunI] * skyAmb * smoothstep(0.0, 0.25, earthMu) * (0.55 + 0.45 * earthShade);
+            // Twilight: a thin warm strip in the first 3 degrees of solar depression, then a fast fall through cool blue-grey
+            // to nothing at 18 (a smooth curve, no step). Dim: the lights must read against it from about 4 degrees on.
+            float dep = degrees(asin(clamp(-earthMu, 0.0, 1.0)));
+            float twI = earthMu < 0.0 ? exp(-dep / 1.6) * (1.0 - smoothstep(9.0, 18.0, dep)) : 1.0 - smoothstep(0.0, 0.1, earthMu);
+            twI *= 1.0 - exp(-20.0 * dot(earthTau, vec3(0.3, 0.59, 0.11)));    // no air, no twilight
+            vec3 twc = mix(vec3(0.55, 0.26, 0.10), vec3(0.07, 0.10, 0.18), smoothstep(0.5, 4.0, dep));
+            color += diffColor * lightColor[sunI] * twc * twI * 0.16 * (0.55 + 0.45 * earthShade);
+        } else if (hasEnv == 1) {
             float ndv = max(dot(n, v), 1e-4);
             vec3 r = reflect(-v, n);
             // Blur by mip level, stopping where the image is still about 16 x 8: smaller mips
@@ -1396,6 +1456,7 @@ void main() {
         } else color = mix(groundColor, skyColor, n.y * spreadCos * 0.5 + 0.5) * albedo;
 
         float shininess = exp2(10.0 * (1.0 - rough) + 1.0);
+        if (earthOn == 1) shininess = mix(shininess, earthShin, earthSea);        // the sea's lobe from the wind (Cox-Munk slope variance)
         shininess *= spreadCos / (spreadCos + shininess * (1.0 - spreadCos));      // Toksvig: the normals a texel stands for widen its lobe
         for (int i = 0; i < 8; i++) {
             if (i >= lightCount) break;
@@ -1415,7 +1476,9 @@ void main() {
             }
             vec3 h = normalize(l + v);
             float spec = pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.1327;
-            color += (diffColor + specColor * spec) * lightColor[i] * waterLight(i) * atten * ndl;
+            vec3 lightTint = vec3(1.0);
+            if (earthOn == 1 && i == sunI) { vec3 at = airmassT(earthMu); lightTint = mix(pow(at, vec3(0.3)), at, 1.0 - smoothstep(0.0, 0.25, earthMu)) * earthShade; }   // barely a tint with the sun 20 degrees up   // the sun through the air and under the clouds
+            color += (diffColor + specColor * spec) * lightColor[i] * waterLight(i) * atten * ndl * lightTint;
         }
         if (wetOn == 1 && wetMat == 1 && gFilm > 0.0) {             // the film of water: a Fresnel mirror of the sky
             float c = max(dot(n, v), 1e-3);
@@ -1424,6 +1487,7 @@ void main() {
         }
     }
     color += emissive;
+    if (earthOn == 1) color += earthEmit;
     if (clipEdge.a > 0.0) color += clipEdge.rgb * (1.0 - smoothstep(0.0, clipEdge.a, cutDist));
     color = waterTint(color);
     float f = waterOn == 1 && viewPos.y < waterEye ? 0.0 : fogAmount(fragPos);
@@ -1763,10 +1827,23 @@ struct AirGpu {
     float lastMs = 0;
 };
 
+// The planet's air (Scene::atmosphere): the full-screen pass, the transmittance table, and the planet's maps, all
+// made lazily at the first frame that needs them. Units 24..27 hold them for the lit shader and the pass.
+constexpr int EARTH_MAP_SLOT = 24, EARTH_LIGHTS_SLOT = 25, CLOUD_COVER_SLOT = 26, TRANS_SLOT = 27;
+struct AtmoGpu {
+    Shader pass{};
+    unsigned trans = 0, earth = 0, lights = 0, cover = 0;
+    std::string transKey, lightsKey, coverKey;
+    bool earthActive = false;            // this frame the lit shader draws Material::earth surfaces from the maps
+    float lastBakeMs = 0;
+};
+
 struct Gpu {
     bool ready = false;
     CloudGpu cl;
     AirGpu air;
+    AtmoGpu atmo;
+    int earthOn = -1;                    // the lit program's earthOn: whether this material is the planet's surface
     CloudLitLocs cll;
     Shader lit{}, depth{}, dof{}, gbuf{}, line{}, particle{}, sky{}, bolt{}, rainbow{};
     LitLocs L{};
@@ -1860,6 +1937,8 @@ void releaseGpu() {
     if (gpu.air.march.id) UnloadShader(gpu.air.march);
     if (gpu.air.comp.id) UnloadShader(gpu.air.comp);
     if (gpu.air.lowFbo) rlUnloadFramebuffer(gpu.air.lowFbo);
+    if (gpu.atmo.pass.id) UnloadShader(gpu.atmo.pass);
+    for (unsigned id : { gpu.atmo.trans, gpu.atmo.earth, gpu.atmo.lights, gpu.atmo.cover }) if (id) rlUnloadTexture(id);
     for (auto& [mesh, v] : gpu.vat)
         if (v.tex) rlUnloadTexture(v.tex);
     for (auto& [field, f] : gpu.fields)
@@ -1908,7 +1987,7 @@ void releaseGpu() {
 
 std::string spliceShader(std::string src) {
     for (const auto& [marker, text] : { std::pair<const char*, const char*>{ "//@WATER_COMMON@", WATER_COMMON },
-                                        { "//@RIPPLE_FS@", RIPPLE_FS }, { "//@WATER_FS@", WATER_FS }, { "//@WATER_BODY_FS@", WATER_BODY_FS }, { "//@WAKE_FS@", WAKE_FS }, { "//@WATER_SURFACE_FS@", WATER_SURFACE_FS }, { "//@WET_FS@", WET_FS }, { "//@CUTOUT_FS@", CUTOUT_FS } }) {
+                                        { "//@RIPPLE_FS@", RIPPLE_FS }, { "//@WATER_FS@", WATER_FS }, { "//@WATER_BODY_FS@", WATER_BODY_FS }, { "//@WAKE_FS@", WAKE_FS }, { "//@WATER_SURFACE_FS@", WATER_SURFACE_FS }, { "//@WET_FS@", WET_FS }, { "//@CUTOUT_FS@", CUTOUT_FS }, { "//@EARTH_SHARED@", EARTH_SHARED_GLSL } }) {
         const size_t at = src.find(marker);
         if (at != std::string::npos) src.replace(at, std::strlen(marker), text);
     }
@@ -1938,6 +2017,7 @@ void buildLit(bool logDepth) {
     gpu.logDepth = logDepth;
     gpu.logC = GetShaderLocation(gpu.lit, "logC");
     gpu.logCG = GetShaderLocation(gpu.gbuf, "logC");
+    gpu.earthOn = GetShaderLocation(gpu.lit, "earthOn");
     for (int i = 0; i < 3; i++) gpu.instState[i] = gpu.fieldState[i] = -1;
     auto loc = [](const char* name) { return GetShaderLocation(gpu.lit, name); };
     gpu.L = { loc("viewPos"), loc("skyColor"), loc("groundColor"), loc("lightCount"), loc("lightType"),
@@ -2812,6 +2892,8 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.L.receiveShadow, &receive, SHADER_UNIFORM_INT);
     const int weathers = m.weathering && !m.unlit ? 1 : 0;
     SetShaderValue(sh, gpu.wetMat, &weathers, SHADER_UNIFORM_INT);
+    const int earth = m.earth && gpu.atmo.earthActive ? 1 : 0;
+    SetShaderValue(sh, gpu.earthOn, &earth, SHADER_UNIFORM_INT);
     const float translucency = std::max(m.translucency, 0.f), normalScale = m.normalScale;
     const Vector3 tc = linear(m.translucencyColor);
     const int hasRough = m.roughnessMap.empty() ? 0 : 1, hasNormal = m.normalMap.empty() && !m.dynamicNormalMap ? 0 : m.normalAlphaShade ? 2 : 1;
@@ -4617,9 +4699,18 @@ void ensureCloudGpu(unsigned callerFbo, int fbW, int fbH) {
     c.ready = true;
 }
 
+float farCloudFade(const Atmosphere& a);
+// How much of the volumetric clouds shows: all of it, except in a planet scene with the far cloud shell on, where the
+// shell gives way to them between Atmosphere::farCloudsFrom and farCloudsTo (the march is not run above that).
+float cloudFade(const Scene& s) {
+    const Atmosphere& a = s.atmosphere;
+    if (!a.enabled || !a.frame.valid || a.farClouds <= 0) return 1.f;
+    return 1.f - farCloudFade(a);
+}
 bool cloudsActive(const Scene& s, const Camera& cam) {
     if (!s.clouds.enabled || cam.orthographic) return false;
     if (s.water.enabled && cam.position.y < waterOf(s).level) return false;       // from under the sea: no clouds
+    if (cloudFade(s) <= 0.002f) return false;
     return true;
 }
 
@@ -4629,6 +4720,7 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
     const double fps = s.weather.enabled && !s.clouds.ownWeather ? s.weather.fps : s.clouds.fps;
     f.seconds = frame / std::max(1.0, fps);
     f.travel = s.clouds.travel(s.weather, f.seconds);
+    if (s.atmosphere.enabled && s.atmosphere.frame.valid) f.travel = { f.travel.x - s.atmosphere.frame.pattern.x, f.travel.y - s.atmosphere.frame.pattern.y };   // where the camera is on the planet
     if (s.weather.enabled) f.c.shafts = std::max(s.clouds.shafts, s.weather.rainAt(f.seconds));   // the rain that falls (the history or the state) hangs under the cells
     { const Vector2 w = (s.weather.enabled && !s.clouds.ownWeather) ? Vector2{ std::cos(s.weather.wind.direction * DEG2RAD), std::sin(s.weather.wind.direction * DEG2RAD) } : Vector2{ s.clouds.drift.x, s.clouds.drift.y };
       const float l = std::sqrt(w.x * w.x + w.y * w.y); if (l > 1e-4f) f.shear = { w.x / l, w.y / l }; }
@@ -4641,6 +4733,9 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
     const Sky k = s.sky.enabled ? (s.weather.enabled ? inWeather(s.sky, s.weather, frame) : s.sky) : Sky{};
     f.sun = sunOf(s);
     Vector3 sunCol{ 1, 0.96f, 0.88f };
+    const bool air = s.atmosphere.enabled && s.atmosphere.frame.valid && s.atmosphere.frame.sky;      // planet mode: the clouds are lit by the air's own colours
+    // ...from a sun 30 degrees up and lower; above it the clouds keep the colours they have always had (the sky model
+    // agrees with them there to within the calibration), so a noon cloud does not change.
     if (s.sky.enabled) sunCol = linear3(k.sunColor);
     else
         for (const Light& l : s.lights)
@@ -4649,6 +4744,8 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
                 if (Vector3Length(d) > 1e-6f) { f.sun = Vector3Normalize(d); sunCol = linear3(l.color); }
                 break;
             }
+const float airW = air ? 1.f - std::clamp((f.sun.y - 0.3f) / 0.25f, 0.f, 1.f) : 0.f;
+    if (airW > 0) sunCol = Vector3Lerp(sunCol, linear3(s.atmosphere.frame.sunColor), airW);
     const float vis = std::clamp((f.sun.y + 0.02f) / 0.08f, 0.f, 1.f);
     // Under a heavy cover the sun is mostly blocked by the deck itself, which the march only sees locally: the light is diffuse, so the lit lobes under it do not shine white.
     const float cv = std::clamp((f.c.cover - 0.7f) / 0.3f, 0.f, 1.f), diffuse = 1.f - 0.75f * cv * cv * (3 - 2 * cv);
@@ -4656,6 +4753,11 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
     Vector3 zen, hor, gr;
     if (s.sky.enabled) { zen = linear3(k.zenith); hor = linear3(k.horizon); gr = linear3(k.ground); f.haze = linear3(k.haze); f.hazeAmount = k.hazeAmount; }
     else { zen = linear3(s.skyColor); hor = Vector3Lerp(zen, { 1, 1, 1 }, 0.4f); gr = linear3(s.groundColor); f.haze = hor; f.hazeAmount = 0; }
+    if (airW > 0) {
+        const auto& a = s.atmosphere.frame;
+        zen = Vector3Lerp(zen, linear3(a.zenith), airW); hor = Vector3Lerp(hor, linear3(a.horizon), airW); f.haze = Vector3Lerp(f.haze, linear3(a.haze), airW);
+        f.hazeAmount *= 1.f - airW;
+    }
     f.horizon = hor;
     f.ambTop = Vector3Add(Vector3Scale(Vector3Add(Vector3Scale(zen, 0.5f), Vector3Scale(hor, 0.5f)), 0.85f), { 0.08f, 0.08f, 0.08f });
     f.ambBot = Vector3Scale(Vector3Add(Vector3Scale(gr, 0.3f), Vector3Scale(hor, 0.7f)), 0.7f);
@@ -4988,6 +5090,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     shV2(m, "lowSize", { (float)lw, (float)lh });
     Vector3 eye = cam.position;
     if (mirrored) eye.y = std::max(eye.y, 1.f);                  // the march wants the eye above the planet's surface (a few metres' error against clouds kilometres off)
+    if (s.atmosphere.enabled && s.atmosphere.frame.valid && !mirrored) eye.y += s.atmosphere.frame.altitude;      // the clouds put the planet's surface at y = 0: the camera is this high above it
     shV3(m, "camPos", eye);
     shV3(m, "camFwd", fwd);
     shV3(m, "camRight", right);
@@ -4996,6 +5099,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     shV2(m, "vpOrigin", { (float)vx, (float)vyGL });
     shV2(m, "vpSize", { (float)vw, (float)vh });
     shV2(m, "zNF", { cam.nearPlane, cam.farPlane });
+    shF(m, "logFar", gpu.logDepth && s.atmosphere.compare != 4 ? cam.farPlane : 0.f);
     shI(m, "depthTex", DEPTH_SLOT);
     shV3(m, "sunDir", f.sun);
     shV3(m, "sunE", f.sunE);
@@ -5035,6 +5139,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     shV2(u, "vpOrigin", { (float)vx, (float)vyGL });
     shV2(u, "vpSize", { (float)vw, (float)vh });
     shV2(u, "zNF", { cam.nearPlane, cam.farPlane });
+    shF(u, "logFar", gpu.logDepth && s.atmosphere.compare != 4 ? cam.farPlane : 0.f);
     shI(u, "lowTex", CLOUD_LOW_SLOT);
     shF(u, "denoiseOn", f.c.denoise ? 1.f : 0.f);
     shI(u, "depthTex", DEPTH_SLOT);
@@ -5055,7 +5160,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
     BeginBlendMode(BLEND_CUSTOM_SEPARATE);
     const Texture2D full{ g.fullTex, vw, vh, 1, PIXELFORMAT_UNCOMPRESSED_R16G16B16A16 };
-    DrawTexturePro(full, { 0, 0, (float)vw, -(float)vh }, { 0, 0, (float)vw, (float)vh }, { 0, 0 }, 0, WHITE);
+    DrawTexturePro(full, { 0, 0, (float)vw, -(float)vh }, { 0, 0, (float)vw, (float)vh }, { 0, 0 }, 0, Color{ 255, 255, 255, (unsigned char)std::lround(255.f * cloudFade(s)) });
     EndBlendMode();
     rlDrawRenderBatchActive();
     rlMatrixMode(RL_MODELVIEW);
@@ -5142,6 +5247,7 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
         shV2(sh2, "vpOrigin", { (float)vx, (float)vyGL });
         shV2(sh2, "vpSize", { (float)vw, (float)vh });
         shV2(sh2, "zNF", { cam.nearPlane, cam.farPlane });
+        shF(sh2, "logFar", gpu.logDepth ? cam.farPlane : 0.f);
         shV2(sh2, "lowSize", lowSize);
     };
     const DepthTarget& copy = copyScene(scene);                  // colour and depth, to read while the picture is written
@@ -5238,6 +5344,176 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
     bindUnit(ENV_SLOT, envTex.id);
     cloudPass(c, scene.fbo, vx, vyGL, vw, vh);
     for (int slot : { REFR_COLOR_SLOT, DEPTH_SLOT, CLOUD_LOW_SLOT, ENV_SLOT }) bindUnit(slot, 0);
+    rlEnableFramebuffer(scene.fbo);
+    rlViewport(0, 0, fbW, fbH);
+}
+
+// ---- the planet's air (Scene::atmosphere): see Atmosphere in scene3d.hpp, atmosphere_glsl.hpp and docs/planet.md ----
+constexpr float ATMOSPHERE_GAIN = (float)planet::air::kSkyGain;     // the scattered light's gain before tone mapping
+
+bool atmosphereActive(const Scene& s, const Camera& cam) { return s.atmosphere.enabled && s.atmosphere.frame.valid && !cam.orthographic; }
+
+// The sun as the air sees it: its direction, the light it carries (the scene's sun light when there is one) and that light's index.
+struct AtmoSun { Vector3 dir{ 0, 1, 0 }; Vector3 light{ 1, 1, 1 }; int lightIndex = -1; };
+AtmoSun atmoSun(const Scene& s) {
+    const Atmosphere& a = s.atmosphere;
+    AtmoSun r;
+    const int n = std::min((int)s.lights.size(), MAX_LIGHTS);
+    int idx = a.frame.sunLight;
+    if (idx < 0 || idx >= n) {
+        idx = -1;
+        for (int i = 0; i < n; i++)
+            if (s.lights[(size_t)i].type == Light::Type::Directional) { idx = i; break; }
+    }
+    if (a.frame.hasSun) r.dir = Vector3Normalize(a.frame.sun);
+    else if (idx >= 0) {
+        const Light& l = s.lights[(size_t)idx];
+        const Vector3 d = Vector3Subtract(l.position, l.target);
+        if (Vector3Length(d) > 1e-6f) r.dir = Vector3Normalize(d);
+    }
+    r.light = idx >= 0 ? linear(s.lights[(size_t)idx].color, s.lights[(size_t)idx].intensity)
+                       : Vector3Scale(linear3(a.sunColor), a.sunIntensity);
+    r.lightIndex = idx;
+    return r;
+}
+
+// How far the far cloud shell is shown at the camera's altitude (1 high up, 0 once the volumetric clouds have taken over).
+float farCloudFade(const Atmosphere& a) {
+    const float lo = std::min(a.farCloudsTo, a.farCloudsFrom), hi = std::max(a.farCloudsTo, a.farCloudsFrom);
+    const float t = std::clamp((a.frame.altitude - lo) / std::max(hi - lo, 1.f), 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+}
+float cloudCoverOf(const Scene& s) { return std::clamp(s.weather.enabled ? s.weather.clouds.cover : s.atmosphere.cloudCover, 0.f, 1.f); }
+
+unsigned makeMapTexture(const planet::air::Raster& r, bool mips, bool repeatU) {
+    const int format = r.channels == 4 ? RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 : RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE;
+    const unsigned id = rlLoadTexture(r.px.data(), r.width, r.height, format, 1);
+    if (mips) { int n = 1; rlGenTextureMipmaps(id, r.width, r.height, format, &n); }
+    rlTextureParameters(id, RL_TEXTURE_MIN_FILTER, mips ? RL_TEXTURE_FILTER_MIP_LINEAR : RL_TEXTURE_FILTER_LINEAR);
+    rlTextureParameters(id, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
+    rlTextureParameters(id, RL_TEXTURE_WRAP_S, repeatU ? RL_TEXTURE_WRAP_REPEAT : RL_TEXTURE_WRAP_CLAMP);
+    rlTextureParameters(id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+    return id;
+}
+
+// The shader, the transmittance table and the maps, made at the first frame that needs them (and again when what they
+// are made from changes: the air's coefficients, the lights image, the cloud seed).
+void ensureAtmosphere(const Scene& s) {
+    AtmoGpu& g = gpu.atmo;
+    const Atmosphere& a = s.atmosphere;
+    if (!g.pass.id) {
+        g.pass = LoadShaderFromMemory(nullptr, (std::string(ATMOSPHERE_FS_A) + EARTH_SHARED_GLSL + ATMOSPHERE_FS_B).c_str());
+        if (!IsShaderValid(g.pass)) throw std::runtime_error("g3d: atmosphere shader compilation failed");
+    }
+    char key[96];
+    std::snprintf(key, sizeof key, "%.4f/%.4f/%.4f/%.0f", a.rayleigh, a.mie, a.ozone, a.height);
+    if (!g.trans || g.transKey != key) {
+        const planet::air::Table t = planet::air::transmittanceTable(planet::air::Optics::of(a));
+        if (g.trans) rlUnloadTexture(g.trans);
+        g.trans = rlLoadTexture(t.rgba.data(), t.width, t.height, RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32A32, 1);
+        rlTextureParameters(g.trans, RL_TEXTURE_MIN_FILTER, RL_TEXTURE_FILTER_LINEAR);
+        rlTextureParameters(g.trans, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
+        rlTextureParameters(g.trans, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_CLAMP);
+        rlTextureParameters(g.trans, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+        g.transKey = key;
+    }
+    if (!g.earth) g.earth = makeMapTexture(planet::air::earthAlbedo(4096), true, true);
+    if (!g.lights || g.lightsKey != a.lightsImage) {
+        if (g.lights) rlUnloadTexture(g.lights);
+        g.lights = makeMapTexture(planet::air::nightLights(4096, a.lightsImage), true, true);
+        g.lightsKey = a.lightsImage;
+    }
+    const std::string ck = std::to_string(a.cloudSeed);
+    if (!g.cover || g.coverKey != ck) {
+        if (g.cover) rlUnloadTexture(g.cover);
+        g.cover = makeMapTexture(planet::air::cloudCover(2048, a.cloudSeed), false, true);
+        g.coverKey = ck;
+    }
+}
+
+// The surface uniforms of the lit shader, and the maps on their units, for this frame.
+void setEarthUniforms(const Scene& s) {
+    AtmoGpu& g = gpu.atmo;
+    const Atmosphere& a = s.atmosphere;
+    const Shader& sh = gpu.lit;
+    const AtmoSun sun = atmoSun(s);
+    const planet::air::Optics o = planet::air::Optics::of(a);
+    const planet::air::Rgb tau = o.rayleigh * planet::air::kRayleighHeight + o.mieExtinction * planet::air::kMieHeight + o.ozone * 15000.0;
+    const float wind = a.seaWind >= 0 ? a.seaWind : (s.weather.enabled ? s.weather.wind.speed : 6.f);
+    const float m2 = 0.003f + 0.00512f * wind;                       // Cox and Munk's mean square slope
+    shI(sh, "earthMap", EARTH_MAP_SLOT); shI(sh, "earthLights", EARTH_LIGHTS_SLOT); shI(sh, "cloudTex", CLOUD_COVER_SLOT);
+    shV3(sh, "earthCentre", a.frame.centre);
+    shV3(sh, "axE", a.frame.east); shV3(sh, "axU", a.frame.up); shV3(sh, "axS", a.frame.south);
+    shV3(sh, "earthSun", sun.dir);
+    shI(sh, "earthSunLight", sun.lightIndex);
+    shV3(sh, "earthTau", { (float)tau.r, (float)tau.g, (float)tau.b });
+    shF(sh, "earthRadius", (float)planet::radius);
+    shF(sh, "earthShin", std::clamp(2.f / m2 - 2.f, 20.f, 3000.f));
+    shF(sh, "earthGlint", std::max(a.glint, 0.f));
+    shI(sh, "earthCompare", a.compare);
+    shF(sh, "earthNight", std::max(a.nightLights, 0.f));
+    shF(sh, "cloudK", a.farClouds * farCloudFade(a));
+    shF(sh, "cloudCover", cloudCoverOf(s));
+    shF(sh, "cloudH", a.cloudHeight);
+    shF(sh, "earthTexel", (float)(2 * planet::kPi * planet::radius / 4096));
+    bindUnit(EARTH_MAP_SLOT, g.earth); bindUnit(EARTH_LIGHTS_SLOT, g.lights); bindUnit(CLOUD_COVER_SLOT, g.cover);
+    g.earthActive = true;
+}
+void releaseEarthUnits() {
+    for (int slot : { EARTH_MAP_SLOT, EARTH_LIGHTS_SLOT, CLOUD_COVER_SLOT, TRANS_SLOT }) bindUnit(slot, 0);
+    gpu.atmo.earthActive = false;
+}
+
+// The pass: over the finished opaque scene in `scene` (colour and depth) inside the viewport (vx, vyGL, vw, vh).
+void drawAtmosphere(const Scene& s, const Camera& cam, const DepthTarget& scene, int fbW, int fbH, int vx, int vyGL, int vw, int vh) {
+    AtmoGpu& g = gpu.atmo;
+    const Atmosphere& a = s.atmosphere;
+    const Shader& sh = g.pass;
+    const DepthTarget& copy = copyScene(scene);
+    const Vector3 look = Vector3Subtract(cam.target, cam.position);
+    const Vector3 fwd = Vector3Normalize(look);
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(fwd, safeUp(look, cam.upVector))), up = Vector3CrossProduct(right, fwd);
+    const float tanY = std::tan(cam.fov * 0.5f * DEG2RAD), aspect = (float)vw / (float)vh;
+    shV3(sh, "camFwd", fwd); shV3(sh, "camRight", right); shV3(sh, "camUp", up);
+    shV2(sh, "tanHalf", { tanY * aspect, tanY });
+    shV2(sh, "vpOrigin", { (float)vx, (float)vyGL });
+    shV2(sh, "vpSize", { (float)vw, (float)vh });
+    shV2(sh, "zNF", { cam.nearPlane, cam.farPlane });
+    shF(sh, "logFar", gpu.logDepth ? cam.farPlane : 0.f);
+    shF(sh, "planetR", (float)planet::radius);
+    shF(sh, "topH", std::max(a.height, 1000.f));
+    shF(sh, "camAlt", a.frame.altitude);
+    shV3(sh, "axE", a.frame.east); shV3(sh, "axU", a.frame.up); shV3(sh, "axS", a.frame.south);
+    const AtmoSun sun = atmoSun(s);
+    shV3(sh, "sunDir", sun.dir);
+    shV3(sh, "sunPhys", Vector3Scale(sun.light, PI));
+    shF(sh, "sunR", a.sunSize * DEG2RAD);
+    shF(sh, "glareK", a.glare);
+    shI(sh, "moonOn", a.moon && a.frame.hasMoon ? 1 : 0);
+    shV3(sh, "moonDir", Vector3Normalize(a.frame.moon));
+    shF(sh, "moonR", a.moonSize * DEG2RAD);
+    const planet::air::Optics o = planet::air::Optics::of(a);
+    shV3(sh, "betaR", { (float)o.rayleigh.r, (float)o.rayleigh.g, (float)o.rayleigh.b });
+    shV3(sh, "betaMs", { (float)o.mieScatter.r, (float)o.mieScatter.g, (float)o.mieScatter.b });
+    shV3(sh, "betaMe", { (float)o.mieExtinction.r, (float)o.mieExtinction.g, (float)o.mieExtinction.b });
+    shV3(sh, "betaO", { (float)o.ozone.r, (float)o.ozone.g, (float)o.ozone.b });
+    shF(sh, "mieG", (float)o.mieG);
+    shI(sh, "compare", a.compare);
+    shF(sh, "starK", a.stars);
+    shF(sh, "milkyK", a.milkyWay);
+    shF(sh, "exposure", a.exposure);
+    shF(sh, "skyGain", ATMOSPHERE_GAIN);
+    shV3(sh, "skyTint", { (float)planet::air::kSkyTint.r, (float)planet::air::kSkyTint.g, (float)planet::air::kSkyTint.b });
+    shF(sh, "cloudK", a.farClouds * farCloudFade(a));
+    shF(sh, "cloudCover", cloudCoverOf(s));
+    shF(sh, "cloudH", a.cloudHeight);
+    shI(sh, "sceneTex", REFR_COLOR_SLOT); shI(sh, "depthTex", DEPTH_SLOT); shI(sh, "transTex", TRANS_SLOT); shI(sh, "cloudTex", CLOUD_COVER_SLOT);
+    bindUnit(REFR_COLOR_SLOT, copy.color);
+    bindUnit(DEPTH_SLOT, copy.depth);
+    bindUnit(TRANS_SLOT, g.trans);
+    bindUnit(CLOUD_COVER_SLOT, g.cover);
+    cloudPass(sh, scene.fbo, vx, vyGL, vw, vh);
+    for (int slot : { REFR_COLOR_SLOT, DEPTH_SLOT, TRANS_SLOT, CLOUD_COVER_SLOT }) bindUnit(slot, 0);
     rlEnableFramebuffer(scene.fbo);
     rlViewport(0, 0, fbW, fbH);
 }
@@ -5848,6 +6124,9 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         cam.farPlane = std::max(cam.farPlane, 1.5f * seaHorizon(above) + 500.f);
     }
     useLogDepth(s.logDepth && !cam.orthographic);
+    const bool atmOn = atmosphereActive(s, cam);
+    gpu.atmo.earthActive = false;
+    if (atmOn) ensureAtmosphere(s);
     if (gpu.logDepth) {                          // depth = log2(1 + w) * logC: the far plane is the 1.0 end of it
         const float c = 1.f / std::log2(1.f + cam.farPlane);
         SetShaderValue(gpu.lit, gpu.logC, &c, SHADER_UNIFORM_FLOAT);
@@ -5933,7 +6212,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         if (off > std::atan(std::sqrt(tx * tx + ty * ty)) * RAD2DEG + 56.f) bow.strength = 0;     // the bow's whole ring lies behind the view
     }
     const bool volOn = volumetricActive(s, cam), aerialOn = aerialActive(s, cam);       // light in the air: both read the opaque depth
-    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
+    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
         dofTarget = &sceneTarget(fbW, fbH);
         rlEnableFramebuffer(dofTarget->fbo);
         rlViewport(0, 0, fbW, fbH);
@@ -5965,11 +6244,12 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
 
     FogHold fogHold(s, volOn);                         // the march fogs the picture (drawAir): the surfaces carry none
     setSceneUniforms(s, cam, shadows, envTex, scale);
+    if (atmOn) setEarthUniforms(s);
     if (refractOn && s.water.enabled) { const int skipTint = 2; SetShaderValue(gpu.lit, gpu.W.refrMode, &skipTint, SHADER_UNIFORM_INT); }    // what is under the water is absorbed once, by the surface that looks through it
     bindUnit(SHADOW_SLOT, shadows.tiles.empty() ? 0 : gpu.atlasTex);
     bindUnit(ENV_SLOT, envTex.id);
     if (gpu.cl.shadowOn) bindUnit(CLOUD_SLOT, gpu.cl.shadowRT.texture.id);
-    if (envTex.id && (s.sky.enabled ? s.sky.show : s.showEnvironment)) drawSkybox(cam);
+    if (!atmOn && envTex.id && (s.sky.enabled ? s.sky.show : s.showEnvironment)) drawSkybox(cam);
     std::vector<Item> clear;
     for (Item& it : items) {
         if (opacityOf(it) < 1.f) {
@@ -6068,6 +6348,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     bindUnit(SHADOW_SLOT, 0);
     bindUnit(ENV_SLOT, 0);
     bindUnit(CLOUD_SLOT, 0);
+    releaseEarthUnits();
     bindUnit(WET_OCC_SLOT, 0);
     LineStyles styles;
     const DepthTarget* lt = nullptr;
@@ -6083,6 +6364,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     rlLoadIdentity();
     rlViewport(0, 0, fbW, fbH);
     fogHold.release();
+    if (dofTarget && atmOn) drawAtmosphere(s, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && (volOn || aerialOn)) drawAir(s, cam, shadows, envTex, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh, volOn, aerialOn);
     if (cloudsOn) drawClouds(s, cloudNow, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && bow.strength > 0.002f) drawRainbow(s, bow, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);

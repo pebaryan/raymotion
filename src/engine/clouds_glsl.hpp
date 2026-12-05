@@ -426,7 +426,7 @@ const char* CLOUD_MARCH_FS = R"(#version 330
 out vec4 finalColor;
 uniform vec2 lowSize;
 uniform vec3 camPos; uniform vec3 camFwd; uniform vec3 camRight; uniform vec3 camUp; uniform vec2 tanHalf;
-uniform sampler2D depthTex; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF;
+uniform sampler2D depthTex; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform float logFar;     // logFar > 0: the depth is logarithmic (Scene::logDepth), far plane = logFar
 uniform vec3 sunDir; uniform vec3 sunE; uniform vec3 ambTop; uniform vec3 ambBot; uniform vec3 horizonCol;
 uniform vec3 hazeCol; uniform float hazeAmount; uniform float airK;
 uniform int steps; uniform int lightSteps; uniform float jitterOn; uniform float denoiseOn; uniform sampler2D blueTex;
@@ -559,7 +559,7 @@ void main() {
     float dep = texelFetch(depthTex, ivec2(vpOrigin + uv * vpSize), 0).r;
     float tMax = 1e9;
     if (dep < 0.99999) {
-        float z = 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (dep * 2.0 - 1.0) * (zNF.y - zNF.x));
+        float z = logFar > 0.0 ? pow(1.0 + logFar, dep) - 1.0 : 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (dep * 2.0 - 1.0) * (zNF.y - zNF.x));
         tMax = z / dot(d, camFwd);
     }
     if (waterOn == 1 && camPos.y > waterLevel && d.y < 0.0) tMax = min(tMax, (waterLevel - camPos.y) / d.y);
@@ -619,9 +619,10 @@ void main() {
 const char* CLOUD_UP_FS = R"(#version 330
 out vec4 finalColor;
 uniform sampler2D lowTex; uniform sampler2D depthTex;
-uniform vec2 lowSize; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF;
+uniform vec2 lowSize; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform float logFar;
 float linz(float d) {
     if (d >= 0.99999) return 1e7;
+    if (logFar > 0.0) return pow(1.0 + logFar, d) - 1.0;
     return 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (d * 2.0 - 1.0) * (zNF.y - zNF.x));
 }
 uniform float denoiseOn;

@@ -294,6 +294,7 @@ g3d::Object3D* World::addGround(g3d::Scene& scene, const GroundOptions& options)
     g3d::Object3D* obj = scene.add(state->geometry, options.material);
     obj->name = "planet ground";
     obj->material.castShadow = false;
+    obj->material.earth = options.earth && !options.colour;      // per-pixel maps, when Scene::atmosphere is on
     state->anchor = anchors_.size();
     Placement p;
     p.geo = { start.lon, start.lat, 0 };
@@ -311,6 +312,64 @@ void setPlacement(g3d::Object3D& o, const View& v, const Placement& p, Shape sha
     o.rotation = eulerFor(v.direction(-ps.forward), v.direction(ps.up));
 }
 } // namespace
+
+namespace {
+Vector3 toVec(const DVec3& d) { return { (float)d.x, (float)d.y, (float)d.z }; }
+// Scattered light of a ray to the display colour the shader gives it: 1 - exp(-k tint L), then sRGB. The gain and the
+// tint follow the sun's elevation like the pass's do (`dy`: the ray's elevation), so the clouds' ambient agrees with the sky.
+Color displayColour(const air::Rgb& l, double k, double sunY, double dy) {
+    const auto sm = [](double a, double b, double x) { const double t = std::clamp((x - a) / (b - a), 0.0, 1.0); return t * t * (3 - 2 * t); };
+    const double lowSun = 1 - sm(0.0, 0.4, sunY);
+    const double gain = (0.4 + 0.6 * sm(0.0, 0.4, sunY));
+    const double tw = std::max(sm(0.0, 0.4, sunY), 0.75 * sm(0.05, 0.7, dy));
+    const double tr = 1.0 + (air::kSkyTint.r - 1.0) * tw, tg = (1.0 + (air::kSkyTint.g - 1.0) * tw) * (1 - 0.15 * lowSun * (1 - sm(0.0, 0.5, dy))),
+                 tb = (1.0 + (air::kSkyTint.b - 1.0) * tw) * (1 + 1.6 * lowSun * sm(0.05, 0.6, dy));
+    const auto ch = [&](double x, double tint) { return (unsigned char)std::lround(255.0 * std::pow(1.0 - std::exp(-k * gain * tint * std::max(x, 0.0)), 1.0 / 2.2)); };
+    return { ch(l.r, tr), ch(l.g, tg), ch(l.b, tb), 255 };
+}
+} // namespace
+
+void World::feedAtmosphere(int t, g3d::Scene& scene, const View& v, const Camera& c, const Geo& nadir) {
+    g3d::Atmosphere& at = scene.atmosphere;
+    at.frame.valid = cameraRelative;
+    at.frame.sky = false;
+    if (!cameraRelative) return;
+    at.frame.centre = v.centre();
+    at.frame.altitude = (float)(length(c.position) - radius);
+    at.frame.east = toVec(v.east); at.frame.up = toVec(v.up); at.frame.south = toVec(v.south);
+    at.frame.hasSun = (bool)sun;
+    at.frame.sunLight = sunLight;
+    if (sun) at.frame.sun = v.direction(normalize(sun(t)));
+    at.frame.hasMoon = (bool)moon;
+    if (moon) at.frame.moon = v.direction(normalize(moon(t)));
+    // Where the camera is in the clouds' flat pattern (metres): plate carree, scaled for the middle latitudes, so a
+    // move over the ground moves the pattern by the same metres however far it goes.
+    at.frame.pattern = { (float)(radius * nadir.lon * DEG * 0.82), (float)(-radius * nadir.lat * DEG) };
+    if (!at.frame.hasSun) return;
+    if (scene.sky.enabled) scene.sky.sunDirection = at.frame.sun;
+    if (!at.enabled) return;
+    // The scene's Sky (ambient, if enabled) and the volumetric clouds take their colours from the same air, so a cube on
+    // the ground and a cloud overhead are lit by the sky the camera sees.
+    const air::Optics o = air::Optics::of(at);
+    const double alt = std::max((double)at.frame.altitude, 0.0), mus = at.frame.sun.y;
+    if (scene.sky.enabled) { scene.sky.show = false; scene.sky.stars = 0; }   // the atmosphere pass draws the sky
+    if (alt > 0.9 * o.top) return;
+    const double sinS = std::sqrt(std::max(0.0, 1 - mus * mus)), mu = 0.04, sinV = std::sqrt(1 - mu * mu), k = at.exposure * air::kSkyGain;
+    const double sunY = mus;
+    // The horizon is the sky all round it: the side away from the sun alone is too blue at dusk (the clouds near the
+    // sun would sit bright and blue in an orange sky), so at a low sun it takes part of the sun's side too.
+    const air::Rgb away = air::scattered(o, alt, mu, mus, -sinS * sinV + mu * mus), toward = air::scattered(o, alt, mu, mus, sinS * sinV + mu * mus);
+    const double lowSun = 1 - std::clamp(mus / 0.4, 0.0, 1.0), w = 0.6 * lowSun * lowSun * (3 - 2 * lowSun);
+    const air::Rgb mixed{ away.r + (toward.r - away.r) * w, away.g + (toward.g - away.g) * w, away.b + (toward.b - away.b) * w };
+    const air::Rgb ts = air::transmittance(o, alt, std::max(mus, 0.0));
+    at.frame.sky = true;
+    at.frame.zenith = displayColour(air::scattered(o, alt, 1.0, mus, mus), k, sunY, 1.0);
+    at.frame.horizon = displayColour(mixed, k, sunY, mu);
+    at.frame.haze = displayColour(toward, k, sunY, mu);
+    const double top = std::max({ ts.r, ts.g, ts.b, 1e-6 }), lift = std::pow(1.0 / std::pow(top, 1 / 2.2), 0.6 * lowSun);   // a low sun keeps its brightness, only its colour goes
+    at.frame.sunColor = { (unsigned char)std::min(255L, std::lround(lift * at.sunColor.r * std::pow(ts.r, 1 / 2.2))), (unsigned char)std::min(255L, std::lround(lift * at.sunColor.g * std::pow(ts.g, 1 / 2.2))), (unsigned char)std::min(255L, std::lround(lift * at.sunColor.b * std::pow(ts.b, 1 / 2.2))), 255 };
+    if (scene.sky.enabled) { scene.sky.zenith = at.frame.zenith; scene.sky.horizon = at.frame.horizon; scene.sky.haze = at.frame.haze; scene.sky.sunColor = at.frame.sunColor; }
+}
 
 void World::frame(int t, g3d::Scene& scene, g3d::Camera& cam) {
     if (!camera) throw std::runtime_error("planet::World: set World::camera before rendering");
@@ -349,6 +408,8 @@ void World::frame(int t, g3d::Scene& scene, g3d::Camera& cam) {
     cam.nearPlane = pl.nearPlane;
     cam.farPlane = pl.farPlane;
     scene.logDepth = logDepth;
+
+    feedAtmosphere(t, scene, v, c, nadir);
 
     if (sun && sunLight >= 0 && sunLight < (int)scene.lights.size()) {
         g3d::Light& l = scene.lights[(size_t)sunLight];

@@ -224,6 +224,11 @@ struct Material {
     // Wet and snowy weather (Scene::ground): false keeps this surface dry and bare under any weather
     // (glass, an interior, a painted sign). Standard materials that are lit only.
     bool weathering = true;
+
+    // The surface of a planet::World ground (planet.hpp): with Scene::atmosphere enabled the lit shader takes the
+    // colour, the sea's shine, the night lights and the cloud shadows per pixel from the planet's maps and the
+    // sphere's true normal, instead of the mesh's vertex colours. Off elsewhere.
+    bool earth = false;
 };
 
 // ------------------------------------------------------------------ instancing
@@ -1419,6 +1424,63 @@ struct AerialPerspective {
     float strength = 1;                 // 1: the green light is cut to 1/e (37%) over 30 km of sea-level air (red 1.3 times further, blue 1.7 times less); 0 none
 };
 
+// ------------------------------------------------------------------ atmosphere
+// The planet seen from orbit and the same sky seen from the ground (planet.hpp, docs/planet.md S2): single
+// scattering (Rayleigh, Mie, ozone) through a spherical atmosphere round the planet that planet::World puts at
+// (0, -(R + altitude), 0). One full-screen pass after the opaque scene: it multiplies the picture by the
+// air's transmittance and adds the light scattered into the ray, so the sky, the limb glow, the red terminator
+// and the haze on distant ground are one model. The sky behind it is a star field, a sun disc with glare and
+// an optional moon. Needs a planet::World (it fills `frame`) and Scene::logDepth (it decodes either depth).
+struct Atmosphere {
+    bool enabled = false;
+    // The air. 1 is the Earth's: Rayleigh scale height 8 km, Mie 1.2 km, ozone layer 25 km.
+    float rayleigh = 1, mie = 1, ozone = 1;
+    float mieG = 0.76f;                 // the aerosol's forward lobe
+    float height = 80000;               // metres: where the air ends (the shell's top)
+    float exposure = 1;                 // the scattered light's gain before tone mapping
+    Color sunColor{ 255, 250, 240, 255 };
+    // The sun's light is the scene's sun light (World::sunLight) when there is one, else sunColor x sunIntensity.
+    float sunIntensity = 1;
+    float sunSize = 0.27f;              // the disc's angular radius, degrees (0: no disc)
+    float glare = 1;                    // the soft glare round the sun
+    float stars = 1;                    // 0 none; the star field's brightness
+    float milkyWay = 1;
+    bool moon = false;                  // the Moon where planet::World::moon puts it
+    float moonSize = 0.26f;             // angular radius, degrees
+    float nightLights = 1;              // the cities' lights on the dark side (0: none)
+    std::string lightsImage;            // an equirectangular picture that replaces the cities' lights (its luminance)
+    float glint = 1;                    // the sea's shine: the sun's reflection. 0: none
+    float seaWind = -1;                 // m/s that roughens the sea (-1: the weather's wind if there is one, else 6)
+    float farClouds = 1;                // the cloud shell seen from far away (0: none): cover x this
+    float cloudCover = 0.5f;            // 0..1, the share of the globe under cloud (the weather's cover when it is enabled)
+    unsigned cloudSeed = 1;
+    float cloudHeight = 2000;           // metres
+    // The far clouds give way to the volumetric ones (Scene::clouds) between these altitudes of the camera, metres.
+    float farCloudsFrom = 150000, farCloudsTo = 60000;
+
+    // Comparison switches for the tests, to show what a check guards: 1 the night lights ignore the terminator, 3 the stars
+    // do not fade as the sky brightens, 4 the volumetric clouds read the log depth as an ordinary one.
+    int compare = 0;
+
+    // Set by planet::World every frame (leave alone).
+    struct Frame {
+        bool valid = false;
+        Vector3 centre{ 0, 0, 0 };      // the planet's centre in the render frame
+        float altitude = 0;             // of the camera above the sphere
+        Vector3 east{ 1, 0, 0 }, up{ 0, 1, 0 }, south{ 0, 0, 1 };   // the render frame's axes as ECEF unit vectors
+        bool hasSun = false;
+        int sunLight = -1;              // the scene light that is the sun (its colour x intensity is the sun's)
+        Vector3 sun{ 0, 1, 0 };         // towards the sun, render frame
+        bool hasMoon = false;
+        Vector3 moon{ 0, 1, 0 };        // towards the Moon, render frame
+        Vector2 pattern{ 0, 0 };        // where the camera is on the ground in the volumetric clouds' pattern (metres)
+        // The air's own colours for the volumetric clouds (display colours): the sky overhead, round the horizon, the haze
+        // towards the sun, and the sun through the air. Valid when `sky` is true.
+        bool sky = false;
+        Color zenith{ 0, 0, 0, 255 }, horizon{ 0, 0, 0, 255 }, haze{ 0, 0, 0, 255 }, sunColor{ 255, 255, 255, 255 };
+    } frame;
+};
+
 // ------------------------------------------------------------------ scenes
 struct Scene {
     Camera camera;
@@ -1472,6 +1534,7 @@ struct Scene {
     Lightning lightning;            // bolts, the flash they make, and the clouds lit from inside (lightning.enabled)
     Volumetric volumetric;          // sun shafts in the fog (volumetric.quality, Off by default)
     AerialPerspective aerial;       // distant land fades blue (aerial.enabled, off by default)
+    Atmosphere atmosphere;          // the planet's air, sky and stars (atmosphere.enabled; needs planet::World)
     // With weather enabled the haze sets the fog: exponential, density from the haze, taking the
     // sky's colour (fogMode, fogDensity and fogFromSky are replaced; fogHeight and fogFalloff stay).
     // true keeps the scene's own fog.

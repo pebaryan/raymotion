@@ -341,6 +341,8 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   WGS84 ellipsoid), the camera is subtracted in double each frame and the GPU gets small floats (anchors put any object
   at a place with its local east-up-north axes), depth is logarithmic, and the sun's shadow map follows the camera.
   `Scene3D.planetCamera/planetPlace/planetDepth` and `examples/scripts/planet_scale.as` (a fall from orbit to a street).
+  With `Scene3D.planetAtmosphere` the same scene gets a single-scattering sky, night lights, stars, sun and
+  far clouds (`examples/scripts/planet_orbit.as`, `docs/planet.md` S2).
 * Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show

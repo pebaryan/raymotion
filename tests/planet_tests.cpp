@@ -175,8 +175,8 @@ struct Stage {
     std::shared_ptr<g3d::Scene> scene = std::make_shared<g3d::Scene>();
     std::shared_ptr<pl::World> world = pl::World::create();
     Stage(Color background) {
-        comp.w = W; comp.h = H; comp.fps = 30; comp.duration = 60; comp.background = background;
-        addRoot(comp.roots, 0, 60)->fn = g3d::draw(scene);
+        comp.w = W; comp.h = H; comp.fps = 30; comp.duration = 200; comp.background = background;
+        addRoot(comp.roots, 0, 200)->fn = g3d::draw(scene);
     }
     Image at(int t, int ss = 1) { return frameOf(comp, t, ss); }
 };
@@ -410,19 +410,370 @@ static void shadows() {
     CHECK(off > 0.85);
 }
 
-int main() try {
+// ==================================================================================== S2: the air
+// A planet scene with Scene::atmosphere on: the sun is a unit vector (ECEF), the sun light shines with the intensity 1.4.
+struct Air {
+    Stage s;
+    explicit Air(std::function<pl::Camera(int)> cam, std::function<pl::DVec3(int)> sun, const char* name = nullptr) : s(Color{ 0, 0, 0, 255 }) {
+        (void)name;
+        s.world->camera = std::move(cam);
+        s.world->sun = std::move(sun);
+        s.world->sunLight = 0;
+        s.scene->lights.push_back(g3d::Light::directional({ 1, 1, 1 }, WHITE, 1.4f, false));
+        s.scene->atmosphere.enabled = true;
+        s.world->attach(*s.scene);
+        s.world->addGround(*s.scene);
+    }
+    g3d::Atmosphere& atm() { return s.scene->atmosphere; }
+};
+
+// A direction in the frame at (lon, lat): `elevation` degrees above the horizon towards `heading` (clockwise from north).
+static pl::DVec3 skyDir(double lon, double lat, double heading, double elevation) {
+    const pl::Pose p = pl::pose(pl::enu({ lon, lat, 0 }), heading, elevation);
+    return p.forward;
+}
+static pl::DVec3 sunNear(double lon, double lat, double heading, double elevation) { return skyDir(lon, lat, heading, elevation); }
+
+static Color meanColour(const Image& img, int x0, int y0, int x1, int y1) {
+    double r = 0, g = 0, b = 0;
+    int n = 0;
+    for (int y = y0; y < y1; y++)
+        for (int x = x0; x < x1; x++) { const Color c = GetImageColor(img, x, y); r += c.r; g += c.g; b += c.b; n++; }
+    return { (unsigned char)std::lround(r / n), (unsigned char)std::lround(g / n), (unsigned char)std::lround(b / n), 255 };
+}
+static double lumaOf(Color c) { return 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b; }
+
+// The sphere point under pixel (x, y) of camera `cam` (fov in degrees), or false when the pixel sees space.
+static bool pixelGround(const pl::Camera& cam, int x, int y, pl::DVec3& hit) {
+    const double ty = std::tan(cam.fov * 0.5 * DEG), tx = ty * W / (double)H;
+    const double nx = ((x + 0.5) / W * 2 - 1) * tx, ny = (1 - (y + 0.5) / H * 2) * ty;
+    const pl::DVec3 dir = pl::normalize(cam.forward + pl::cross(cam.forward, cam.up) * nx + cam.up * ny);
+    const double b = pl::dot(cam.position, dir), c = pl::dot(cam.position, cam.position) - pl::radius * pl::radius, disc = b * b - c;
+    if (disc < 0) return false;
+    const double t = -b - std::sqrt(disc);
+    if (t < 0) return false;
+    hit = cam.position + dir * t;
+    return true;
+}
+
+// ---- 5. the limb from 400 km: a bright thin rim over the planet, black space above it.
+struct LimbRun { double rimBlue = 0, rimRow = 0, blackRow = 0, e1Km = 0, peak = 0, above = 0; int limbRow = 0; bool monotone = true; };
+static LimbRun limbRun(float rayleigh, float mie, const char* still) {
+    const double alt = 4.0e5, dip = std::acos(pl::radius / (pl::radius + alt)) / DEG;
+    const double look = dip - 3.0;                                   // the camera looks 3 degrees above the limb's direction
+    Air a([=](int) { return pl::Camera::at({ 10, 0, alt }, 0, -look, 0, 20); },
+          [](int) { return sunNear(10, 0, 40, 35); });
+    a.atm().rayleigh = rayleigh; a.atm().mie = mie; a.atm().farClouds = 0;
+    a.atm().stars = 0;
+    Image img = a.s.at(0);
+    if (still) save(img, still);
+    LimbRun r;
+    const double focal = (H / 2.0) / std::tan(10 * DEG);
+    r.limbRow = (int)std::lround(H / 2.0 + focal * std::tan(3 * DEG));          // the geometric limb
+    // The centre columns, from the top of the frame down to the limb (the planet below it is excluded).
+    std::vector<double> prof(r.limbRow);
+    for (int y = 0; y < r.limbRow; y++) {
+        const Color c = meanColour(img, W / 2 - 20, y, W / 2 + 20, y + 1);
+        prof[(size_t)y] = c.b;
+    }
+    r.rimBlue = prof[(size_t)r.limbRow - 3];
+    int peakRow = 0;
+    for (int y = 0; y < r.limbRow; y++) if (prof[(size_t)y] > prof[(size_t)peakRow]) peakRow = y;
+    r.peak = prof[(size_t)peakRow];
+    r.rimRow = r.limbRow - peakRow;                                              // rows above the geometric limb
+    r.above = prof[(size_t)std::max(0, r.limbRow - 45)];                          // 45 rows up: what is left of the glow
+    // The rows above the peak: where it falls to 1 / e of the peak, and to black (under 12 of 255).
+    const double perRow = (alt > 0 ? std::sqrt(2 * pl::radius * 0 + std::pow(pl::radius + alt, 2) - pl::radius * pl::radius) : 0) * (DEG * 20.0 / H);    // km per row at the limb's distance, in metres
+    r.e1Km = 0; r.blackRow = r.limbRow;
+    for (int y = peakRow; y >= 0; y--) {
+        if (r.e1Km == 0 && prof[(size_t)y] < r.peak / 2.0) r.e1Km = (peakRow - y) * perRow / 1000.0;
+        if (prof[(size_t)y] < 12) { r.blackRow = peakRow - y; break; }
+        if (y < peakRow && prof[(size_t)y] > prof[(size_t)y + 1] + 4) r.monotone = false;
+    }
+    r.blackRow = r.blackRow * perRow / 1000.0;                                   // km above the peak
+    UnloadImage(img);
+    return r;
+}
+
+static void limb() {
+    const LimbRun on = limbRun(1, 1, "orbit_limb_400km.png");
+    std::printf("[planet] limb from 400 km: rim blue %.0f at 3 rows above the limb, peak %.0f at %.0f rows up, half-peak height %.1f km, black (blue < 12) %.1f km above the peak, monotone %d, 45 rows up blue %.0f\n",
+                on.rimBlue, on.peak, on.rimRow, on.e1Km, on.blackRow, (int)on.monotone, on.above);
+    CHECK(on.peak > 110);                                                  // a bright rim
+    CHECK(on.rimRow < 12);                                                 // thin and at the limb
+    CHECK(on.e1Km > 5 && on.e1Km < 45);
+    CHECK(on.blackRow > 0 && on.blackRow < 100);                           // black well inside the 80 km of air
+    CHECK(on.above < 12);
+    CHECK(on.monotone);
+    const LimbRun off = limbRun(0, 0, "orbit_limb_400km_no_air.png");
+    std::printf("[planet] limb with no air (rayleigh 0, mie 0): peak blue %.0f\n", off.peak);
+    CHECK(off.peak < 40);
+}
+
+// ---- 6. the terminator: a red band between day and night, over land, and nothing of the kind at noon.
+struct TermRun { double rbTerm = 0, rbNoon = 0, termLuma = 0, noonLuma = 0; int nTerm = 0, nNoon = 0; };
+static TermRun terminatorRun(bool air, const char* still) {
+    const pl::Geo nadir{ 20, 15, 0 };
+    const pl::Camera cam = pl::Camera::orbit(nadir, 3.6e7, 180, 90, 22);
+    // The sun 90 degrees east of the nadir along the equator-ish: the terminator is the great circle through the nadir.
+    const pl::DVec3 sunDir = pl::normalize(pl::enu(nadir).east);
+    Air a([=](int) { return cam; }, [=](int) { return sunDir; });
+    if (!air) { a.atm().rayleigh = 0; a.atm().mie = 0; a.atm().ozone = 0; }
+    a.atm().farClouds = 0;
+    a.atm().stars = 0;
+    Image img = a.s.at(0);
+    if (still) save(img, still);
+    TermRun r;
+    double rt = 0, bt = 0, rn = 0, bn = 0, yt = 0, yn = 0;
+    for (int y = 0; y < H; y += 1)
+        for (int x = 0; x < W; x += 1) {
+            pl::DVec3 hit;
+            if (!pixelGround(cam, x, y, hit)) continue;
+            const pl::Geo g = pl::toGeo(hit);
+            const pl::air::Raster& map = pl::air::earthAlbedo();
+            const int mx = std::clamp((int)((g.lon + 180) / 360 * map.width), 0, map.width - 1), my = std::clamp((int)((90 - g.lat) / 180 * map.height), 0, map.height - 1);
+            if (map.px[((size_t)my * map.width + mx) * 4 + 3] > 40) continue;     // land only
+            const double mu = pl::dot(pl::normalize(hit), sunDir);
+            const Color c = GetImageColor(img, x, y);
+            if (mu > 0.0 && mu < 0.07) { rt += c.r; bt += c.b; yt += lumaOf(c); r.nTerm++; }
+            if (mu > 0.75) { rn += c.r; bn += c.b; yn += lumaOf(c); r.nNoon++; }
+        }
+    UnloadImage(img);
+    if (r.nTerm) { r.rbTerm = rt / std::max(bt, 1.0); r.termLuma = yt / r.nTerm; }
+    if (r.nNoon) { r.rbNoon = rn / std::max(bn, 1.0); r.noonLuma = yn / r.nNoon; }
+    return r;
+}
+
+static void terminator() {
+    const TermRun on = terminatorRun(true, "orbit_terminator_36000km.png");
+    std::printf("[planet] terminator from 36000 km: land within 9 degrees of it (%d px): R/B %.2f, luma %.0f; land near the sub-solar point (%d px): R/B %.2f, luma %.0f\n",
+                on.nTerm, on.rbTerm, on.termLuma, on.nNoon, on.rbNoon, on.noonLuma);
+    CHECK(on.nTerm > 200 && on.nNoon > 200);
+    CHECK(on.rbTerm > 1.0);                                                // red above blue at the terminator
+    CHECK(on.rbTerm >= on.rbNoon * 1.05);                                  // and redder than at noon (the day side tint is gentle now: round 3)
+    const TermRun off = terminatorRun(false, nullptr);
+    std::printf("[planet] terminator with no air: R/B near it %.2f, at noon %.2f\n", off.rbTerm, off.rbNoon);
+    CHECK(off.rbTerm < off.rbNoon * 0.95);                                 // with no air the dim side is only bluer than noon
+}
+
+// ---- 7. night lights: only on the dark side.
+struct LightRun { int dayDiff = 0, nightDiff = 0, dayPixels = 0, nightPixels = 0; };
+static LightRun lightsRun(int compare, const char* still) {
+    const pl::Geo nadir{ 12, 45, 0 };
+    const pl::Camera cam = pl::Camera::orbit(nadir, 1.2e7, 180, 90, 40);
+    const pl::DVec3 sunDir = pl::normalize(pl::enu({ nadir.lon + 100, nadir.lat - 5, 0 }).up);     // the night side is the west
+    auto make = [&](float lights) {
+        Air a([=](int) { return cam; }, [=](int) { return sunDir; });
+        a.atm().stars = 0; a.atm().nightLights = lights; a.atm().compare = compare;
+        a.atm().farClouds = 0;
+        return a.s.at(0);
+    };
+    Image withL = make(1), without = make(0);
+    if (still) save(withL, still);
+    LightRun r;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            pl::DVec3 hit;
+            if (!pixelGround(cam, x, y, hit)) continue;
+            const double mu = pl::dot(pl::normalize(hit), sunDir);
+            const Color a = GetImageColor(withL, x, y), b = GetImageColor(without, x, y);
+            const int d = std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b);
+            if (mu > 0.12) { r.dayPixels++; r.dayDiff += d > 24; }
+            if (mu < -0.2) { r.nightPixels++; r.nightDiff += d > 24; }
+        }
+    UnloadImage(withL); UnloadImage(without);
+    return r;
+}
+
+static void nightLights() {
+    const LightRun on = lightsRun(0, "night_lights_europe_12000km.png");
+    std::printf("[planet] night lights from 12000 km: pixels changed by the lights on the day side %d of %d, on the dark side %d of %d\n", on.dayDiff, on.dayPixels, on.nightDiff, on.nightPixels);
+    CHECK(on.dayPixels > 3000 && on.nightPixels > 3000);
+    CHECK(on.dayDiff == 0);
+    CHECK(on.nightDiff > 150);
+    const LightRun broken = lightsRun(1, nullptr);                         // the lights ignore the terminator
+    std::printf("[planet] night lights, terminator ignored (compare 1): day side %d of %d, dark side %d\n", broken.dayDiff, broken.dayPixels, broken.nightDiff);
+    CHECK(broken.dayDiff > 100);
+}
+
+// ---- 8. the sky from 2 m at noon is Sky::at(12), within a tolerance.
+static Color skyMean(bool atmosphere, float rayleigh, const char* still) {
+    const double lon = 16.3738, lat = 48.2082;
+    const pl::DVec3 sun = pl::normalize(skyDir(lon, lat, 0, 52.6));        // Sky::at(12): the sun to the north (-z), 52.6 degrees up
+    const pl::Camera cam = pl::Camera::at({ lon, lat, 2 }, 180, 40, 0, 60);
+    Image img;
+    if (atmosphere) {
+        Air a([=](int) { return cam; }, [=](int) { return sun; });
+        a.atm().rayleigh = rayleigh;
+        a.atm().stars = 0; a.atm().farClouds = 0;
+        img = a.s.at(0);
+    } else {
+        Stage s(Color{ 0, 0, 0, 255 });
+        s.scene->sky = g3d::Sky::at(12);
+        s.scene->camera.position = { 0, 2, 0 };
+        s.scene->camera.target = { 0, 2 + (float)std::sin(40 * DEG), (float)std::cos(40 * DEG) };
+        s.scene->camera.upVector = { 0, 1, 0 };
+        s.scene->camera.fov = 60;
+        img = s.at(0);
+    }
+    if (still) save(img, still);
+    const Color c = meanColour(img, 0, 0, W, H);
+    UnloadImage(img);
+    return c;
+}
+
+static void noonSky() {
+    const Color preset = skyMean(false, 1, "sky_preset_noon.png"), air = skyMean(true, 1, "sky_air_noon_2m.png");
+    const int worst = std::max({ std::abs(preset.r - air.r), std::abs(preset.g - air.g), std::abs(preset.b - air.b) });
+    std::printf("[planet] sky at noon from 2 m, mean over the frame: Sky::at(12) (%d, %d, %d), the air (%d, %d, %d), worst channel difference %d\n",
+                preset.r, preset.g, preset.b, air.r, air.g, air.b, worst);
+    CHECK(worst <= 32);
+    CHECK(air.b > air.r + 40);                                               // and it is a blue sky
+    const Color thin = skyMean(true, 0.25f, nullptr);
+    const int worstThin = std::max({ std::abs(preset.r - thin.r), std::abs(preset.g - thin.g), std::abs(preset.b - thin.b) });
+    std::printf("[planet] the same with a quarter of the Rayleigh scattering: (%d, %d, %d), worst difference %d\n", thin.r, thin.g, thin.b, worstThin);
+    CHECK(worstThin > 32);
+}
+
+// ---- 9. stars: none in a bright day sky, plenty at night.
+static int starPixels(double sunElevation, int compare, const char* still) {
+    const double lon = 16.3738, lat = 48.2082;
+    const pl::DVec3 sun = pl::normalize(skyDir(lon, lat, 0, sunElevation));
+    const pl::Camera cam = pl::Camera::at({ lon, lat, 2 }, 180, 50, 0, 60);
+    auto make = [&](float stars) {
+        Air a([=](int) { return cam; }, [=](int) { return sun; });
+        a.atm().stars = stars; a.atm().milkyWay = stars; a.atm().farClouds = 0; a.atm().compare = compare;
+        return a.s.at(0);
+    };
+    Image with = make(1), without = make(0);
+    if (still) save(with, still);
+    int n = 0;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            const Color a = GetImageColor(with, x, y), b = GetImageColor(without, x, y);
+            n += std::abs(a.r - b.r) + std::abs(a.g - b.g) + std::abs(a.b - b.b) > 12;
+        }
+    UnloadImage(with); UnloadImage(without);
+    return n;
+}
+
+static void stars() {
+    const int day = starPixels(52.6, 0, nullptr), dusk = starPixels(-6, 0, nullptr), night = starPixels(-40, 0, "sky_stars_night_2m.png");
+    std::printf("[planet] stars from 2 m, pixels changed by the star field: sun 52 deg up %d, sun 6 deg below %d, sun 40 deg below %d\n", day, dusk, night);
+    CHECK(day == 0);
+    CHECK(night > 150);
+    const int broken = starPixels(52.6, 3, nullptr);
+    std::printf("[planet] stars with no fade by the sky's brightness (compare 3), sun 52 deg up: %d\n", broken);
+    CHECK(broken > 100);
+}
+
+// ---- 10. no pop: a slow descent from 400 km to 2 m, the horizon kept in the same place; the mean luminance may not jump.
+struct DescentRun { double worst = 0, median = 0; int worstAt = 0; };
+static DescentRun descentRun(float fadeFrom, float fadeTo, int compare, const char* stillDir) {
+    const int frames = 70;
+    auto alt = [=](int t) { return 4.0e5 * std::pow(2.0 / 4.0e5, t / (double)(frames - 1)); };
+    auto cam = [=](int t) {
+        const double a = alt(t), dip = std::acos(pl::radius / (pl::radius + a)) / DEG;
+        return pl::Camera::at({ 16.3738, 48.2082, a }, 0, 8 - dip, 0, 50);
+    };
+    Air a(cam, [](int) { return sunNear(16.3738, 48.2082, 120, 28); });
+    a.atm().stars = 0;
+    a.atm().farCloudsFrom = fadeFrom; a.atm().farCloudsTo = fadeTo; a.atm().cloudCover = 0.55f; a.atm().compare = compare;
+    g3d::Clouds& c = a.s.scene->clouds;
+    c.enabled = true; c.cover = 0.55f; c.quality = g3d::Clouds::Quality::Preview; c.base = 1500; c.top = 3200; c.shadows = false;
+    std::vector<double> y;
+    for (int t = 0; t < frames; t++) {
+        Image img = a.s.at(t);
+        if (stillDir && (t % 14 == 0 || (t >= 29 && t <= 31))) save(img, (std::string(stillDir) + std::to_string(t) + ".png").c_str());
+        y.push_back(lumaOf(meanColour(img, 0, 0, W, H)));
+        UnloadImage(img);
+    }
+    DescentRun r;
+    std::vector<double> d;
+    for (size_t t = 1; t + 1 < y.size(); t++) {
+        // Flying into the cloud layer (1.5 to 3.2 km, a deck of real cloud) is a change of the scene, not a pop: skipped.
+        if (alt((int)t + 1) > 1200 && alt((int)t - 1) < 4200) continue;
+        // The second difference: a smooth change of brightness has none to speak of, a pop is a spike in it.
+        d.push_back(std::fabs(y[t + 1] - 2 * y[t] + y[t - 1]));
+        if (d.back() > r.worst) { r.worst = d.back(); r.worstAt = (int)t; }
+    }
+    std::sort(d.begin(), d.end());
+    r.median = d[d.size() / 2];
+    return r;
+}
+
+static void descent() {
+    const DescentRun on = descentRun(150000, 60000, 0, "descent_");
+    std::printf("[planet] descent 400 km to 2 m (70 frames, clouds fading in 150 to 60 km): worst luminance second difference %.2f at frame %d, median %.2f\n", on.worst, on.worstAt, on.median);
+    CHECK(on.worst < 6.0);
+    const DescentRun off = descentRun(100000, 100000, 0, nullptr);
+    std::printf("[planet] the same with no cross-fade (both at 100 km): worst second difference %.2f at frame %d\n", off.worst, off.worstAt);
+    CHECK(off.worst > on.worst * 1.5 && off.worst > 5.0);
+}
+
+// ---- 11. clouds with the log depth: a box in front of an overcast sky hides the cloud, a box above the cloud is hidden by it.
+struct CloudRun { Color front, behind, sky; };
+static CloudRun cloudDepthRun(int compare, const char* still) {
+    const double lon = 16.3738, lat = 48.2082;
+    const pl::Camera cam = pl::Camera::at({ lon, lat, 2 }, 0, 40, 0, 50);
+    Air a([=](int) { return cam; }, [=](int) { return pl::normalize(skyDir(lon, lat, 200, 50)); });
+    a.atm().stars = 0; a.atm().compare = compare;
+    g3d::Clouds& c = a.s.scene->clouds;
+    c.enabled = true; c.cover = 1.0f; c.type = g3d::CloudType::Deck; c.base = 1500; c.top = 2600; c.quality = g3d::Clouds::Quality::Film; c.shadows = false; c.density = 2.0f;
+    // Two boxes 40 degrees up, 8 degrees either side of the view: a red one 600 m away (under the cloud base) and a green
+    // one 6000 m away (above the cloud top, so the cloud is in front of it).
+    const pl::Frame f = pl::enu({ lon, lat, 0 });
+    auto at = [&](double heading, double metres) { return pl::toEcef({ lon, lat, 2 }) + pl::pose(f, heading, 40).forward * metres; };
+    const pl::DVec3 nearAt = at(-8, 600), farAt = at(8, 6000);
+    g3d::Object3D* near = a.s.world->place(*a.s.scene, pl::Placement{ pl::toGeo(nearAt) });
+    near->add(g3d::Geometry::box(60, 60, 60), unlit(Color{ 255, 0, 0, 255 }));
+    g3d::Object3D* far = a.s.world->place(*a.s.scene, pl::Placement{ pl::toGeo(farAt) });
+    far->add(g3d::Geometry::box(700, 700, 700), unlit(Color{ 0, 255, 0, 255 }));
+    Image img = a.s.at(0);
+    if (still) save(img, still);
+    const pl::View v = a.s.world->view(0);
+    Vector2 pn{}, pf{};
+    g3d::project(a.s.scene->camera, v.point(nearAt), { 0, 0, (float)W, (float)H }, pn);
+    g3d::project(a.s.scene->camera, v.point(farAt), { 0, 0, (float)W, (float)H }, pf);
+    CloudRun r;
+    r.front = meanColour(img, (int)pn.x - 3, (int)pn.y - 3, (int)pn.x + 3, (int)pn.y + 3);
+    r.behind = meanColour(img, (int)pf.x - 3, (int)pf.y - 3, (int)pf.x + 3, (int)pf.y + 3);
+    r.sky = meanColour(img, W / 2 - 3, H / 2 - 3, W / 2 + 3, H / 2 + 3);
+    std::printf("[planet]   (boxes at pixel (%.0f, %.0f) and (%.0f, %.0f))\n", pn.x, pn.y, pf.x, pf.y);
+    UnloadImage(img);
+    return r;
+}
+
+static void cloudDepth() {
+    const CloudRun on = cloudDepthRun(0, "clouds_log_depth_boxes.png");
+    std::printf("[planet] clouds with log depth: the box 600 m away (under the cloud base at 1500 m) shows (%d, %d, %d) and the box 6 km away (above the cloud top) (%d, %d, %d); cloud alone (%d, %d, %d)\n",
+                on.front.r, on.front.g, on.front.b, on.behind.r, on.behind.g, on.behind.b, on.sky.r, on.sky.g, on.sky.b);
+    CHECK(on.front.r > 235 && on.front.g < 20 && on.front.b < 35);              // in front of the cloud: pure red, the cloud does not cover it
+    CHECK(on.behind.g < 200);                                                   // behind the cloud: not the box's pure green
+    CHECK(std::abs(on.behind.g - on.sky.g) < 40 && std::abs(on.behind.b - on.sky.b) < 40);   // the cloud alone
+    const CloudRun off = cloudDepthRun(4, "clouds_ordinary_depth_decode.png");
+    std::printf("[planet] the same with the depth read as an ordinary one (compare 4): near box (%d, %d, %d), far box (%d, %d, %d)\n",
+                off.front.r, off.front.g, off.front.b, off.behind.r, off.behind.g, off.behind.b);
+    CHECK(!(off.front.r > 235 && off.front.g < 20 && off.front.b < 20) || off.behind.g > 200);
+}
+
+int main(int argc, char** argv) try {
     SetTraceLogLevel(LOG_WARNING);
-    geodesy();
-    frames();
-    relative();
+    const bool only = argc > 1;                                   // a name picks one S2 check (for work in progress)
+    const auto want = [&](const char* n) { return !only || std::string(argv[1]) == n; };
+    if (!only) { geodesy(); frames(); relative(); }
     if (failures) { std::printf("[planet] %d CPU check(s) failed\n", failures); return 1; }
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(W, H, "planet");
     if (!IsWindowReady()) { std::printf("[planet] no window: the rendered checks are skipped\n"); return 77; }
-    jitter();
-    depth();
-    earth();
-    shadows();
+    if (!only) { jitter(); depth(); earth(); shadows(); }
+    if (want("limb")) limb();
+    if (want("terminator")) terminator();
+    if (want("lights")) nightLights();
+    if (want("sky")) noonSky();
+    if (want("stars")) stars();
+    if (want("descent")) descent();
+    if (want("clouds")) cloudDepth();
     CloseWindow();
     std::printf("[planet] %s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

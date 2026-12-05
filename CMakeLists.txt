@@ -76,6 +76,7 @@ add_library(rmtn_engine STATIC
   src/engine/spritestack.cpp
   src/engine/paper.cpp
   src/engine/planet.cpp
+  src/engine/atmosphere.cpp
   src/engine/paper_look.cpp
   src/engine/popup.cpp
   src/engine/popup_book.cpp
