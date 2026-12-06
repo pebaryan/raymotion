@@ -4912,6 +4912,16 @@ const float airW = air ? 1.f - std::clamp((f.sun.y - 0.3f) / 0.25f, 0.f, 1.f) : 
     f.horizon = hor;
     f.ambTop = Vector3Add(Vector3Scale(Vector3Add(Vector3Scale(zen, 0.5f), Vector3Scale(hor, 0.5f)), 0.85f), { 0.08f, 0.08f, 0.08f });
     f.ambBot = Vector3Scale(Vector3Add(Vector3Scale(gr, 0.3f), Vector3Scale(hor, 0.7f)), 0.7f);
+    // Planet mode, low sun: the horizon is orange all round it, so undersides lit by it alone come out a muddy brown. A cloud's
+    // shade is lit by the whole sky: the blue-violet zenith and a horizon with some of its colour taken out leave a grey-blue
+    // underside, and the sun's own (warm) light is what colours the edges.
+    if (airW > 0) {
+        const float lum = hor.x * 0.3f + hor.y * 0.59f + hor.z * 0.11f;
+        const Vector3 grey = Vector3Lerp(hor, { lum, lum, lum }, 0.7f * airW);
+        const Vector3 under = Vector3Lerp(grey, zen, 0.85f * airW);
+        f.ambBot = Vector3Scale(Vector3Add(Vector3Scale(gr, 0.3f), Vector3Scale(under, 0.7f)), 0.7f);
+        f.ambTop = Vector3Add(Vector3Scale(Vector3Add(Vector3Scale(zen, 0.6f), Vector3Scale(grey, 0.4f)), 0.85f), { 0.08f, 0.08f, 0.08f });
+    }
     return f;
 }
 

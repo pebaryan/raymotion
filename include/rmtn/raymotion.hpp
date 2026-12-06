@@ -57,5 +57,6 @@
 #include "planet.hpp"
 #include "planet_tiles.hpp"
 #include "planet_labels.hpp"
+#include "planet_flight.hpp"
 #include "geo3d.hpp"
 #include "calendar.hpp"

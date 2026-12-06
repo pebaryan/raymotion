@@ -350,7 +350,7 @@ Raster cloudCover(int width, unsigned seed) {
             const double big = fbm(d.x * 3.0 + wx * 1.6, d.y * 3.0 + wy * 1.6, d.z * 4.5 + wz * 1.6 + s, 5, 401 + seed);
             const double fine = fbm(d.x * 10 + wx * 3, d.y * 10 + wy * 3, d.z * 30 + wz * 3, 5, 503 + seed);
             const double belts = 0.55 * std::exp(-sq(lat / 11)) + 0.45 * std::exp(-sq((alat - 55) / 13)) - 0.3 * std::exp(-sq((alat - 26) / 9));
-            const float v = (float)(big * 0.58 + fine * 0.42 + 0.3 * belts);
+            const float v = (float)(big * 0.58 + fine * 0.42 + 0.18 * belts);
             value[(size_t)y * w + x] = v;
             lo = std::min(lo, v); hi = std::max(hi, v);
         }

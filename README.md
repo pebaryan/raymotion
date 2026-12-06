@@ -355,6 +355,9 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   S6 (labels): `Scene3D.planetLabels` names countries, cities, seas, districts, rivers and streets over the picture, in the
   data's own language where it has one: collision by priority, fades by scale, nothing drawn behind the limb or a building, street names
   that follow the road, and every opacity a function of the camera alone (`examples/scripts/planet_labels.as`, `docs/planet.md` S6).
+  S7 (the flight): `Scene3D.planetSpaceToStreet("Vienna", u)` is one camera move from orbit over Europe to a street, on a van Wijk and
+  Nuij path (the same picture speed from 16 000 km to 2 m), kept above the real terrain and the buildings, with bank, shake in the cloud, speed
+  lines and a synthesised wind track (`examples/scripts/planet_descent.as`, `docs/planet.md` S7).
 * Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show

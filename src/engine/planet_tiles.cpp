@@ -722,7 +722,11 @@ void visit(Ctx& x, const TileId& id, double parentDistance, double parentErr, do
     double err = id.level == 0 ? n.err : std::min(n.err, 0.95 * parentErr);
     if (x.o.raster) err = std::max(err, tileSizeMetres(id.level) / 256.0);       // imagery: a tile's 256 texels set the sharpest the picture can be, so split until a texel is about a pixel
     const double d = std::max({ dist - n.radius, parentDistance, 1e-3 });
-    const double split = err * x.K / x.tau;                      // the distance inside which the tile is replaced by its children
+    // The colours (rock, snow, forest) are cut by contours of the height across a tile's triangles, so a range seen from far has the
+    // coarse grid for an outline; the shading error is a few times the geometric one, hence the factor (S7: 4 = 0.75 px for the default 3).
+    // Only from above 25 to 160 km (a ramp in the logarithm of the height, so a descent changes it a little each frame): lower down the tiles are many and near, and the cost of the finer split is large.
+    const double hAlt = std::clamp((std::log(std::max(x.camR - radius, 1.0)) - std::log(25000.0)) / std::log(160000.0 / 25000.0), 0.0, 1.0), kShadeFinesse = 1.0 + 3.0 * hAlt * hAlt * (3 - 2 * hAlt);
+    const double split = err * x.K * kShadeFinesse / x.tau;      // the distance inside which the tile is replaced by its children
     if (id.level < x.o.maxLevel && split > d && x.out->size() < 6000) {
         for (int c = 0; c < 4; c++) visit(x, { id.face, id.level + 1, id.x * 2 + (c & 1), id.y * 2 + (c >> 1) }, d, err, split);
         return;

@@ -1381,11 +1381,19 @@ public:
         const double dens = sub::density(data_, zoom_, gx, gy, reach_);
         const double a = smooth01(0.0, 0.3, dens);
         if (a <= 0.01) return false;
-        const int cx = (int)std::floor(gx / sub::kCell), cy = (int)std::floor(gy / sub::kCell);
-        if (!sub::blockOn(data_, zoom_, reach_, cx, cy)) return false;
+        // The edge of the ground is the 0.5 contour of the blocks' on/off values interpolated between block centres, seen through a
+        // warp of a few tens of metres: rounded and irregular, not the staircase of 80 m cells (the houses stay on their lots).
+        const double wx = gx + (sub::vnoise(gx / 1100.0, gy / 1100.0, 31) - 0.5) * sub::kCell * 1.4, wy = gy + (sub::vnoise(gx / 1100.0 + 17.3, gy / 1100.0 + 5.1, 32) - 0.5) * sub::kCell * 1.4;
+        const double fx = wx / sub::kCell - 0.5, fy = wy / sub::kCell - 0.5;
+        const int ix = (int)std::floor(fx), iy = (int)std::floor(fy);
+        const double tx = fx - ix, ty = fy - iy;
+        auto on = [&](int i, int j) { return sub::blockOn(data_, zoom_, reach_, i, j) ? 1.0 : 0.0; };
+        const double cover = (on(ix, iy) * (1 - tx) + on(ix + 1, iy) * tx) * (1 - ty) + (on(ix, iy + 1) * (1 - tx) + on(ix + 1, iy + 1) * tx) * ty;
+        const double edge = smooth01(0.3, 0.7, cover);
+        if (edge <= 0.01) return false;
         const unsigned rgb = suburbRgb(gx, gy);
         c.r = (unsigned char)((rgb >> 16) & 255); c.g = (unsigned char)((rgb >> 8) & 255); c.b = (unsigned char)(rgb & 255);
-        c.a = (unsigned char)std::lround(255 * std::pow(a, 0.8));
+        c.a = (unsigned char)std::lround(255 * std::pow(a, 0.8) * edge);
         return true;
     }
     std::string key() const override { return key_; }
@@ -1435,6 +1443,65 @@ tiles::RasterPtr groundPaint(const Options& options, double feather) {
     std::snprintf(tag, sizeof tag, "|f%g", feather);
     const auto wf = fields().find(options.archive);
     return std::make_shared<FeatheredPaint>(inner, dataBounds(*a, zoomFor(*a, options.zoom)), feather, wf == fields().end() ? nullptr : wf->second, options.suburbs && feather > 0, zoomFor(*a, options.zoom), options.suburbReach, "feather:" + inner->key() + tag + "|bank|sub" + std::to_string(options.suburbs && feather > 0) + "r" + std::to_string((int)options.suburbReach));
+}
+
+// ---------------------------------------------------------------- roofs for a flight to clear
+namespace {
+bool insideFootprint(const BuildingInfo& b, double x, double z) {
+    bool in = false;
+    const size_t n = b.corner.size() / 3;
+    for (size_t i = 0, j = n ? n - 1 : 0; i < n; j = i++) {
+        const double xi = b.corner[i * 3], zi = b.corner[i * 3 + 1], xj = b.corner[j * 3], zj = b.corner[j * 3 + 1];
+        if ((zi > z) != (zj > z) && x < (xj - xi) * (z - zi) / (zj - zi) + xi) in = !in;
+    }
+    return in;
+}
+} // namespace
+
+std::function<double(double, double)> obstacleField(const Options& options, std::shared_ptr<const tiles::Terrain> terrain) {
+    struct State {
+        Options options;
+        std::shared_ptr<const geo::vt::Archive> archive;
+        std::shared_ptr<const tiles::Terrain> terrain;
+        int zoom = 15, x0 = 0, y0 = 0, x1 = -1, y1 = -1;
+        geo::Bounds data;
+        std::string key;
+        std::string prefix;                      // the cache key of this field: models are pure, so every field with the same inputs shares them
+    };
+    auto st = std::make_shared<State>();
+    st->options = options;
+    st->archive = geo::vt::openArchive(options.archive);
+    st->terrain = terrain;
+    st->zoom = zoomFor(*st->archive, options.zoom);
+    st->data = dataBounds(*st->archive, st->zoom);
+    char tag[160];
+    std::snprintf(tag, sizeof tag, "|z%d|e%g|s%d|r%g|f%g|", st->zoom, options.edge, options.suburbs, options.suburbReach, options.floorHeight);
+    st->prefix = options.archive + tag + (terrain ? terrain->key() : std::string("flat")) + "/";
+    double px, py;
+    geo::vt::lonLatToTile({ st->data.west + 1e-9, st->data.north - 1e-9 }, st->zoom, st->x0, st->y0, px, py);
+    geo::vt::lonLatToTile({ st->data.east - 1e-9, st->data.south + 1e-9 }, st->zoom, st->x1, st->y1, px, py);
+    return [st](double lon, double lat) -> double {
+        int tx, ty;
+        double px, py;
+        geo::vt::lonLatToTile({ lon, lat }, st->zoom, tx, ty, px, py);
+        const bool inData = tx >= st->x0 && tx <= st->x1 && ty >= st->y0 && ty <= st->y1;
+        if (!inData && !(st->options.suburbs && st->options.edge > 0)) return -1e30;
+        const std::string key = st->prefix + std::to_string(tx) + "/" + std::to_string(ty);
+        static std::map<std::string, std::shared_ptr<const TileModel>> models;
+        auto it = models.find(key);
+        if (it == models.end()) {
+            std::shared_ptr<const TileModel> m = inData ? buildTile(*st->archive, st->zoom, tx, ty, st->options, st->terrain.get())
+                                                        : buildSuburbTile(st->data, st->zoom, tx, ty, st->options, st->terrain.get());
+            it = models.emplace(key, m).first;
+        }
+        const TileModel* m = it->second.get();
+        if (!m) return -1e30;
+        const double e = (lon - m->lon) * DEG * radius * std::cos(m->lat * DEG), n = (lat - m->lat) * DEG * radius;
+        double top = -1e30;
+        for (const BuildingInfo& b : m->buildings)
+            if (insideFootprint(b, e, -n)) top = std::max(top, b.base + b.top);
+        return top;
+    };
 }
 
 } } } // rmtn::planet::street

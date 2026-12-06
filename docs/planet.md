@@ -367,7 +367,7 @@ image anyway, so its numbers are small but not zero.
 - The ground is a sphere and one polar mesh unless the scene calls `planetTiles` (S3, above).
   The limits of the tiles are under "S3 limits" below.
 - The atmosphere is single scattering, fitted to the noon preset (see the S2 limits). Sunset volumetric clouds
-  are a muddy orange-brown rather than pink-lit undersides; to revisit with the flight look (S7).
+  now have grey-blue undersides and warm edges (S7); the air is still single scattering.
 - Log depth: the atmosphere and clouds decode it (S2); depth of field, ink, fog, water refraction and particles
   still assume ordinary depth.
 - Double precision stops at the scene boundary: lights, `Water`, `Clouds` and fields are float and live in the
@@ -386,8 +386,8 @@ image anyway, so its numbers are small but not zero.
   Use a DEM for real mountains. Heights in a range region run from about 0.3 to 4 km, 0 to 0.5 km on plains.
 - A DEM's own edge is a cliff down to the procedural ground unless the DEM tapers to the same height.
 - Sea is flat (`clampSea`): negative heights are 0.
-- From high up (about 80 km) the outline where a range meets the plain follows the coarse tile grid, so the
-  mountain patches have polygonal edges (soft, not dark rims); to revisit with the flight (S7).
+- (Fixed in S7: tiles split four times earlier.) From high up (about 80 km) the outline where a range meets the plain followed the coarse tile grid, so the
+  mountain patches had polygonal edges.
 - The cost figures above were measured before the round 4 terrain shaping; the round 4 run measured 5.3 ms a frame
   at orbit, 69 tiles at 10 km and 297 tiles and 10.3 ms a frame at 2 m.
 - Tile builds are on the render thread: a fast camera move over new ground pays 1 to 2 ms per new tile in that frame,
@@ -784,3 +784,97 @@ The wall in the building test is a synthetic depth picture (the layout's depth i
 - Street label geometry changes slightly when the tile zoom changes (the line is simplified differently).
 - The depth read-back costs a pipeline stall each frame; `occlusion=false` is not exposed to scripts (it only removes the horizon and depth tests).
 - Letters are drawn one by one, so no kerning pairs; the halo is uniform (not a distance field).
+
+## S7: the flight (`planet::Flight`, `planet::spaceToStreet`)
+
+One camera move from orbit to a street, a pure function of `u` in [0, 1] (the film's own time). Nothing carries from frame to frame: any frame can be
+rendered alone, and the path is the same on every run. Header: `include/rmtn/planet_flight.hpp`; code: `src/engine/planet_flight.cpp`; tests:
+`tests/flight_tests.cpp` (about 2 s, no window).
+
+### Path model
+
+A waypoint is a point on the ground that the camera looks at (`lon`, `lat`), a `distance` back along the view direction, and a view `heading` and `pitch`
+(orbit-style, so the target stays in the picture). A leg between two waypoints is a van Wijk and Nuij curve (2003) in the plane through the two targets,
+with the distance as the "width" `w` of the view: with `rho` (default sqrt 2) it has the closed form `u(s) = (w0 / rho^2)(cosh r0 tanh(rho s + r0) - sinh r0)`,
+`w(s) = w0 cosh r0 / cosh(rho s + r0)`, `r_i = -asinh(b_i)`, and has constant speed in the metric `(rho^2 du / w)^2 + (d ln w)^2 = rho^2` (checked to
+1.8e-10). The picture therefore moves at the same speed whether the camera is 16 000 km or 2 m from the ground: zooming is equal steps in the logarithm
+of the distance, panning is scaled by it, and a long pan first rises, then falls. A pure zoom (the same target) is `w0 exp(+-rho s)`. A leg that only
+turns (same target) has length `max(S, rho * angle / fov)`, so it still takes time.
+
+- The keyframe list is the journey: orbit, region, city, block, street. The legs get their time from their path lengths (the whole film is `seconds`),
+  with an ease over `ease` of the film at each end. A join is smoothed by a 33-tap Hann average of the path over `smoothing` of the film, shrinking to
+  nothing at the ends, so the corners of the key list leave no kink in speed or bank.
+- Orientation is a quaternion in the target's east-north-up frame, slerped between waypoints by the shortest way (so 350 to 10 degrees turns 20, not 340,
+  and a look straight down has no gimbal flip), then the camera sits `distance` back along it.
+- `Flight::at(u)` is about 0.014 ms.
+
+### Clearance
+
+Below 100 km the camera is lifted so that it is never below `ground + max(minClearance, clearanceFraction * agl)` (defaults 1.2 m and 5 per cent of the
+height above ground: the clearance shrinks to a person's height at street level). The ground is the envelope of terrain samples on a ring round the camera
+(radius `0.6 agl`, at most 250 m) as a log-sum-exp, and the two are joined by a smooth maximum that is never below either, so the lift is smooth and the
+camera does not skim a ridge it is about to cross. Below 2 500 m the street layer's building footprints are asked too (`street::obstacleField`: a roof
+counts as ground); at street level the camera is 1.8 m up.
+
+### Feel (all pure in `t` or `u`)
+
+- Bank: `-maxBank tanh(gain a_lat / a_ref)` with `a_ref = sqrt(g^2 + (0.5 v^2 / D)^2)`, from the lateral acceleration of the smoothed path; zero above 120 km,
+  full below 20 km, 12 degrees at most. Positive is right side down.
+- Shake in cloud: deterministic value noise on yaw, pitch and roll scaled by `cloudDensity` (a smooth bump over the 1 500 to 3 200 m layer times the cover),
+  at most 0.28 degrees at amount 1.
+- Speed lines: radial streaks drawn on `Scene::overlay`, hashed by `frame / 2`, strongest on the fast descent (no true motion blur: it needs the previous frame).
+- Wind: level is `air density * tanh(speed / 250)`; `planet::writeWind` (`assets::spaceToStreetWind`, `assets::flightWind`) synthesises filtered noise from it
+  with the `synth.hpp` writer. 0 in orbit, loudest at about 260 m and 190 m/s, nearly silent at the street.
+- The sky going from black to blue is the atmosphere's own (S2); it reads in the stills of the example.
+
+### Chase
+
+`planet::chase(track, u, terrain, options)` flies a track (`lon`, `lat` pairs) at `agl` metres above the ground (the ground is a log-sum-exp over 400 m behind to
+1 200 m ahead, so the aircraft rises before a ridge), pitch clamped to 30 degrees, roll from the turn rate, the camera `behind` and `above` the aircraft or in
+its cockpit and lifted above the ground. `Scene3D.planetChase` moves an `Object3D` to the aircraft.
+
+### The prefab and script keys
+
+`Scene3D.planetSpaceToStreet(place, u, seconds, lon, lat, heading, sunElevation, sunAzimuth, cloudCover, labels, shake, speedLines)` stages everything for one
+frame (the scene is rebuilt every frame, so it does) and sets the camera. The place is found in Natural Earth 1:50m (`Wien` is accepted for Vienna) or taken from
+`lon`, `lat`; the bundled Vienna DEM, vector tiles and labels are used when the place is inside them, and the suburb and procedural terrain elsewhere. Also
+`planetFlight(keys, u, ...)`, `planetFlyTo(...)`, `planetChase(...)`, and `assets::flightWind`, `assets::spaceToStreetWind`. See `docs/scripting.md`.
+The far cloud seed is chosen (`planet::clearCloudSeed`) among 24 so that the sky within a few hundred km of the place is clear, because "cover" is a share of the globe
+and some places are under cloud in any seed.
+
+### Look debts closed in S7
+
+Before and after stills are in `out/s7/` (1280 x 720, the same camera).
+
+- Region under solid cloud from 700 km: the storm-track weight of the cover map is lower (0.30 to 0.18), and the
+  prefab picks a clear seed. `6a_before.png`, `6a_after.png`.
+- Sunset volumetric clouds: undersides take the sky's zenith and a desaturated horizon, light that has scattered more than once loses the sun's colour, the
+  haze on a cloud is the cool sky between, and only the single-scatter edges are warm. Gated by sun height so noon is unchanged. `6b_before.png`, `6b_after.png`.
+- Polygonal range outline from 80 km: tiles split up to four times earlier above 25 to 160 km (ramped in the log of the height; the colours are cut by height contours across the triangles, so the shading error is
+  larger than the geometric one). Costs more tiles from far only. `6c_before.png`, `6c_after.png`.
+- Stepped suburb boundary from 3 km: the ground's edge is the 0.5 contour of the blocks' on/off values interpolated between block centres through a
+  small noise warp. `6d_before.png`, `6d_after.png`.
+
+### Cost
+
+1080p renders of 40 frames in each part of the descent (script scene rebuilt every frame, labels and street city on, the first frame's tile builds included, RTX 5060 Ti):
+orbit (u 0.02-0.06) 0.45 s a frame; region (0.20-0.26) 0.66 s; city (0.40-0.46) 0.64 s; block (0.62-0.68) 2.0 s; street (0.94-1.00) 1.5 s.
+The whole 720-frame film at 1280 x 720 renders in a few minutes. `Flight::at` costs 0.014 ms, `clearCloudSeed` 24 small cover maps once (cached). The street city
+dominates from 3 km down; with `labels = false` the descent is cheaper. The finer far tiles (above 25 km) change `planet` tile counts only there (69 tiles at 10 km and
+297 at 2 m are unchanged).
+
+### S7 tests (`raymotion_flight_tests`)
+
+Each is proven to fail with a `debugBreak`: perceived speed within a band (break 1, linear distance: flow spread 54 x against 1.37 x); clearance at every
+frame over the procedural range, the Vienna DEM and a 90 m roof (break 3: -916 m, -24.6 m, -38.9 m); purity in `u` (break 6: all 300 frames differ); no
+orientation flip (break 2, Euler: 0.77 degrees a frame against 0.19); bank zero on straight legs and the sign of the turn (break 4: 12 degrees on a straight,
+break 5: sign agrees 0 of 707).
+
+### S7 limits
+
+- Motion blur is not done: speed lines instead. The wind is synthesised noise, not a recording.
+- Obstacle clearance only knows the street layer (Vienna in the bundled data); elsewhere only the terrain and the procedural suburb.
+- Natural Earth places have no bundled DEM or streets except Vienna: other places descend to the procedural ground.
+- The camera path is a function of `u`; changing `seconds` changes the speed, not the route.
+- The cloud seed choice is a heuristic over a coarse cover map; it clears the sky near the place, not along the whole path.
+- The data square of the Vienna sample has a visibly noisy rim from 3 km (the tile edge, not the suburb).

@@ -80,6 +80,7 @@ add_library(rmtn_engine STATIC
   src/engine/planet_street.cpp
   src/engine/planet_street_layer.cpp
   src/engine/planet_labels.cpp
+  src/engine/planet_flight.cpp
   src/engine/atmosphere.cpp
   src/engine/paper_look.cpp
   src/engine/popup.cpp
@@ -411,6 +412,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   target_link_libraries(raymotion_label_tests PRIVATE rmtn_engine)
   add_test(NAME labels COMMAND raymotion_label_tests)
   set_tests_properties(labels PROPERTIES LABELS gl SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # S7 (0.16): the flight from orbit to the street. Path maths only, no window needed.
+  add_executable(raymotion_flight_tests tests/flight_tests.cpp)
+  target_link_libraries(raymotion_flight_tests PRIVATE rmtn_engine)
+  add_test(NAME flight COMMAND raymotion_flight_tests)
+  set_tests_properties(flight PROPERTIES TIMEOUT 300)
 
   add_executable(raymotion_weather_tests tests/weather_tests.cpp)
   target_link_libraries(raymotion_weather_tests PRIVATE rmtn_engine)

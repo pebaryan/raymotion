@@ -140,6 +140,11 @@ tiles::RasterPtr groundPaint(const Options& options, double feather = 500);
 // The data's rectangle in degrees (west, south, east, north): the union of the archive's tiles at the data zoom.
 geo::Bounds dataBounds(const geo::vt::Archive& archive, int zoom);
 
+// The top of the highest building at (lon, lat) in metres above the sphere, or below -1e20 where none stands: what the layer draws there
+// (the mapped footprints in the data, the procedural houses outside it). For a flight to clear roofs (FlightOptions::obstacle). Builds
+// the tile models it needs on first use (about 0.08 s each) and keeps them in the returned function.
+std::function<double(double lon, double lat)> obstacleField(const Options& options, std::shared_ptr<const tiles::Terrain> terrain);
+
 // ---------------------------------------------------------------- the layer
 
 class Layer {
