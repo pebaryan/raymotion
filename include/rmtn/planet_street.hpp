@@ -37,7 +37,7 @@ struct Options {
     std::string archive;                       // PMTiles or MBTiles with vector tiles (Protomaps basemap v4 or OpenMapTiles)
     std::shared_ptr<const tiles::Terrain> terrain;   // the ground to stand on (null: the default Terrain). Use streetTerrain() so rivers are carved
     int zoom = 0;                              // the data zoom (0: the archive's deepest)
-    double radius = 4500;                      // metres: data tiles farther than this from the camera are not drawn
+    double radius = 6500;                      // metres: the reach. Buildings thin out by a hash over its last 40 % (Material::distFade) and are gone at it; tiles farther are not built
     double floorHeight = 3.2;                  // metres per `building:levels`
     double edge = 500;                         // metres inside the data's edge over which buildings thin out and roads narrow to nothing
     bool buildings = true, roads = true, water = true, parks = true, trees = true, lamps = true, windows = true;

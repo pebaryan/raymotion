@@ -370,13 +370,17 @@ void makeObjects(LayerState& st, g3d::Scene& sc, TileObjects& to) {
     if (opt.buildings) {
         g3d::Material wall = standard(0.9f);
         wall.dynamicMap = facadeTexture(false);
+        wall.distFadeStart = (float)(opt.radius * 0.6); wall.distFadeEnd = (float)opt.radius;      // thin out by the buildings' hash over the last 40 % of the reach, not a cut
         add(to.gpu->walls, wall);
-        add(to.gpu->roofs, standard(0.85f));
+        g3d::Material roofMat = standard(0.85f);
+        roofMat.distFadeStart = wall.distFadeStart; roofMat.distFadeEnd = wall.distFadeEnd;
+        add(to.gpu->roofs, roofMat);
         if (to.gpu->overlay) {
             g3d::Material w;
             w.unlit = true; w.castShadow = false; w.receiveShadow = false; w.weathering = false;
             w.dynamicMap = facadeTexture(true);
             w.alphaCutoff = 0.5f;
+            w.distFadeStart = wall.distFadeStart; w.distFadeEnd = wall.distFadeEnd;
             to.overlay = add(to.gpu->overlay, w);
             if (to.overlay) to.overlay->visible = false;
         }

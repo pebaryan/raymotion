@@ -79,6 +79,7 @@ add_library(rmtn_engine STATIC
   src/engine/planet_tiles.cpp
   src/engine/planet_street.cpp
   src/engine/planet_street_layer.cpp
+  src/engine/planet_labels.cpp
   src/engine/atmosphere.cpp
   src/engine/paper_look.cpp
   src/engine/popup.cpp
@@ -404,6 +405,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   target_link_libraries(raymotion_planet_tests PRIVATE rmtn_engine)
   add_test(NAME planet COMMAND raymotion_planet_tests)
   set_tests_properties(planet PROPERTIES LABELS gl SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # S6 (0.16): map labels with collision and fade. The layout checks need no window; the occlusion and picture checks skip without one.
+  add_executable(raymotion_label_tests tests/label_tests.cpp)
+  target_link_libraries(raymotion_label_tests PRIVATE rmtn_engine)
+  add_test(NAME labels COMMAND raymotion_label_tests)
+  set_tests_properties(labels PROPERTIES LABELS gl SKIP_RETURN_CODE 77 TIMEOUT 600)
 
   add_executable(raymotion_weather_tests tests/weather_tests.cpp)
   target_link_libraries(raymotion_weather_tests PRIVATE rmtn_engine)

@@ -1035,6 +1035,12 @@ uniform float logC;
 #define WRITE_LOG_DEPTH()
 #endif
 uniform float alphaCutoff;
+uniform vec2 distFade;   // x start, y end: view distance in metres over which bodies thin out by their vertex alpha as a hash (y <= 0: off)
+bool distGone(float h) {
+    if (distFade.y <= 0.0) return false;
+    float k = clamp((1.0 / gl_FragCoord.w - distFade.x) / max(distFade.y - distFade.x, 1e-3), 0.0, 1.0);
+    return h < k;
+}
 // The uv's screen derivatives, taken first thing in main: after a discard (a cut-out's
 // edge, a screen-door fade) derivatives and implicit-lod texture reads are undefined, and
 // drivers differ there (Mesa's llvmpipe shaded impostor pictures darker than NVIDIA did).
@@ -1071,7 +1077,8 @@ out vec4 finalColor;
 void main() {
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);
     if (fadedAway(fragFade)) discard;
-    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragAlpha, fragTexCoord)) discard;
+    if (distGone(fragAlpha)) discard;
+    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * (distFade.y > 0.0 ? 1.0 : fragAlpha), fragTexCoord)) discard;
     finalColor = vec4(1.0);
 }
 )";
@@ -1507,6 +1514,7 @@ void main() {
     if (fadedAway(fragFade)) discard;
     float vertTransmit = vertexTrans == 1 ? fragColor.a : 1.0;        // per-vertex share of the light that passes (paper layers)
     vec4 base = textureGrad(texture0, fragTexCoord, texDx, texDy) * colDiffuse * (vertexTrans == 1 ? vec4(fragColor.rgb, 1.0) : fragColor);
+    if (distFade.y > 0.0) { if (distGone(fragColor.a)) discard; base.a /= max(fragColor.a, 0.004); }   // the vertex alpha was a hash, not an opacity
     if (earthOn == 1) earthSurface(base);
     if (alphaCutoff > 0.0) {
         float cutA = hasNormalMap == 2 ? textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragColor.a : base.a;
@@ -1731,7 +1739,8 @@ void main() {
     WRITE_LOG_DEPTH();
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);
     if (fadedAway(fragFade)) discard;
-    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragColor.a, fragTexCoord)) discard;
+    if (distGone(fragColor.a)) discard;
+    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * (distFade.y > 0.0 ? 1.0 : fragColor.a), fragTexCoord)) discard;
     vec3 n = normalize(mat3(matView) * normalize(fragNormal));
     if (!gl_FrontFacing) n = -n;
     finalColor = vec4(octEncode(n), lineStyle / 255.0, objectId / 255.0);
@@ -2000,6 +2009,7 @@ struct Gpu {
     LineLocs N{};
     int depthSkinned = -1, depthBones = -1;
     int cutoff[3] = { -1, -1, -1 };      // alphaCutoff in the lit, depth and g-buffer programs
+    int distFade[3] = { -1, -1, -1 };    // distFade in the same three programs
     int wetMat = -1;                     // the lit program's wetMat: whether this material takes the ground's weather
     bool logDepth = false;               // the lit and g-buffer programs are the LOG_DEPTH variants (Scene::logDepth)
     int logC = -1, logCG = -1;           // their logC uniform (1 / log2(1 + far)), -1 when ordinary
@@ -2164,9 +2174,11 @@ void buildLit(bool logDepth) {
               loc("translucency"), loc("translucencyColor"), loc("hasRoughnessMap"), loc("hasNormalMap"),
               loc("normalScale"), loc("normalTile"), loc("vertexTrans") };
     gpu.cutoff[0] = loc("alphaCutoff");
+    gpu.distFade[0] = loc("distFade");
     gpu.wetMat = loc("wetMat");
     { const int occUnit = WET_OCC_SLOT; SetShaderValue(gpu.lit, loc("wetOcc"), &occUnit, SHADER_UNIFORM_INT); }
     gpu.cutoff[2] = GetShaderLocation(gpu.gbuf, "alphaCutoff");
+    gpu.distFade[2] = GetShaderLocation(gpu.gbuf, "distFade");
     gpu.W = { loc("waterOn"), loc("waterMode"), loc("waterLevel"), loc("waterEye"), loc("waterTime"), loc("waterCentre"),
               loc("waveCount"), loc("waveA"), loc("waveB"), loc("waterAbsorb"), loc("waterScatter"), loc("waterCaustics"),
               loc("waterFoam"), loc("waterOpen"), loc("waterInvAmp"), loc("waterGlint"), loc("waterBand"), loc("waterFilter"),
@@ -2220,6 +2232,7 @@ void ensureGpu() {
         !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
         throw std::runtime_error("g3d: shader compilation failed");
     gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
+    gpu.distFade[1] = GetShaderLocation(gpu.depth, "distFade");
     buildLit(false);
     {
         auto sp = [](const char* name) { return GetShaderLocation(gpu.splat, name); };
@@ -3083,6 +3096,8 @@ void setMaps(Pass pass, const g3d::Material& m, ::Material& mat) {
     const Shader& sh = pass == Pass::Lit ? gpu.lit : pass == Pass::Depth ? gpu.depth : gpu.gbuf;
     const float cut = std::max(m.alphaCutoff, 0.f);
     SetShaderValue(sh, gpu.cutoff[p], &cut, SHADER_UNIFORM_FLOAT);
+    const float df[2] = { m.distFadeStart, m.distFadeEnd };
+    SetShaderValue(sh, gpu.distFade[p], df, SHADER_UNIFORM_VEC2);
     const bool lit = pass == Pass::Lit;
     mat.maps[MATERIAL_MAP_METALNESS].texture = lit && !m.roughnessMap.empty() ? texture(m.roughnessMap) : whiteTexture();
     mat.maps[MATERIAL_MAP_NORMAL].texture = lit ? normalMapOf(m) : whiteTexture();
@@ -3192,6 +3207,8 @@ void drawField(const Item& it, Pass pass) {
     if (sh.locs[SHADER_LOC_COLOR_DIFFUSE] >= 0) rlSetUniform(sh.locs[SHADER_LOC_COLOR_DIFFUSE], diffuse, SHADER_UNIFORM_VEC4, 1);
     const float cut = std::max(o.material.alphaCutoff, 0.f);
     rlSetUniform(gpu.cutoff[p], &cut, SHADER_UNIFORM_FLOAT, 1);
+    const float df[2] = { o.material.distFadeStart, o.material.distFadeEnd };
+    rlSetUniform(gpu.distFade[p], df, SHADER_UNIFORM_VEC2, 1);
     const bool lit = pass == Pass::Lit;
     const unsigned int units[3] = {
         mapOf(o.material).id,
@@ -5599,6 +5616,25 @@ void releaseEarthUnits() {
     gpu.atmo.earthActive = false;
 }
 
+// Reads the opaque depth of the viewport (vx, vyGL, vw, vh) from `scene` into `out`, row 0 at the top (Scene::depthPicture).
+void readDepthPicture(DepthPicture& out, const DepthTarget& scene, const Camera& cam, int vx, int vyGL, int vw, int vh) {
+    using ReadPixels = void (*)(int, int, int, int, unsigned int, unsigned int, void*);
+    static const ReadPixels readPixels = (ReadPixels)rlGetProcAddress("glReadPixels");
+    out.valid = false;
+    if (!readPixels || vw <= 0 || vh <= 0) return;
+    rlEnableFramebuffer(scene.fbo);
+    std::vector<float> bottomUp((size_t)vw * (size_t)vh);
+    readPixels(vx, vyGL, vw, vh, 0x1902 /* GL_DEPTH_COMPONENT */, 0x1406 /* GL_FLOAT */, bottomUp.data());
+    out.depth.resize(bottomUp.size());
+    for (int y = 0; y < vh; y++) std::memcpy(&out.depth[(size_t)y * (size_t)vw], &bottomUp[(size_t)(vh - 1 - y) * (size_t)vw], sizeof(float) * (size_t)vw);
+    out.width = vw;
+    out.height = vh;
+    out.farPlane = cam.farPlane;
+    out.nearPlane = cam.nearPlane;
+    out.logarithmic = gpu.logDepth;
+    out.valid = true;
+}
+
 // The pass: over the finished opaque scene in `scene` (colour and depth) inside the viewport (vx, vyGL, vw, vh).
 void drawAtmosphere(const Scene& s, const Camera& cam, const DepthTarget& scene, int fbW, int fbH, int vx, int vyGL, int vw, int vh) {
     AtmoGpu& g = gpu.atmo;
@@ -6350,7 +6386,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         if (off > std::atan(std::sqrt(tx * tx + ty * ty)) * RAD2DEG + 56.f) bow.strength = 0;     // the bow's whole ring lies behind the view
     }
     const bool volOn = volumetricActive(s, cam), aerialOn = aerialActive(s, cam);       // light in the air: both read the opaque depth
-    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
+    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn || s.depthPicture.want) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
         dofTarget = &sceneTarget(fbW, fbH);
         rlEnableFramebuffer(dofTarget->fbo);
         rlViewport(0, 0, fbW, fbH);
@@ -6502,6 +6538,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     rlLoadIdentity();
     rlViewport(0, 0, fbW, fbH);
     fogHold.release();
+    if (dofTarget && s.depthPicture.want) readDepthPicture(s.depthPicture, *dofTarget, cam, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && atmOn) drawAtmosphere(s, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && (volOn || aerialOn)) drawAir(s, cam, shadows, envTex, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh, volOn, aerialOn);
     if (cloudsOn) drawClouds(s, cloudNow, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
@@ -7431,6 +7468,7 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
     for (Light& l : s.lights) if (l.up) l.up(t, l);
     s.credit.shown = false;                              // the layers whose map data is on screen set it again below
     s.credit.text.clear();
+    s.depthPicture.valid = false;                        // renderBody fills it again when it is asked for
     if (s.relative) s.relative(t, s, cam);
     Cull cull;
     cull.cam = &cam;
@@ -7495,6 +7533,11 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
         const Vector2 at{ vp.x + s.credit.x * vp.width, vp.y + s.credit.y * vp.height };
         dr::text(font, c, s.credit.text.c_str(), { at.x + 1, at.y + 1 }, size, 0, { 0, 0, 0, 150 }, 1.0, 1.0);
         dr::text(font, c, s.credit.text.c_str(), at, size, 0, s.credit.color, 1.0, 1.0);
+    }
+    if (s.overlay) {                                     // 2D work over the finished picture (planet labels)
+        Rectangle vp = viewport;
+        if (vp.width <= 0 || vp.height <= 0) { const Vector2 cs = canvasSize(); vp = { 0, 0, cs.x / std::max(c.s, 1e-4f), cs.y / std::max(c.s, 1e-4f) }; }
+        s.overlay(t, s, c, vp);
     }
 }
 

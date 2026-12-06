@@ -352,6 +352,9 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   ribbons, canal water with reflections, park lawns and trees, street lamps, a soft edge where the data ends; wet streets and snow
   come from the weather; "(c) OpenStreetMap contributors" is drawn automatically) in `examples/scripts/osm_city.as`,
   `docs/planet.md` S5.
+  S6 (labels): `Scene3D.planetLabels` names countries, cities, seas, districts, rivers and streets over the picture, in the
+  data's own language where it has one: collision by priority, fades by scale, nothing drawn behind the limb or a building, street names
+  that follow the road, and every opacity a function of the camera alone (`examples/scripts/planet_labels.as`, `docs/planet.md` S6).
 * Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show

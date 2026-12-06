@@ -613,7 +613,7 @@ switches it off, and then the caller must show the credit itself (ODbL requires 
 
 ### Script keys
 
-`planetCity(archive, buildings = true, roads = true, water = true, parks = true, radius = 4500)`, `planetCityLook(night = -1, litShare = 0.45, lampLights = 6, lamps = true, floorHeight = 3.2, edge = 500, estimatedRoofs = false)`
+`planetCity(archive, buildings = true, roads = true, water = true, parks = true, radius = 6500)`, `planetCityLook(night = -1, litShare = 0.45, lampLights = 6, lamps = true, floorHeight = 3.2, edge = 500, estimatedRoofs = false)`
 (night 0..1, or negative to take it from the sun), `planetCredit(on)`. Call them before `planetTiles`; `planetTiles` then wraps the DEM (water carved, edge tapered), paints the ground from the archive if no
 `planetRaster` was given, and adds the layer. `planetHeight` uses the carved terrain. `examples/scripts/osm_city.as`.
 
@@ -646,6 +646,16 @@ The first frame of a process builds the tiles: 42 tiles in 2.8 s at 2 m (suburb 
 | `streetWater` | saturated blue pixels in the lower half of the canal reflection frame | 0 (limit 400) | no break proof |
 | `streetNight` | linear luma of the pools against paving 20 m from any lamp, night, top-down | 73.1 : 1 (at least 3 : 1) | global ambient 4.0: 2.4 : 1 |
 
+### Distance fade (S6 round 2)
+
+The layer used to draw every building of a tile or none (`dist - rad <= radius`), so from 2.9 km the north of the data patch showed flat map paint and the
+procedural suburb ended in a straight line where its tiles stopped. Now each building carries a hash in its vertex alpha (`10 + hash % 240`, 0.04 .. 0.98) and the wall,
+roof and window materials set `Material::distFadeStart/End` (60 % of `radius` .. `radius`, metres of view depth). The lit, depth and g-buffer programs drop a fragment
+when its hash is below `(depth - start) / (end - start)`: the city thins out building by building and is gone at `radius` (default raised from 4500 to 6500 m, the cost
+of the extra tiles being the same tile builds the old radius made in a wide view). Past that the ground paint carries it: the suburb's paint tones (street, garden,
+lawn, house) are darker than the plain map's pale tones so the paint matches the houses it replaces. What it does not do: buildings are not lowered as they fade,
+and a building cut by the contour of the fade is cut by that line (they are small).
+
 ### S5 limits
 
 - The sample has no roof shapes, levels, colours or building use: roofs are flat, walls cycle through ten plaster colours by hash,
@@ -658,3 +668,119 @@ The first frame of a process builds the tiles: 42 tiles in 2.8 s at 2 m (suburb 
 - Bridges are straight decks with piers (no arches or trusses), tunnels are skipped, steps and ramps are ribbons on the terrain.
 - Footprints are used as the tiles give them (a z15 tile snaps points to 0.2 m: at 2 m walls are straight but corners are slightly off square).
 - The sample covers 2 x 2 km. A city larger than the sample needs a larger archive (the layer is not limited to Vienna: any Protomaps v4 or OpenMapTiles archive works, `docs/planet.md` S4).
+
+## S6: labels with collision and fade (`planet::labels`)
+
+`Scene3D.planetLabels(on, language, sizeScale, countries, cities, districts, streets, water, archive, collision)` draws map names over the picture:
+countries, cities (capitals first), oceans and seas, and, from the vector tiles of the sample, regions (where the data has them), districts,
+lakes, rivers and streets. Every label is placed in screen space every frame from the camera alone. Example: `examples/scripts/planet_labels.as`
+(a descent from 12 000 km to 110 m). Code: `include/rmtn/planet_labels.hpp`, `src/engine/planet_labels.cpp`; tests `tests/label_tests.cpp`.
+
+### Sources and the fields they carry
+
+| What | From | Fields used |
+|---|---|---|
+| Countries, cities | Natural Earth 1:50m (bundled) | countries: `label` (English), `pop`, the largest polygon's extent; cities: `name` (English), `pop`, the capital flag. No local-language names. |
+| Oceans, seas | a 20-line table in the code | hand-placed centre points (approximate; labelled by what they are, not by data) |
+| Towns, regions, districts | the `places` layer of the archive | `kind` (locality, region, macrohood, neighbourhood), `kind_detail`, `population`, `capital`, `name`, `name:en`, `name:xx` |
+| Streets | the `roads` layer | `kind`, `kind_detail`, `is_tunnel`, `is_bridge`, `name`, `name:xx` |
+| Lakes, rivers, canals | the `water` layer | `kind` (river, canal, lake, sea), `name`, `name:xx` |
+
+Language: `"local"` is the data's own `name` (what the place calls itself), `"en"` or any other code asks for `name:xx` where the tiles carry it,
+falling back to `name`. Natural Earth's names stay English whatever the setting. The bundled font (Inter) draws Latin, Greek and Cyrillic: a name
+with any other letter is replaced by `name:en`, then `name`, and the label is left out if neither can be drawn. Where Natural Earth and the tiles
+name the same city (Vienna / Wien) they share a group key and at most one is drawn; the tiles' name wins, so over the sample the city shows as
+"Wien" and away from it as "Vienna".
+
+### Priorities and windows
+
+Priority (higher wins a collision): country 1000, region 800, capital 700, city 600 (population adds up to 99), ocean 580, sea 560, district 400,
+lake 380, river 370, street 300 (majors above minors). Each label has a window on the ground resolution at the label, in metres a pixel:
+
+| Class | On (m/px at the label) | Set by |
+|---|---|---|
+| Country, ocean, sea | while the shape is 1.15 .. 1.95 times as wide as its spaced name, and until it is 1.5 .. 2.6 screens tall | the polygon's extent in pixels (the largest piece), so a large country goes first |
+| Region, country without an extent | regions 3000 .. 400 000 m/px; others 600 .. 120 000 | the data |
+| City, capital | below `60 000 * sqrt(pop / 1e7)` m/px (capitals 1.8 times that), fading over the last 30 %; gone below 10 .. 28 m/px | population |
+| District | big 90 .. 60 down to 0.3; middle 60 .. 38 down to 0.5; small 18 .. 11 down to 0.6 | `kind` and population |
+| Lake | 8000 .. 5000 down to 5 .. 12 | tiles |
+| River, canal | 800 .. 500 down to 0.1 .. 0.2 | tiles |
+| Street, major | below 7 m/px, full at 5 | `kind` (highway, major road) |
+| Street, minor | below 2.4 m/px, full at 1.6 | `kind` |
+
+At the test frame (960 x 540, 40 degrees) one metre a pixel is 742 m of distance, so major streets appear below about 5.2 km and minor ones
+below 1.8 km. All sizes are set at 1080 lines and follow the viewport's height (`sizeScale` multiplies them; 8 px at least).
+
+### Fade rules: why nothing flickers
+
+A label's opacity is the product of continuous factors, each a smoothstep of a continuous measure of the current camera:
+
+1. the window above (metres a pixel, or the share of the screen);
+2. the horizon: the sine of the camera's elevation seen from the label's place; 0 at or below the horizon, full at 0.003 (about 0.17 degrees) above it;
+3. the screen edge: the share of the label's box inside the viewport;
+4. shape (streets): the length of the road on screen and how tightly it turns, so a road too short or too curved fades out;
+5. the depth picture: the share of the label's sample points hidden behind something nearer;
+6. crowding: the label's padded box against higher-priority labels that are themselves visible. The opacity is lowered by
+   `smoothstep(0, pad, penetration depth)` weighted by the blocker's own opacity (a blocker barely visible lowers little). A label that is
+   visible therefore never overlaps a visible higher-priority one by more than a pixel.
+
+Choosing the measure on purpose: collision is decided by priority and penetration depth, never by arrival order; city and street anchors are
+fixed in the world (arc-length spacing along the road), not at the middle of what is on screen, so panning does not move a label's identity.
+
+### Purity
+
+`labels::layout(camera, width, height, options, depth)` is a function of its arguments. The tile and font caches only hold decoded data. No opacity,
+placement or choice depends on an earlier frame: a frame rendered alone equals the same frame in a sequence (`purity` test, bit for bit).
+
+### Behind things
+
+- The limb: analytic, per label (the point's angle to the horizon of the sphere); needs no picture.
+- Buildings, terrain, anything drawn: a depth test against the frame's depth picture. The renderer reads the opaque depth of the viewport back
+  (`Scene::depthPicture`, one `glReadPixels`, logarithmic depth decoded back to metres) before the sky and the labels are drawn; each label has
+  up to 7 sample points along it, each checked at 3 x 3 pixels, against its own distance minus a tolerance. It is a depth test, not a ray test.
+  A road behind a facade is therefore hidden; one seen through a gap is drawn. Trees count as drawn, so avenues lose some of their street names.
+
+### Streets follow the road
+
+A road is built from the tile lines (chains merged across tiles by name). For every anchor the letters are walked along the projected polyline
+(perspective-correct arc length) with their advances, each rotated by the local tangent. The text is upright: if the chord runs right to left (or
+downwards on a vertical road) the walk is reversed. A road too short for its text, or turning more than 22 to 38 degrees between neighbouring
+letters or more than 70 to 130 degrees in all, fades out. The same name is drawn once in a stretch.
+
+### Typography
+
+Inter Regular and Bold from the repository fonts, one atlas at 64 px drawn scaled. A halo of eight offset stamps in the background colour under the
+fill, set to a quiet map style: sentence case for cities and streets, spaced capitals (tracking 0.14 to 0.34 em) for countries, seas, districts and
+rivers, bold for capitals, pale blue for water. Cities have a ring or a dot.
+
+### Cost
+
+CPU for the layout with warm caches (960 x 540, from the `cost` test): orbit 0.54 ms, region 1.70 ms, district 1.72 ms, street 2.21 ms a frame.
+Drawing is one `DrawTextPro` a letter, nine passes (eight halo stamps and the fill): up to a few thousand glyph draws. When `occlusion` is on, the
+viewport's depth is read back each frame; that read stalls the pipeline for the frame and was not timed separately here.
+
+### S6 tests (`raymotion_label_tests`, about 2 s, no window needed)
+
+| Test | Checks | Measured | Broken |
+|---|---|---|---|
+| `noOverlap` | no two labels with opacity >= 0.35 overlap by more than 1 px, 64 frames from 20 000 km to 50 m | 3156 labels, 130 691 pairs, 0 overlapping | collision off: 4641 labels, 1971 overlapping pairs (worst 9.76 px) |
+| `purity` | each label identical, bit for bit, alone vs in a sequence (14 frames) | 396 labels, 0 differ | previous opacity carried: 6 differ, worst alpha difference 0.88 |
+| continuity | camera moved by 0.05 % (half a pixel): opacity step | at most 0.080 (Heinestrasse) | |
+| `limb` | labels behind the limb are not drawn (3 cameras) | 61 labels hidden by the horizon test | horizon test off: all 61 drawn |
+| buildings | a depth picture with a nearer wall over the left half hides the street labels there and none elsewhere | left 30 -> 0, right 21 -> 21 | occlusion off: 30 drawn behind the wall |
+| `streets` | letter centres within 3.5 px of the independently decoded, projected road; all upright | 90 labels, 1090 letters, mean 0.48 px, worst 0.86 px, 0 upside down | straight placement: worst 7.32 px; no flip: 4341 letters upside down |
+| `scales` | the set changes as designed (see the table printed by the test) | countries at orbit, cities at 300 km, districts at 6 km, streets from 5.2 km (7.1 m/px) down | |
+| projection | the label projection equals the camera's | 0.00 px | |
+
+The wall in the building test is a synthetic depth picture (the layout's depth input is a plain array); the real read-back is checked by the stills.
+
+### S6 limits
+
+- The only vector data is the Vienna sample: streets, districts and the river exist only there. Towns, regions and rivers elsewhere need another archive
+  (`archive` accepts any Protomaps v4 or OpenMapTiles archive); the sample's tiles contain no `region` places. The Danube itself is not in the sample (only the
+  Donaukanal and the Wien river).
+- Natural Earth names are English only. Names in scripts the font lacks (CJK, Arabic) fall back to `name:en` or are dropped.
+- Ocean and sea positions are a hand-made table, not data.
+- Street label geometry changes slightly when the tile zoom changes (the line is simplified differently).
+- The depth read-back costs a pipeline stall each frame; `occlusion=false` is not exposed to scripts (it only removes the horizon and depth tests).
+- Letters are drawn one by one, so no kerning pairs; the halo is uniform (not a distance field).

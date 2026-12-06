@@ -164,6 +164,9 @@ struct Material {
     // (not blended), so leaf and grass cards sort and shadow like solid objects. Alpha is
     // raised with the texture's mip level so a card seen far away does not thin out.
     float alphaCutoff = 0;
+    // Thin out with distance (planet street layer): for 0 <= distFadeStart < distFadeEnd (view distance in metres) a fragment is dropped when
+    // its vertex alpha, read as a per-body hash in 0..1, is below the share (distance - start) / (end - start). End 0: off (vertex alpha is an opacity as before).
+    float distFadeStart = 0, distFadeEnd = 0;
     // Light through a thin surface (a leaf, a blade of grass, paper, a lampshade): a light
     // behind it, as seen from the camera, shows through in `translucencyColor` (multiplied by
     // the base colour), brightest when looking towards the light. 0 = opaque to light.
@@ -1495,6 +1498,27 @@ struct Atmosphere {
 };
 
 // ------------------------------------------------------------------ scenes
+// The opaque scene's depth buffer as the CPU sees it: one value 0..1 per pixel of the viewport, row 0 at the top, as the
+// scene wrote it (a logarithmic depth when `logarithmic`). Scene::depthPicture is filled each frame when `want` is set;
+// overlays (planet labels) use it to hide what stands behind a building or a hill.
+struct DepthPicture {
+    bool want = false;                  // set by the caller: read the depth back each frame (costs one read of the viewport)
+    bool valid = false;                 // set by the renderer: `depth` holds this frame's picture
+    int width = 0, height = 0;          // framebuffer pixels of the viewport
+    float farPlane = 1, nearPlane = 0.05f;
+    bool logarithmic = false;           // depth = log2(1 + w) / log2(1 + far); else an ordinary perspective depth
+    std::vector<float> depth;
+    // The distance along the view axis (metres) that pixel (x, y) shows; 1e30 where nothing was drawn.
+    double distance(int x, int y) const {
+        if (!valid || x < 0 || y < 0 || x >= width || y >= height) return 1e30;
+        const double d = depth[(size_t)y * (size_t)width + (size_t)x];
+        if (d >= 0.999999) return 1e30;
+        if (logarithmic) return std::pow(1.0 + (double)farPlane, d) - 1.0;
+        const double n = nearPlane, f = farPlane, zn = 2.0 * d - 1.0;       // GL window depth -> eye distance
+        return 2.0 * n * f / (f + n - zn * (f - n));
+    }
+};
+
 struct Scene {
     Camera camera;
     std::vector<std::unique_ptr<Object3D>> objects;
@@ -1582,6 +1606,11 @@ struct Scene {
     // planet::World uses it to put the camera at the origin and every anchored object where it lies relative
     // to the camera, in float, from double positions. `cam` is the camera about to be drawn.
     std::function<void(int t, Scene& self, Camera& cam)> relative;
+    // A 2D drawing made after the scene and its credit line, in the composition's pixels: `viewport` is where the scene
+    // is drawn. planet::labels uses it for the map labels. With `depthPicture.want` the opaque depth of this frame is
+    // in `depthPicture` when it runs.
+    std::function<void(int t, Scene& self, const Ctx& c, Rectangle viewport)> overlay;
+    DepthPicture depthPicture;
 
     // Ink lines found in screen space from depth, normals and object boundaries: outer
     // silhouettes, inner contours where a surface passes in front of itself, and creases.

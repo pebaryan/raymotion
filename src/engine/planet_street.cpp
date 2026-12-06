@@ -742,6 +742,7 @@ void buildBuildings(Builder& b, const geo::vt::Tile& tile, geo::vt::Schema schem
         static const unsigned palette[] = { 0xe8dcc0, 0xdcc9a0, 0xe6c9a8, 0xcfd6c0, 0xd9d2c8, 0xe9e0b8, 0xc9bfae, 0xd8b8a0, 0xe3d2b4, 0xd0c8b8 };
         colourOf(palette[mix64(p.id ^ 0x33) % (sizeof palette / sizeof palette[0])], wall, 0.94 + 0.12 * unit(p.id ^ 0x44));
         colourOf(roof ? ((mix64(p.id ^ 0x55) & 1) ? 0x8c4b3b : 0x5b5f68) : 0x77736d, rf, 0.9 + 0.2 * unit(p.id ^ 0x66));
+        wall[3] = rf[3] = (unsigned char)(10 + mix64(p.id ^ 0x77) % 240);   // the vertex alpha is this building's hash for the distance fade (Material::distFadeStart): 0.04 .. 0.98
 
         info.wallFirst = b.m.walls.vertices();
         // walls
@@ -1355,14 +1356,14 @@ public:
     unsigned suburbRgb(double gx, double gy) const {
         const int cx = (int)std::floor(gx / sub::kCell), cy = (int)std::floor(gy / sub::kCell);
         const double u = gx - cx * sub::kCell, v = gy - cy * sub::kCell;
-        unsigned rgb = 0x6c8456;                                         // a garden
-        if (u < sub::kStreet / 2 || u > sub::kCell - sub::kStreet / 2 || v < sub::kStreet / 2 || v > sub::kCell - sub::kStreet / 2) rgb = 0x9a978f;   // street
+        unsigned rgb = 0x5f784b;                                         // a garden (tones darker than the plain map: they stand in for the roofs, shade and asphalt of the houses that fade out with distance)
+        if (u < sub::kStreet / 2 || u > sub::kCell - sub::kStreet / 2 || v < sub::kStreet / 2 || v > sub::kCell - sub::kStreet / 2) rgb = 0x74726d;   // street
         else {
             const double lot = (sub::kCell - sub::kStreet) / 4;
             const int lx = std::clamp((int)((u - sub::kStreet / 2) / lot), 0, 3), ly = std::clamp((int)((v - sub::kStreet / 2) / lot), 0, 3);
             const sub::Lot l = sub::lotAt(data_, zoom_, reach_, cx, cy, lx, ly);
-            if (l.house && gx >= l.x0 && gx <= l.x1 && gy >= l.y0 && gy <= l.y1) rgb = 0x8d857a;
-            else if (unit(((uint64_t)(int64_t)std::floor(gx / 70) * 73856093ull) ^ ((uint64_t)(int64_t)std::floor(gy / 70) * 19349663ull)) < 0.25) rgb = 0x879562;   // a lawn, a yard
+            if (l.house && gx >= l.x0 && gx <= l.x1 && gy >= l.y0 && gy <= l.y1) rgb = 0x7a7268;
+            else if (unit(((uint64_t)(int64_t)std::floor(gx / 70) * 73856093ull) ^ ((uint64_t)(int64_t)std::floor(gy / 70) * 19349663ull)) < 0.25) rgb = 0x6a8453;   // a lawn, a yard
         }
         return rgb;
     }
