@@ -91,6 +91,8 @@ struct RasterSource {
     // The colour at a place (alpha 0: not covered); `resolution` metres per pixel wanted.
     virtual bool sample(double lon, double lat, double resolution, Color& c) const = 0;
     virtual std::string key() const = 0;
+    // The credit the data needs on screen where it is drawn (empty: none). The tile layer sets Scene::credit from it.
+    virtual std::string credit() const { return {}; }
 };
 using RasterPtr = std::shared_ptr<const RasterSource>;
 // A folder of Web Mercator PNG (or JPG) tiles `folder/z/x/y.png`. Coarser zooms fill in where a finer tile is

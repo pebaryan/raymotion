@@ -911,6 +911,11 @@ struct WaterBody {
     // may fall along its path: `fall` metres of drop per metre of path, or `levels` (one absolute height per path
     // point, which wins). A river's reflection is drawn at `level`, so keep its drop to a few metres.
     float level = 0;
+    // Where the shape's own (x, z) origin lies in the scene: the mesh is made from the outline as given and drawn
+    // `anchor` further along x and z. Moving a body (or changing `level`) does not remake its mesh, and its waves,
+    // rain rings and shore foam stay on the shape's own ground, not on the scene's coordinates. A body that sits on a
+    // planet::World anchor (the camera-relative frame of docs/planet.md) is placed by it every frame.
+    Vector2 anchor{ 0, 0 };
     float fall = 0;
     std::vector<float> levels;
     // River flow: the speed along the path in metres a second at the middle of the channel (the banks flow at
@@ -1455,6 +1460,7 @@ struct Atmosphere {
     bool moon = false;                  // the Moon where planet::World::moon puts it
     float moonSize = 0.26f;             // angular radius, degrees
     float nightLights = 1;              // the cities' lights on the dark side (0: none)
+    float groundAmbient = 0;            // 1: the ground also takes the scene's hemisphere light once the sun is down (the street layer sets it; 0 keeps the planet's own look)
     std::string lightsImage;            // an equirectangular picture that replaces the cities' lights (its luminance)
     float glint = 1;                    // the sea's shine: the sun's reflection. 0: none
     float seaWind = -1;                 // m/s that roughens the sea (-1: the weather's wind if there is one, else 6)
@@ -1542,6 +1548,18 @@ struct Scene {
     Volumetric volumetric;          // sun shafts in the fog (volumetric.quality, Off by default)
     AerialPerspective aerial;       // distant land fades blue (aerial.enabled, off by default)
     Atmosphere atmosphere;          // the planet's air, sky and stars (atmosphere.enabled; needs planet::World)
+    // A credit line drawn over the picture, for data that must be acknowledged (OpenStreetMap: "(c) OpenStreetMap
+    // contributors"). The planet's street and tile layers set `text` and `shown` each frame while their map data is on
+    // screen; it is drawn automatically at the bottom right unless `enabled` is false, and moves with `x`, `y`, `size`.
+    // It is on by default and goes away only when the script asks (planetCredit).
+    struct Credit {
+        bool enabled = true;        // false: nothing is drawn (the caller shows the credit some other way)
+        bool shown = false;         // set each frame by the layers whose data is on screen
+        std::string text;           // what the layers set
+        float x = 0.985f, y = 0.975f;   // where the line's right end and bottom lie, as fractions of the viewport
+        float size = 0.018f;        // text height as a fraction of the viewport height
+        Color color{ 255, 255, 255, 235 };
+    } credit;
     // With weather enabled the haze sets the fog: exponential, density from the haze, taking the
     // sky's colour (fogMode, fogDensity and fogFromSky are replaced; fogHeight and fogFalloff stay).
     // true keeps the scene's own fog.

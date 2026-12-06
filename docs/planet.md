@@ -489,3 +489,172 @@ enlarged crop), `script_planet_data_*.png` (the example).
 - Vector style is fixed colours (`geo::vt::Style`); schemas other than Protomaps v4 and OpenMapTiles are not mapped.
 - MBTiles in the deduplicated view layout, Brotli and zstd archives, and WebP and AVIF pictures are refused.
 - Coast detail follows Natural Earth: at 10 m a pixel it is still the 1:10m shoreline (about 100 m features), not a survey.
+
+## S5: the street (`planet::street`)
+
+Buildings, roads, water, parks, trees and lamps built from the same OpenStreetMap vector tiles that S4 drapes flat, standing on the
+S3 terrain. `include/rmtn/planet_street.hpp`, `src/engine/planet_street.cpp` (the model of one tile, on the CPU),
+`src/engine/planet_street_layer.cpp` (the objects). Data: `assets/data/geo/vienna/vienna.pmtiles` (Protomaps v4, z0-15, 2 x 2 km of the
+Innere Stadt) and its Terrarium DEM. Map data (c) OpenStreetMap contributors, ODbL.
+
+### Model
+
+- One data tile (z15 for the sample: 815 m a side) is one unit. It is built the first frame the camera comes within `Options::radius`
+  (4.5 km) of it and its tile is in the view cone (or the camera is within 400 m), on the render thread; the CPU model and the GPU
+  meshes are cached for the process, keyed by archive, zoom, options and terrain. Nothing is built at prepare time. A tile is about 0.08 s of CPU
+  (see Cost); a camera path therefore pays a little each time a new tile enters the cone, never per frame.
+- A tile's geometry is in its own metric frame (x east, y up, -z north, from the tile's centre; the curvature folded into y as
+  -d^2/2R) and placed by the world like a `World::place` object, so floats stay below a millimetre at street level.
+- Tile cuts: polygons are clipped to the exact tile box and a wall along the cut belongs to no building (the neighbour clips the same
+  footprint at the same line), so a building across a cut is drawn once, open at the cut by one wall's width of nothing. Hashes use the
+  feature id, so the two halves agree on their random choices.
+
+### What the tiles hold (the Protomaps v4 schema, measured on the sample)
+
+`buildings` has `kind` (`building`, `building_part`), `kind_detail`, `height`, `min_height`. Of the 692 buildings in the Stephansplatz tile 653 carry
+`height`; 39 get an estimate. The tiles carry no `building:levels`, no roof shape, no colour. The code reads `height`, `render_height`, then
+`building:levels` / `levels` x `Options::floorHeight` (3.2 m), and `min_height` for parts, plus `roof_shape` / `roof:shape` if a schema has them
+(tested with hand-made tiles; the real sample has none). Other layers read: `roads` (`kind`, `kind_detail`, `is_bridge`, `is_tunnel`, `layer`,
+`oneway`), `water` (`kind`, `kind_detail`), `landuse` (`kind`), `pois` (`street_lamp`, `tree`; the sample has few).
+
+### Buildings
+
+- Walls are extruded from the footprint to `base + height`, `base` the lowest ground under the footprint (corners, edge points every 4 m and an
+  interior grid). Each wall vertex reaches the terrain's height at its own place less 0.12 m, so a building on a slope has its facade
+  down to the ground at every point instead of floating. A part with `min_height` starts at `base + min_height`.
+- Heights that are tagged are exact (tested). Untagged: `9.5 + 11.5 h + min(8, area / 450)` metres, `h` in [0, 1) a hash of the feature id, so the same
+  footprint always gets the same height. This is an estimate and the model counts it (`TileModel::buildingsEstimated`).
+  A building part is drawn in place of its parent outline when the parts cover 60 % or more of it.
+- Roofs: flat by default. `roof_shape` gabled / hipped / pyramidal is used where a footprint is a near-rectangle (a bounding box in its
+  own long axis that the footprint fills 90 %, 4 to 22 m across) or convex with at most 8 corners; any other footprint falls back to flat. A tall
+  slender convex shaft (over 45 m, under 700 m^2) is given a pyramid on a plain shaft: that is what a spire is in these tiles. `Options::estimatedRoofs`
+  also gives about 70 % of untagged rectangles a gabled or hipped roof, a guess and off by default. Courtyard holes are kept; a hole cut by a tile edge is dropped.
+- Windows: a 4 x 4 facade picture in the wall uv (one window every 2.4 m, one floor every `floorHeight`, so floors follow the height). At
+  night the same walls are drawn again 3.5 cm out with a lit-window picture (alpha = 1 - a fixed random number per window) at an `alphaCutoff` of
+  (1 - share): `Options::litShare` (0.45) of the windows, a fixed set, the same each frame, fading in as the sun sets. Narrow edges and spires have none.
+
+### Roads, rails, water, parks, lamps
+
+- Roads are triangle ribbons draped on the terrain at 2.5 to 5 m vertex spacing, miter-joined, at a width and lift by class (motorway 14 m / 15 cm,
+  primary 12 / 14, secondary 10 / 12, tertiary 8 / 10, minor 6.5 / 8, service 3.8 / 6, pedestrian 6 / 6.5, footway 2.2 / 4 ... ). The lift is the layer bias: it is larger the
+  more important the road, so a crossing never draws two roads at one height, and every road is above the ground mesh. Major roads carry white edge lines and a
+  centre line (dashed 3 m / 6 m, left out on one-way roads) 3.5 cm above their road. Rail is a ballast strip and two thin rails; tram is rails
+  only. Bridges are straight decks between the ground at their ends with side faces. Tunnels and underground lines are skipped.
+- No z-fighting: the layers are separated by 1 to 10 cm and the depth is logarithmic (a 24-bit log depth resolves under 1 mm at 150 m and 3 mm at 1 km). Tested by the
+  road area that survives the ground (see tests); the separation is the fix, the log depth is what makes the separation enough.
+- Water polygons become `g3d::WaterBody` objects, one per polygon piece per tile, re-placed each frame camera-relative (the planet's frame moves with the camera
+  but a body's waves must not: `WaterBody::anchor`, a shader `bodyShift`). The Danube Canal is not in the 10 m DEM, so `streetTerrain` carves water polygons into it (1.5 m
+  under the water level for rivers, 1 m for ponds; the level is the 25th percentile of the river's edge heights less 0.4 m). The nearest piece is drawn first: the scene
+  draws one planar reflection a frame, at the first body's level, and pieces within 0.3 m of it share that level. For the sky in the reflection enable the scene
+  `sky` (the example does): the water otherwise reflects the ambient sky colour times the ambient light, which is dark.
+  The water's refraction reads the depth picture; with `Scene::logDepth` that picture is logarithmic and `refrWorld` in the lit shader now decodes it (before this the water
+  of every body looked flat and dull under log depth).
+- Parks: the landuse polygons (park, garden, grass, playground, cemetery, meadow ...) make a 256 x 256 coverage mask per tile that drives a `g3d::Field` lawn (fades out at 40 to 85 m,
+  blades under 12 m cast shadows); trees stand on a jittered 11 m grid at 38 % in parks over 1 200 m^2 and at the `pois` trees. A tree is flora's oak or birch up to 28 m, the reduced
+  model to 140 m and a lumpy ball beyond, with the screen-door cross-fade between levels. At most 2 500 a tile.
+- Lamps: `pois` street lamps where the tile has them, else every 34 m (major) or 42 m (minor) along roads you can drive and promenades, alternate sides, 14 m apart at least, never
+  inside a footprint. A lamp is a pole and an emissive head (lit by the night). Real lights: the scene allows 8, so `Options::lampLights` (4, at most 5) point lights follow the nearest lamps
+  within 90 m, 22 m range, switched on with the night; they are added after the caller's own lights so the caller's indices (the sun's) hold. The paving is the earth's picture and takes
+  no point light, so every lamp also has a light pool: a draped fan of rings (8.5 m, alpha 0.62 to 0) in warm light, blended, with the night's strength.
+
+### Edge of the data
+
+The archive covers a rectangle; past it there is nothing to draw, and a hard square on plain ground reads as a cut-out. Four things soften it, all over metres inside the data's edge:
+buildings thin out over `Options::edge` (500 m): the share kept is the smoothstep of the distance to the edge to the power 0.7 (chosen by the feature's hash, so it is stable) and the kept
+ones are lowered to 55 % of their height at the very edge; roads narrow to nothing over the same distance; trees and lamps thin the same way; the ground paint (`groundPaint`)
+fades its alpha to nothing over 500 m (so the procedural ground shows through); and the DEM (`streetTerrain`) blends to the procedural relief over 1 400 m outside the data. With
+`edge = 0` all four are off: the stills `out/s5/edge_hard_3km.png` and `edge_soft_3km.png` are the same camera with and without.
+
+
+#### The procedural suburb (not data)
+
+Fading to bare green still left a square patch. With `Options::suburbs` (default on; effective when `edge > 0`; script `planetCityLook(..., edge, ...)` with `edge > 0`) the city is **continued by
+rule** past the data, for `suburbReach` (2 600 m) metres: a grid of 80 m blocks (tile units, so a block is the same in every tile), each a 4 x 4 lot grid with streets between, a low house
+(6 to 9.5 m, rising to 18 m next to the data) in most lots with a garden tree beside it, and a ground tint (street grey, garden green, house footprint tan) under it. The density falls with the distance
+from the data's rectangle (Euclidean, so corners are round) and is wobbled by two octaves of value noise (about 1 km and 300 m) so the boundary is irregular rather than square. Everything is a pure
+function of the global tile coordinates (`rnd` hashes, no `rand()`); `buildSuburbTile` is tested for being the same twice. **None of it is mapped: it is procedural, `TileModel::procedural` is set and
+its houses are counted in `buildingsEstimated`.** In this mode the data tiles are not thinned at their edge (the suburb takes over there). `edge = 0` switches the suburb and every edge softening off: `out/s5/edge_hard_3km.png`
+
+**Districts, not single blocks (round 3).** Whether a block exists is decided by low-frequency noise (about 500 m and 250 m across) against the density, not by a coin per block, so whole
+neighbourhoods thin out together and fields lie between them. The density also runs further along five radial roads (fixed bearings 22, 97, 163, 238 and 306 degrees, 380 m wide, up to 30 % of
+`suburbReach` further). The data's own ground paint blends toward the suburb's tones over its last 160 m, so there is no colour step at the edge. All of it is deterministic and procedural.
+Tests: `streetSuburb` (density by distance; the farthest block over 24 bearings varies by sd 390 m against 51 m with no structure; a block's eastern neighbour is present 0.89 of the time against
+0.59 with a coin per block; the same tile twice; nothing 12 tiles out).
+and `edge_soft_3km.png` are the same camera with and without. Cost: the suburb adds up to ~1 400 houses a tile and a few dozen tiles (see Cost).
+### Weather
+
+The materials are ordinary lit materials, so `Scene::weather` and `Scene::ground` act: wet streets (darker, glossy, puddles in the paving's low spots and rain rings) with `wetness`, snow on roofs and ground with `snowCover`,
+fog and haze from the scene fog and the atmosphere. Lit windows and lamp heads are `weathering = false` and stay clean. Nothing is added: a rain or snow state in the scene is all it takes (`out/s5/street_rain_2m.png`).
+
+### Credit
+
+`Scene::credit` (`text`, `enabled`, `x`, `y`, `size`, `color`) draws "(c) OpenStreetMap contributors" at the viewport's bottom right whenever OSM data is on screen: the street layer sets it when a data tile
+is in the view cone, and the S4 flat drape sets it when a tile with vector imagery is drawn (`RasterSource::credit()`). Automatic; `Scene3D.planetCredit(false)` or `Scene::credit.enabled = false`
+switches it off, and then the caller must show the credit itself (ODbL requires it).
+
+### Round-2 look changes (canal, dusk, rain)
+
+- **Canal.** The rainbow band in the water was a bug in the planet ground's mirror pass: the earth shader's uniforms (`setEarthUniforms`) were not set while `renderReflection` drew the ground, so it fell
+  back to the uv-coded vertex colours as albedo. They are now set before and released after the pass; the reflection edge is clamped and faded (no white strip at the frame edge). Banks: where the water cover field
+  is above 0.012 the ground paint is stone (0.6 m block jitter, a paler coping at the lip); the carve is one blur with a smoothstep profile. Bridges have a deck with an underside and side faces, 1 m parapets on
+  roads of width 5 m or more, abutments at both ends and piers every ~22 m; the line is extended 4 m at each end so the deck meets the road ribbons. Test: `streetWater`.
+- **Dusk and night.** `night` follows the sun (`1 - smooth(-7, 3, elevation)`). Up to 6 real lamp lights (`lampLights`, the scene has 8 in all), a draped light pool per lamp (alpha-blended fan, 10.5 m) and a halo of crossed discs
+  at each head. `examples/scripts/osm_city.as` sets the sun with a destination-point helper so it sits where the street is lit, with an exposure boost on the atmosphere.
+  Stills: `street_2m_dusk.png`, `street_2m_night.png`, `street_dusk_sky.png`, `street_boulevard_dusk.png`, `street_boulevard_night.png`.
+- **Night is lit by the lamps (round 3).** The orange flood at dusk and night was the six real lamp lights (range 26 m) overlapping, not an ambient. Now `lampRange` is 12 m and a lamp's intensity 1.7, so a
+  pool falls off within about 8 to 12 m. After dark the scene's hemisphere light is blue-grey (`hemisphere(0x24325a, 0x0c0e14)`, ambient about 0.3 in `examples/scripts/osm_city.as`) and the paving takes it
+  too: `Atmosphere::groundAmbient` (0 by default, the street layer sets 1) adds the hemisphere light to the earth shader once the sun is down. Dusk uses a cooler, lighter hemisphere and the camera tilts
+  up so the blue sky shows between the facades. Test `streetNight`: top-down at night over the street, the linear luma at a lamp's pool (2 m from the pole) against paving at least 20 m from every lamp is
+  73 : 1 (must be at least 3 : 1); with a global ambient of 4.0 it is 2.4 : 1 and the check fails.
+- **Quay (round 3).** A 14 m wide field along the water lowers the land to a level promenade 1.2 m over the water within about 8 m, with a ramp up to the street; the paint there is stone flags with joints
+  and a darker wall band. From a grazing angle this shows as a thin strip, the lawn above it is the park's real ground (`canal_bank_close.png`, `canal_bridge_top.png`).
+- **Rain.** Use `{"weatherPreset":"overcast", ..., "weather":{"preset":"rain","wetness":1,"intensity":0.8}}`: the preset supplies the overcast cloud deck, the rain object the wet streets, puddles and trees.
+  Stills: `street_rain_2m.png`, `street_rain_boulevard.png`.
+
+### Script keys
+
+`planetCity(archive, buildings = true, roads = true, water = true, parks = true, radius = 4500)`, `planetCityLook(night = -1, litShare = 0.45, lampLights = 6, lamps = true, floorHeight = 3.2, edge = 500, estimatedRoofs = false)`
+(night 0..1, or negative to take it from the sun), `planetCredit(on)`. Call them before `planetTiles`; `planetTiles` then wraps the DEM (water carved, edge tapered), paints the ground from the archive if no
+`planetRaster` was given, and adds the layer. `planetHeight` uses the carved terrain. `examples/scripts/osm_city.as`.
+
+### Cost (Vienna sample, 1080p, NVIDIA GeForce RTX 5060 Ti: real hardware GL, not software)
+
+`GL_RENDERER` is printed by `RM_STREET_STATS=1` on the layer's first frame. An earlier version of this section said llvmpipe: that was wrong, the renderer was never software.
+Measured as the difference of two `raymotion render --draft --mute` runs of 30 and 90 frames at 1920 x 1080 (the camera drifts 0.2 m and 0.05 degrees a frame, so tiles and ground rasters keep being asked for):
+
+| camera | wall time per frame (90 vs 30 frames) |
+|---|---|
+| 2 m, Kärntner Straße | 0.50 s |
+| 300 m over Stephansplatz | 0.46 s |
+| 3 km up (suburb on) | 0.46 s |
+| 3 km up, `edge = 0` (no suburb) | 0.64 s |
+
+These are **not GPU frame times**. They contain the readback, the x264 encode and, mostly, the S3/S4 ground paint (CPU raster pipeline) of tiles that the drifting camera newly needs; the 3 km frames
+without the suburb are no faster, so the suburb is not the cost. Weather off changed nothing measurable. I did not isolate the GPU time; the S3 figure of about 5 ms per frame on the GPU was not re-measured.
+The first frame of a process builds the tiles: 42 tiles in 2.8 s at 2 m (suburb on, from `RM_STREET_STATS=1`) and a first still takes about 25 s, almost all of it the ground paint.
+
+### S5 tests (`raymotion_planet_tests`)
+
+| test | what it measures | result | fails when |
+|---|---|---|---|
+| `streetHeights` | tops of hand-made buildings (height 18, levels 5 x 3.2, height 30 + levels 3, part 24 from 8) and the real tile | 18.000, 16.000, 30.000, 24.000; 653 tagged buildings, all equal to a tag | the tags are ignored: error 2.07 m, 0 tagged |
+| `streetOnTerrain` | wall foot to terrain at every footprint corner on a 12 % slope and on the real DEM | 0.120 m (the sink) on the slope, 0.120 m over 8 428 real corners | the centre height only: 3.84 m |
+| `streetCuts` | wall quads that coincide between two tiles, and how far their walls overlap | 0 quads and 0.000 m (hand-made and real tiles) | no clip: 224 coincident quads, 25.4 m overlap |
+| `streetZFight` | flicker pixels between two frames 0.31 px apart; the dark road area that survives the ground | 0 flicker pixels; 10 222 road pixels lifted | flat on the ground: 4 431 pixels (43 %) |
+| `streetCredit` | the changed pixels in the bottom-right strip with the credit on and off; `credit.shown` | 148 px with the city, 134 px with the flat drape only; not shown over the sea | the credit disabled: 0 px |
+| `streetSuburb` | blocks present by distance; boundary spread over 24 bearings; district clustering; tile repeatability | 1.00, 0.80, 0.65, 0.06; sd 390 m; 0.89 neighbour | no structure: 51 m; coin per block: 0.59 || `streetWater` | saturated blue pixels in the lower half of the canal reflection frame | 0 (limit 400) | (no break proof) || `streetNight` | linear luma of the pools against paving 20 m from any lamp, night, top-down | 73.1 : 1 (at least 3 : 1) | global ambient 4.0: 2.4 : 1 |
+| `streetWater` | saturated blue pixels in the lower half of the canal reflection frame | 0 (limit 400) | no break proof |
+| `streetNight` | linear luma of the pools against paving 20 m from any lamp, night, top-down | 73.1 : 1 (at least 3 : 1) | global ambient 4.0: 2.4 : 1 |
+
+### S5 limits
+
+- The sample has no roof shapes, levels, colours or building use: roofs are flat, walls cycle through ten plaster colours by hash,
+  Real roofs need a schema that carries them (`roof_shape` is read if present).
+- Window and lamp states are fixed pictures and a hash, not a simulation; there are no interiors, signs, cars, people or street furniture other than lamps and trees.
+- Lamps beyond the six nearest do not light the scene (the shader's 8 lights); their pools and emissive heads do show. Light pools are draped fans that ignore walls.
+- Water: one planar reflection a frame, so a second body at another level (a pond beside the canal) has the sky but not the buildings in it; the canal's shore is a few metres of
+  carved slope that the refraction shows as a coloured fringe at grazing angles.
+- Trees are the same two species everywhere and only stand in parks and at mapped trees; there are no street trees where the data has none.
+- Bridges are straight decks with piers (no arches or trusses), tunnels are skipped, steps and ramps are ribbons on the terrain.
+- Footprints are used as the tiles give them (a z15 tile snaps points to 0.2 m: at 2 m walls are straight but corners are slightly off square).
+- The sample covers 2 x 2 km. A city larger than the sample needs a larger archive (the layer is not limited to Vienna: any Protomaps v4 or OpenMapTiles archive works, `docs/planet.md` S4).

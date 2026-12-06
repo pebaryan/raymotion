@@ -31,6 +31,7 @@
 #include "rmtn/scene3d.hpp"
 #include "rmtn/planet.hpp"
 #include "rmtn/planet_tiles.hpp"
+#include "rmtn/planet_street.hpp"
 #include "rmtn/render3d.hpp"
 #include "rmtn/render.hpp"
 #include "rmtn/city.hpp"
@@ -1768,6 +1769,13 @@ lon,lat}
     planet::tiles::TerrainOptions tileTerrain;std::vector<std::string> tileDemKeys;planet::tiles::RasterPtr tileRaster;std::shared_ptr<planet::tiles::Layer> tileLayer;
     static void planetPath(const std::string& p,bool folder,const char* what){if(p.empty()||p.size()>1024)throw std::runtime_error(std::string(what)+" needs a path of up to 1024 characters");std::error_code ec;if(folder?!std::filesystem::is_directory(p,ec):!std::filesystem::is_regular_file(p,ec))throw std::runtime_error(std::string(what)+": "+(folder?"folder":"file")+" not found: "+p);}
     void planetNoTilesYet(const char* what){if(tileLayer)throw std::runtime_error(std::string(what)+" must come before planetTiles");}
+    // The street (docs/planet.md, "S5"): buildings, roads, water, parks and lamps from OpenStreetMap vector tiles. Stage before planetTiles.
+    planet::street::Options cityOpts;bool cityOn=false;
+    planet::tiles::TerrainOptions cityTerrainOptions(){return cityOn?planet::street::streetTerrain(tileTerrain,cityOpts,cityOpts.edge>0?1400.0:0.0):tileTerrain;}
+    std::shared_ptr<const planet::tiles::Terrain> cityTerrain(){return std::make_shared<planet::tiles::Terrain>(cityTerrainOptions());}
+    void planetCity(const std::string& archive,bool buildings,bool roads,bool water,bool parks,double radius){planetNoTilesYet("planetCity");planetPath(archive,false,"planetCity");planetFinite(radius,"planetCity");if(radius<100||radius>20000)throw std::runtime_error("planetCity needs a radius of 100..20000 metres");cityOpts.archive=archive;cityOpts.buildings=buildings;cityOpts.roads=roads;cityOpts.water=water;cityOpts.parks=parks;cityOpts.trees=parks;cityOpts.radius=radius;cityOn=true;planetOf();}
+    void planetCityLook(double night,double litShare,int lampLights,bool lamps,double floorHeight,double edge,bool estimatedRoofs){planetFinite(night+litShare+floorHeight+edge,"planetCityLook");if(!cityOn)throw std::runtime_error("planetCityLook needs planetCity first");if(night>1||litShare<0||litShare>1||lampLights<0||lampLights>6||floorHeight<2||floorHeight>6||edge<0||edge>5000)throw std::runtime_error("planetCityLook needs night <= 1 (negative: from the sun), a lit share of 0..1, 0..6 lamp lights, a floor height of 2..6 m and an edge of 0..5000 m");planetNoTilesYet("planetCityLook");cityOpts.night=night;cityOpts.litShare=(float)litShare;cityOpts.lampLights=lampLights;cityOpts.lamps=lamps;cityOpts.floorHeight=floorHeight;cityOpts.edge=edge;cityOpts.estimatedRoofs=estimatedRoofs;}
+    void planetCredit(bool on){planetOf();value->credit.enabled=on;cityOpts.credit=on;}
     void planetTerrain(double heightScale,bool procedural,int seed){planetFinite(heightScale,"planetTerrain");if(heightScale<0||heightScale>20)throw std::runtime_error("planetTerrain needs a height scale of 0..20");planetNoTilesYet("planetTerrain");tileTerrain.heightScale=heightScale;tileTerrain.procedural=procedural;tileTerrain.seed=(unsigned)seed;}
     void planetDem(const std::string& folder,const std::string& encoding){planetNoTilesYet("planetDem");planetPath(folder,true,"planetDem");planet::tiles::DemEncoding e;if(encoding=="terrarium")e=planet::tiles::DemEncoding::Terrarium;else if(encoding=="mapbox")e=planet::tiles::DemEncoding::MapboxRgb;else throw std::runtime_error("planetDem encoding must be \"terrarium\" or \"mapbox\"");if(tileTerrain.dem.size()>=16)throw std::runtime_error("planetDem takes at most 16 sources");tileTerrain.dem.push_back(planet::tiles::demXyz(folder,e));}
     void planetDemAscii(const std::string& path){planetNoTilesYet("planetDemAscii");planetPath(path,false,"planetDemAscii");if(tileTerrain.dem.size()>=16)throw std::runtime_error("planetDemAscii takes at most 16 sources");try{tileTerrain.dem.push_back(planet::tiles::demAscii(path));}catch(const std::invalid_argument& e){throw std::runtime_error(e.what());}}
@@ -1775,8 +1783,8 @@ lon,lat}
     void planetVectorTiles(const std::string& path,bool roads,bool buildings){planetNoTilesYet("planetVectorTiles");if(path.empty()||path.size()>1024)throw std::runtime_error("planetVectorTiles needs a path of up to 1024 characters");geo::vt::Style s;s.roads=roads;s.buildings=buildings;tileRaster=planet::tiles::rasterVector(path,s);}
     planet::tiles::CoastScale tileCoast=planet::tiles::CoastScale::Auto;
     void planetCoast(const std::string& scale){planetNoTilesYet("planetCoast");if(scale=="global")tileCoast=planet::tiles::CoastScale::Global;else if(scale=="auto")tileCoast=planet::tiles::CoastScale::Auto;else if(scale=="110")tileCoast=planet::tiles::CoastScale::M110;else if(scale=="50")tileCoast=planet::tiles::CoastScale::M50;else if(scale=="10")tileCoast=planet::tiles::CoastScale::M10;else throw std::runtime_error("planetCoast must be \"global\", \"auto\", \"110\", \"50\" or \"10\"");}
-    void planetTiles(double pixelError,int maxLevel){planetFinite(pixelError,"planetTiles");if(pixelError<0.5||pixelError>64||maxLevel<1||maxLevel>20)throw std::runtime_error("planetTiles needs a pixel error of 0.5..64 and a deepest level of 1..20");if(tileLayer)throw std::runtime_error("planetTiles was already called for this scene");planet::tiles::TileOptions o;o.terrain=std::make_shared<planet::tiles::Terrain>(tileTerrain);o.raster=tileRaster;o.coast=tileCoast;o.pixelError=pixelError;o.maxLevel=maxLevel;o.viewportHeight=1080;auto& w=planetOf();tileLayer=planet::tiles::addTiles(w,*value,o);}
-    double planetHeight(double lon,double lat){planetPlace3(lon,lat,0,"planetHeight");return planet::tiles::Terrain(tileTerrain).height(lon,lat,10);}
+    void planetTiles(double pixelError,int maxLevel){planetFinite(pixelError,"planetTiles");if(pixelError<0.5||pixelError>64||maxLevel<1||maxLevel>20)throw std::runtime_error("planetTiles needs a pixel error of 0.5..64 and a deepest level of 1..20");if(tileLayer)throw std::runtime_error("planetTiles was already called for this scene");planet::tiles::TileOptions o;o.terrain=cityTerrain();o.raster=tileRaster;if(cityOn&&!o.raster)o.raster=planet::street::groundPaint(cityOpts,cityOpts.edge>0?500.0:0.0);o.coast=tileCoast;o.pixelError=pixelError;o.maxLevel=maxLevel;o.viewportHeight=1080;auto& w=planetOf();tileLayer=planet::tiles::addTiles(w,*value,o);if(cityOn){cityOpts.terrain=o.terrain;planet::street::addStreet(w,*value,cityOpts);}}
+    double planetHeight(double lon,double lat){planetPlace3(lon,lat,0,"planetHeight");return planet::tiles::Terrain(cityTerrainOptions()).height(lon,lat,10);}
     void cameraPlanes(float nearPlane,float farPlane){
 if(!std::isfinite(nearPlane)||!std::isfinite(farPlane)||nearPlane<=0||farPlane<=nearPlane)throw std::runtime_error("camera clipping planes need 0 < near < far"); value->camera.nearPlane=nearPlane; value->camera.farPlane=farPlane; }
     void orthographic(float height){
@@ -7532,6 +7540,9 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("Scene3D","void planetCoast(const string &in scale)",asMETHOD(ScriptScene3D,planetCoast),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","void planetTiles(double pixelError = 3, int maxLevel = 17)",asMETHOD(ScriptScene3D,planetTiles),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","double planetHeight(double lon, double lat)",asMETHOD(ScriptScene3D,planetHeight),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetCity(const string &in archive, bool buildings = true, bool roads = true, bool water = true, bool parks = true, double radius = 4500)",asMETHOD(ScriptScene3D,planetCity),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetCityLook(double night = -1, double litShare = 0.45, int lampLights = 4, bool lamps = true, double floorHeight = 3.2, double edge = 500, bool estimatedRoofs = false)",asMETHOD(ScriptScene3D,planetCityLook),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","void planetCredit(bool on)",asMETHOD(ScriptScene3D,planetCredit),asCALL_THISCALL));
         check(e->RegisterObjectType("PopupCard",0,asOBJ_REF));
         check(e->RegisterObjectBehaviour("PopupCard",asBEHAVE_ADDREF,"void f()",asMETHOD(ScriptPopupCard,addRef),asCALL_THISCALL));
         check(e->RegisterObjectBehaviour("PopupCard",asBEHAVE_RELEASE,"void f()",asMETHOD(ScriptPopupCard,release),asCALL_THISCALL));

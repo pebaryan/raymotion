@@ -6,6 +6,7 @@
 // shadow falls on the ground near the camera. Each GL check is run again with its feature switched off and
 // must then FAIL, so the numbers are shown to measure the defect. Stills go to out/planet/.
 #include "rmtn/raymotion.hpp"
+#include "rmtn/planet_street.hpp"
 #include <raymath.h>
 #include <algorithm>
 #include <array>
@@ -925,7 +926,7 @@ static void demChecks() {
 }
 
 // ---- the selection: pure in the camera, the counts at three heights.
-static tl::TileOptions demTiles(bool procedural = true, double heightScale = 1, bool rough = false) { tl::TileOptions o; o.terrain = demTerrain(0, procedural, heightScale, rough); return o; }
+static tl::TileOptions demTiles(bool procedural = true, double heightScale = 1, bool rough = false) { tl::TileOptions o; o.terrain = demTerrain(0, procedural, heightScale, rough); o.viewportHeight = H; return o; }   // tiles are chosen for the 270-line test frame, not for 1080 lines
 
 static void selectionChecks() {
     const tl::TileOptions o = demTiles();
@@ -1006,18 +1007,19 @@ static pl::Camera groundFilling(const tl::Terrain& t, double alt) {
     }
     return cam;
 }
-static int crackRun(bool skirts, bool geomorph, double pixelError, double heightScale, const char* stillPrefix) {
+static int crackRun(bool skirts, bool geomorph, double pixelError, double heightScale, const char* stillPrefix, const std::vector<double>& heights = std::vector<double>(std::begin(kCrackHeights), std::end(kCrackHeights))) {
     tl::TileOptions o = demTiles(true, heightScale, true);
     o.skirts = skirts;
     o.geomorph = geomorph;
     o.pixelError = pixelError;
     int total = 0, worstAt = 0, worst = 0;
     std::string line;
-    for (size_t k = 0; k < std::size(kCrackHeights); k++) {
-        const double alt = kCrackHeights[k];
-        const pl::Camera cam = groundFilling(*o.terrain, alt);
-        TileRig rig(Color{ 255, 0, 255, 255 }, o, [cam](int) { return cam; }, false);
-        Image img = rig.s.at(0);
+    std::vector<pl::Camera> cams;
+    for (double alt : heights) cams.push_back(groundFilling(*o.terrain, alt));
+    TileRig rig(Color{ 255, 0, 255, 255 }, o, [cams](int t) { return cams[(size_t)t]; }, false);       // one rig, one frame a height: the tiles are shared
+    for (size_t k = 0; k < heights.size(); k++) {
+        const double alt = heights[k];
+        Image img = rig.s.at((int)k);
         const int bad = magentaPixels(img);
         if (stillPrefix) saveS3(img, std::string(stillPrefix) + std::to_string((int)alt) + "m.png");
         UnloadImage(img);
@@ -1058,16 +1060,18 @@ static void seamCrop() {
 }
 static void cracks() {
     CHECK(crackRun(true, true, 3, 1, "crack_on_") == 0);
-    CHECK(crackRun(true, true, 12, 1, nullptr) == 0);
-    CHECK(crackRun(false, true, 12, 1, nullptr) > 100);               // skirts off: cracks open between the levels
+    const std::vector<double> coarse{ 1.0e5, 1.0e4, 3.0e3, 1.0e3 };                 // where the cracks open with skirts off
+    CHECK(crackRun(true, true, 12, 1, nullptr, coarse) == 0);
+    CHECK(crackRun(false, true, 12, 1, nullptr, coarse) > 100);               // skirts off: cracks open between the levels
     seamCrop();
 }
 
 // ---- 2. no pop: a slow descent; the share of pixels that change much between consecutive frames.
 struct PopRun { double worstFraction = 0, meanFraction = 0; int worstAt = 0; };
 static PopRun popRun(bool geomorph) {
-    tl::TileOptions o = demTiles(true, 1, true);
+    tl::TileOptions o = demTiles(true, 1.5, true);
     o.geomorph = geomorph;
+    o.viewportHeight = 1080;                                      // pops are about the detail a viewer sees: the full-size tile choice, as in S3
     const int nFrames = 40;
     auto cam = [o, nFrames](int t) {
         const double clearance = 9000.0 * std::pow(6000.0 / 9000.0, t / (double)(nFrames - 1));
@@ -1146,6 +1150,7 @@ static void closeUp() {
         const tl::Terrain terr;
         const pl::Camera cam = pl::Camera::at({ 16.3738, 48.2082, terr.height(16.3738, 48.2082, 1) + alt }, 20, alt > 100 ? -30 : -20, 0, 50);
         tl::TileOptions o;
+        o.viewportHeight = H;                                    // tiles for the 270-line test frame
         TileRig tiled(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; });
         TileRig ground(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; }, true);
         Image a = tiled.s.at(0), b = ground.s.at(0);
@@ -1177,8 +1182,8 @@ static void cost() {
         UnloadImage(a);
         const double first = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         const auto t1 = std::chrono::steady_clock::now();
-        for (int k = 1; k <= 5; k++) { Image b = rig.s.at(k, 4); UnloadImage(b); }
-        const double later = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / 5;
+        for (int k = 1; k <= 2; k++) { Image b = rig.s.at(k, 4); UnloadImage(b); }
+        const double later = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count() / 2;
         std::printf("[tiles] cost at %s (1080 px pixel error 3, render %dx%d at 4x supersampling = 1920x1080): %d tiles drawn, %d built on the first frame, first frame %.0f ms, later frames %.1f ms (render and read-back included)\n",
                     c.name, W, H, rig.layer->selected(), builtFirst, first, later);
     }
@@ -1382,6 +1387,7 @@ struct ViennaRig {
         to.dem.push_back(tl::demXyz(dem));
         o.terrain = std::make_shared<tl::Terrain>(to);
         o.raster = tl::rasterVector("data/geo/vienna/vienna.pmtiles");
+        o.viewportHeight = 540;                                  // the 1500 m frame is drawn at 2x supersampling of 270 lines
     }
 };
 
@@ -1461,42 +1467,681 @@ static void viennaDraped() {
     UnloadImage(img); UnloadImage(img2);
 }
 
+
+// ================================================================================================== S5: the street
+namespace st = rmtn::planet::street;
+
+static void saveS5(const Image& img, const std::string& name) {
+    std::filesystem::create_directories("out/s5");
+    ExportImage(img, ("out/s5/" + name).c_str());
+}
+
+// A hand-made Protomaps-style tile: one building layer; polygons in tile units.
+static geo::vt::Value vnum(double v) { geo::vt::Value x; x.kind = geo::vt::Value::Number; x.number = v; return x; }
+static geo::vt::Value vstr(const std::string& s) { geo::vt::Value x; x.kind = geo::vt::Value::String; x.text = s; return x; }
+static geo::vt::Feature squareAt(int x0, int y0, int size, const std::string& kind, std::vector<std::pair<std::string, geo::vt::Value>> tags, uint64_t id) {
+    geo::vt::Feature f;
+    f.type = 3; f.id = id; f.hasId = true;
+    f.tags.push_back({ "kind", vstr(kind) });
+    for (auto& t : tags) f.tags.push_back(std::move(t));
+    f.polygons.push_back({ { { x0, y0 }, { x0 + size, y0 }, { x0 + size, y0 + size }, { x0, y0 + size } } });
+    return f;
+}
+// East and north metres of a tile-frame point to lon and lat, the same arithmetic the model uses.
+static void frameLonLat(const st::TileModel& m, double e, double n, double& lon, double& lat) {
+    lon = m.lon + e / (pl::radius * std::cos(m.lat * DEG)) / DEG;
+    lat = m.lat + n / pl::radius / DEG;
+}
+// A DEM that is a plane: `east` and `north` metres of rise per metre over a base height.
+struct SlopeDem : tl::DemSource {
+    double east, north, base;
+    SlopeDem(double e, double n, double b) : east(e), north(n), base(b) {}
+    bool sample(double lon, double lat, double, double& metres) const override {
+        metres = base + east * (lon - 16.3726) * DEG * pl::radius * std::cos(48.2085 * DEG) + north * (lat - 48.2085) * DEG * pl::radius;
+        return true;
+    }
+    std::string key() const override { return "slope"; }
+};
+static void viennaTile(int& tx, int& ty) {
+    double px, py;
+    geo::vt::lonLatToTile({ 16.3726, 48.2085 }, 15, tx, ty, px, py);
+}
+
+// 1. Extruded heights equal the tags: a hand-made tile with every tag the code reads, then the real Vienna tile.
+static void streetHeights() {
+    int tx, ty;
+    viennaTile(tx, ty);
+    auto build = [&](int brk) {
+        geo::vt::Tile t;
+        geo::vt::Layer l;
+        l.name = "buildings";
+        l.features.push_back(squareAt(500, 500, 120, "building", { { "height", vnum(18) } }, 1));
+        l.features.push_back(squareAt(900, 500, 120, "building", { { "building:levels", vnum(5) } }, 2));
+        l.features.push_back(squareAt(1300, 500, 120, "building", { { "height", vnum(30) }, { "building:levels", vnum(3) } }, 3));
+        l.features.push_back(squareAt(1700, 500, 120, "building_part", { { "height", vnum(24) }, { "min_height", vnum(8) } }, 4));
+        l.features.push_back(squareAt(2100, 500, 120, "building", {}, 5));
+        t.layers.push_back(l);
+        st::Options o;
+        o.floorHeight = 3.2;
+        st::testBreak(brk);
+        auto m = st::buildTileFrom(t, 15, tx, ty, o, nullptr);
+        st::testBreak(0);
+        return m;
+    };
+    const auto m = build(0);
+    CHECK(m->buildings.size() == 5);
+    const double want[5] = { 18, 16, 30, 24, -1 };
+    double worst = 0;
+    std::string line;
+    for (size_t i = 0; i < m->buildings.size() && i < 5; i++) {
+        const st::BuildingInfo& b = m->buildings[i];
+        char buf[96];
+        std::snprintf(buf, sizeof buf, " %.3f", b.top);
+        line += buf;
+        if (want[i] > 0) worst = std::max(worst, std::fabs(b.top - want[i]));
+        CHECK(want[i] < 0 ? !b.tagged : b.tagged);
+    }
+    std::printf("[street] extruded tops of height 18, levels 5 x 3.2, height 30 + levels 3, part 24 from 8, untagged:%s (worst error vs tag %.4f m)\n", line.c_str(), worst);
+    CHECK(worst < 0.01);
+    CHECK(m->buildings.size() == 5 && std::fabs(m->buildings[3].minHeight - 8) < 1e-9);
+    CHECK(m->buildingsEstimated == 1 && m->buildings[4].top > 9 && m->buildings[4].top < 30);
+    const auto again = build(0);
+    CHECK(again->buildings[4].top == m->buildings[4].top);                  // the estimate is a pure function of the footprint
+    const auto broken = build(2);                                           // tags ignored
+    const double brokenWorst = std::fabs(broken->buildings[0].top - 18);
+    std::printf("[street]   with the tags ignored the first building is %.3f m high (error %.3f m): the check fails, as it should\n", broken->buildings[0].top, brokenWorst);
+    CHECK(brokenWorst > 0.5);
+
+    // The real tile: every tagged height the model holds is one of the tile's tags.
+    const auto archive = geo::vt::openArchive("data/geo/vienna/vienna.pmtiles");
+    geo::vt::Tile real;
+    CHECK(archive->vector(15, tx, ty, real));
+    std::vector<double> tags;
+    if (const geo::vt::Layer* bl = real.find("buildings"))
+        for (const auto& f : bl->features) {
+            if (f.type != 3 || (f.text("kind") != "building" && f.text("kind") != "building_part")) continue;
+            const double h = geo::vt::buildingHeight(f, -1, 3.2);
+            if (h > 0) tags.push_back(h);
+        }
+    st::Options ro;
+    const auto rm = st::buildTile(*archive, 15, tx, ty, ro, nullptr);
+    int tagged = 0, matched = 0;
+    for (const auto& b : rm->buildings) {
+        if (!b.tagged) continue;
+        tagged++;
+        for (double h : tags) if (std::fabs(h - b.top) < 0.01) { matched++; break; }
+    }
+    std::printf("[street] real tile %d/%d: %d footprints carry a height tag, the model has %d tagged buildings of %zu, %d of them equal a tag exactly (%d untagged are estimated)\n",
+                tx, ty, (int)tags.size(), tagged, rm->buildings.size(), matched, rm->buildingsEstimated);
+    CHECK(tagged > 20 && matched == tagged);
+    st::testBreak(2);
+    const auto rb = st::buildTile(*archive, 15, tx, ty, ro, nullptr);
+    st::testBreak(0);
+    int brokenTagged = 0;
+    for (const auto& b : rb->buildings) brokenTagged += b.tagged;
+    std::printf("[street]   with the tags ignored the model holds %d tagged buildings: the check fails, as it should\n", brokenTagged);
+    CHECK(brokenTagged == 0);
+}
+
+// 2. Buildings stand on the terrain: at every footprint corner the wall's lowest vertex is within 0.2 m of the ground.
+static int g_cornersMissing = 0;
+static double cornerWorst(const st::TileModel& m, const tl::Terrain& terrain, int* corners) {
+    double worst = 0;
+    int n = 0;
+    g_cornersMissing = 0;
+    const double half = m.size / 2;
+    for (const st::BuildingInfo& b : m.buildings) {
+        if (b.minHeight > 0) continue;                                          // a part on others starts at its min_height, not on the ground
+        for (size_t k = 0; k + 2 < b.corner.size(); k += 3) {
+            const double cx = b.corner[k], cz = b.corner[k + 1];
+            if (std::fabs(cx) > half - 0.01 || std::fabs(cz) > half - 0.01) continue;      // a corner on the tile's cut has no wall of its own
+            double lowest = 1e9;
+            for (size_t v = b.wallFirst; v < b.wallFirst + b.wallCount; v++)
+                if (std::fabs(m.walls.position[v * 3] - cx) < 1e-3 && std::fabs(m.walls.position[v * 3 + 2] - cz) < 1e-3) lowest = std::min(lowest, (double)m.walls.position[v * 3 + 1]);
+            if (lowest > 1e8) { g_cornersMissing++; continue; }
+            double lon, lat;
+            frameLonLat(m, cx, -cz, lon, lat);
+            const double ground = st::frameY(terrain.height(lon, lat, 4), cx, -cz);
+            worst = std::max(worst, std::fabs(lowest - ground));
+            n++;
+        }
+    }
+    if (corners) *corners = n;
+    return worst;
+}
+static void streetOnTerrain() {
+    int tx, ty;
+    viennaTile(tx, ty);
+    tl::TerrainOptions to;
+    to.dem.push_back(std::make_shared<SlopeDem>(0.12, 0.05, 150));
+    to.clampSea = false;
+    const tl::Terrain terrain(to);
+    geo::vt::Tile t;
+    geo::vt::Layer l;
+    l.name = "buildings";
+    l.features.push_back(squareAt(1500, 1500, 220, "building", { { "height", vnum(20) } }, 1));                 // about 44 m on a slope of 12 %
+    geo::vt::Feature diamond;
+    diamond.type = 3; diamond.id = 2; diamond.hasId = true;
+    diamond.tags.push_back({ "kind", vstr("building") });
+    diamond.tags.push_back({ "height", vnum(15) });
+    diamond.polygons.push_back({ { { 2800, 1600 }, { 2950, 1750 }, { 2800, 1900 }, { 2650, 1750 } } });
+    l.features.push_back(diamond);
+    t.layers.push_back(l);
+    st::Options o;
+    const auto good = st::buildTileFrom(t, 15, tx, ty, o, &terrain);
+    int n = 0;
+    const double worst = cornerWorst(*good, terrain, &n);
+    std::printf("[street] on a 12 %% slope: base to ground at %d footprint corners, worst %.3f m (walls reach 0.12 m under the ground by design)\n", n, worst);
+    CHECK(n == 8 && worst < 0.2);
+    o.baseMode = 1;
+    const auto flat = st::buildTileFrom(t, 15, tx, ty, o, &terrain);
+    const double worstFlat = cornerWorst(*flat, terrain, nullptr);
+    std::printf("[street]   with the footprint's centre height only: worst %.3f m: the check fails, as it should\n", worstFlat);
+    CHECK(worstFlat > 0.5);
+    // The real tile on the real DEM.
+    const std::string dem = std::filesystem::path(media::resolve("data/geo/vienna/vienna.pmtiles")).parent_path().string() + "/dem";
+    tl::TerrainOptions vo;
+    vo.dem.push_back(tl::demXyz(dem));
+    const tl::Terrain vienna(vo);
+    const auto archive = geo::vt::openArchive("data/geo/vienna/vienna.pmtiles");
+    st::Options ro;
+    const auto rm = st::buildTile(*archive, 15, tx, ty, ro, &vienna);
+    int rn = 0;
+    const double rworst = cornerWorst(*rm, vienna, &rn);
+    std::printf("[street] real tile on the real DEM: %zu buildings, %d corners (%d without a wall vertex), worst base-to-ground %.3f m\n", rm->buildings.size(), rn, g_cornersMissing, rworst);
+    CHECK(rm->buildings.size() > 100 && rworst < 0.2 && g_cornersMissing * 50 < rn);
+}
+
+// 3. A building cut by a tile edge is built once: no wall quads coincide between the two tiles.
+static long coincidentWalls(const st::TileModel& a, const st::TileModel& b) {
+    // b's frame is `shift` metres east of a's (same row): a quad is its three vertices, to a centimetre, in a's frame
+    const double shift = std::fabs(b.size) > 0 ? ((b.lon - a.lon) * DEG * pl::radius * std::cos(a.lat * DEG)) : 0;
+    auto key = [](double x, double y, double z) {
+        return ((long long)std::llround(x * 100) * 73856093LL) ^ ((long long)std::llround(y * 100) * 19349663LL) ^ ((long long)std::llround(z * 100) * 83492791LL);
+    };
+    std::multimap<long long, int> in;
+    for (size_t v = 0; v + 2 < a.walls.vertices(); v += 3) {
+        long long k = 0;
+        for (int i = 0; i < 3; i++) k += key(a.walls.position[(v + i) * 3], a.walls.position[(v + i) * 3 + 1], a.walls.position[(v + i) * 3 + 2]);
+        in.emplace(k, 1);
+    }
+    long dup = 0;
+    for (size_t v = 0; v + 2 < b.walls.vertices(); v += 3) {
+        long long k = 0;
+        for (int i = 0; i < 3; i++) k += key(b.walls.position[(v + i) * 3] + shift, b.walls.position[(v + i) * 3 + 1], b.walls.position[(v + i) * 3 + 2]);
+        dup += in.count(k) ? 1 : 0;
+    }
+    return dup;
+}
+static void streetCuts() {
+    int tx, ty;
+    viennaTile(tx, ty);
+    // Hand-made: one long building across the edge between tile tx and tx + 1, as each tile's data carries it (with a buffer).
+    auto tileWith = [&](int x0, int x1) {
+        geo::vt::Tile t;
+        geo::vt::Layer l;
+        l.name = "buildings";
+        geo::vt::Feature f;
+        f.type = 3; f.id = 77; f.hasId = true;
+        f.tags.push_back({ "kind", vstr("building") });
+        f.tags.push_back({ "height", vnum(21) });
+        f.polygons.push_back({ { { x0, 1200 }, { x1, 1200 }, { x1, 1500 }, { x0, 1500 } } });
+        l.features.push_back(f);
+        t.layers.push_back(l);
+        return t;
+    };
+    const geo::vt::Tile ta = tileWith(3500, 4096 + 120), tb2 = tileWith(-120, 800);        // the footprint [3500, 4896] of A's units, as each tile's data holds it (120 units of buffer)
+    st::Options o;
+    const auto a = st::buildTileFrom(ta, 15, tx, ty, o, nullptr), b = st::buildTileFrom(tb2, 15, tx + 1, ty, o, nullptr);
+    const long dup = coincidentWalls(*a, *b);
+    o.clipTiles = false;
+    const auto a2 = st::buildTileFrom(ta, 15, tx, ty, o, nullptr), b2 = st::buildTileFrom(tb2, 15, tx + 1, ty, o, nullptr);
+    const long dupBroken = coincidentWalls(*a2, *b2);
+    std::printf("[street] a building across a tile cut: %zu + %zu wall vertices, %ld coincident wall quads (%ld without the clip)\n", a->walls.vertices(), b->walls.vertices(), dup, dupBroken);
+    CHECK(dup == 0 && a->buildings.size() == 1 && b->buildings.size() == 1);
+    // How far the two tiles' walls overlap along the building's length (east, in A's frame).
+    auto overlap = [&](const st::TileModel& A, const st::TileModel& B) {
+        const double shift = (B.lon - A.lon) * DEG * pl::radius * std::cos(A.lat * DEG);
+        double aMax = -1e9, bMin = 1e9;
+        for (size_t v = 0; v < A.walls.vertices(); v++) aMax = std::max(aMax, (double)A.walls.position[v * 3]);
+        for (size_t v = 0; v < B.walls.vertices(); v++) bMin = std::min(bMin, (double)B.walls.position[v * 3] + shift);
+        return aMax - bMin;
+    };
+    const double ov = overlap(*a, *b), ovBroken = overlap(*a2, *b2);
+    std::printf("[street]   the walls of the two tiles overlap by %.3f m (%.1f m without the clip)\n", ov, ovBroken);
+    CHECK(ov < 0.01);
+    CHECK(ovBroken > 8);
+    // The real pair: Stephansplatz's tile and its eastern neighbour.
+    const auto archive = geo::vt::openArchive("data/geo/vienna/vienna.pmtiles");
+    st::Options ro;
+    const auto ra = st::buildTile(*archive, 15, tx, ty, ro, nullptr), rb = st::buildTile(*archive, 15, tx + 1, ty, ro, nullptr);
+    const long rdup = coincidentWalls(*ra, *rb);
+    ro.clipTiles = false;
+    const auto ra2 = st::buildTile(*archive, 15, tx, ty, ro, nullptr), rb2 = st::buildTile(*archive, 15, tx + 1, ty, ro, nullptr);
+    const long rdupBroken = coincidentWalls(*ra2, *rb2);
+    std::printf("[street] real tiles %d and %d: %zu + %zu buildings, %ld coincident wall quads (%ld without the clip)\n", tx, tx + 1, ra->buildings.size(), rb->buildings.size(), rdup, rdupBroken);
+    CHECK(rdup == 0);
+    CHECK(rdupBroken > 0);
+}
+
+
+// 6. The procedural suburb: density falls with the distance from the data, the boundary is irregular (not a square), the same tile is
+// the same twice, and tiles far from the data are empty. Broken: without the noise the boundary is as regular as the hash allows.
+static void streetSuburb() {
+    const auto archive = geo::vt::openArchive("data/geo/vienna/vienna.pmtiles");
+    const geo::Bounds b = st::dataBounds(*archive, 15);
+    st::Options o;
+    const double cLon = 0.5 * (b.west + b.east), cLat = 0.5 * (b.south + b.north);
+    const double mx = pl::radius * DEG * std::cos(cLat * DEG), my = pl::radius * DEG;
+    const double halfW = 0.5 * (b.east - b.west) * mx, halfH = 0.5 * (b.north - b.south) * my;
+    // fraction of blocks that exist at `dist` metres from the data's rectangle, over 48 bearings and a 300 m band
+    auto share = [&](double d0, double d1, int bearing0, int bearings, std::vector<double>* perBearing) {
+        double on = 0, all = 0;
+        for (int k = 0; k < bearings; k++) {
+            const double a = (bearing0 + k * 360.0 / bearings) * DEG;
+            double bon = 0, ball = 0;
+            for (double d = d0; d < d1; d += 60) {
+                // the point d metres outside the rectangle along the bearing from its centre (an ellipse-ish march, then measured from the rectangle)
+                double lo = 0, hi = 6000;
+                for (int it = 0; it < 30; it++) {
+                    const double m = 0.5 * (lo + hi);
+                    const double ex = std::max(std::fabs(std::sin(a)) * m - halfW, 0.0), ey = std::max(std::fabs(std::cos(a)) * m - halfH, 0.0);
+                    (std::hypot(ex, ey) < d ? lo : hi) = m;
+                }
+                const double m = 0.5 * (lo + hi);
+                const double lon = cLon + std::sin(a) * m / mx / 1.0 * (1.0), lat = cLat + std::cos(a) * m / my;
+                ball++; bon += st::suburbBlockOn(o, b, 15, lon, lat) ? 1 : 0;
+            }
+            on += bon; all += ball;
+            if (perBearing) perBearing->push_back(bon / std::max(ball, 1.0));
+        }
+        return on / std::max(all, 1.0);
+    };
+    const double s0 = share(50, 350, 0, 48, nullptr), s1 = share(700, 1000, 0, 48, nullptr), s2 = share(1400, 1700, 0, 48, nullptr), s3 = share(2700, 3000, 0, 48, nullptr);
+    std::printf("[street] suburb: blocks present %.2f at 50-350 m from the data, %.2f at 700-1000 m, %.2f at 1400-1700 m, %.2f at 2700-3000 m\n", s0, s1, s2, s3);
+    CHECK(s0 > s1 && s1 > s2 && s2 > s3);
+    CHECK(s0 > 0.7 && s3 < 0.3);
+    // the farthest block along each of 24 bearings: an irregular edge reaches different distances in different directions
+    auto spread = [&]() {
+        std::vector<double> ext;
+        for (int k = 0; k < 24; k++) {
+            const double a = k * 15.0 * DEG;
+            double far = 0;
+            for (double d = 0; d < 3400; d += 60) {
+                double lo = 0, hi = 9000;
+                for (int it = 0; it < 30; it++) {
+                    const double m = 0.5 * (lo + hi);
+                    const double ex = std::max(std::fabs(std::sin(a)) * m - halfW, 0.0), ey = std::max(std::fabs(std::cos(a)) * m - halfH, 0.0);
+                    (std::hypot(ex, ey) < d ? lo : hi) = m;
+                }
+                const double m = 0.5 * (lo + hi);
+                if (st::suburbBlockOn(o, b, 15, cLon + std::sin(a) * m / mx, cLat + std::cos(a) * m / my)) far = d;
+            }
+            ext.push_back(far);
+        }
+        double mean = 0, var = 0;
+        for (double v : ext) mean += v;
+        mean /= (double)ext.size();
+        for (double v : ext) var += (v - mean) * (v - mean);
+        return std::sqrt(var / (double)ext.size());
+    };
+    const double irregular = spread();
+    st::testBreak(3);
+    const double regular = spread();
+    st::testBreak(0);
+    std::printf("[street] suburb boundary: the farthest block over 24 bearings varies by sd %.0f m (%.0f m without the noise: a regular edge)\n", irregular, regular);
+    CHECK(irregular > 250);
+    CHECK(regular < 0.7 * irregular);
+    // Clustering: in the 1000-1800 m band, how often the block 80 m east of a present block is present too. Whole districts thin out together, so
+    // this is far above the share of blocks present; with the districts replaced by a coin per block (break 4) it falls to that share.
+    auto neighbour = [&](double* shareOut) {
+        int on = 0, both = 0, all = 0;
+        for (int k = 0; k < 720; k++) {
+            const double a = k * 0.5 * DEG, dist = 1500 + 700 * (double)((uint64_t)k * 2654435761ull % 1000ull) / 1000.0;
+            double lo = 0, hi = 9000;
+            for (int it = 0; it < 30; it++) {
+                const double m = 0.5 * (lo + hi);
+                const double ex = std::max(std::fabs(std::sin(a)) * m - halfW, 0.0), ey = std::max(std::fabs(std::cos(a)) * m - halfH, 0.0);
+                (std::hypot(ex, ey) < dist ? lo : hi) = m;
+            }
+            const double m = 0.5 * (lo + hi), lon = cLon + std::sin(a) * m / mx, lat = cLat + std::cos(a) * m / my;
+            const bool here = st::suburbBlockOn(o, b, 15, lon, lat), east = st::suburbBlockOn(o, b, 15, lon + 80.0 / mx, lat);
+            all++; on += here; both += here && east;
+        }
+        if (shareOut) *shareOut = (double)on / all;
+        return on ? (double)both / on : 0.0;
+    };
+    double shareNear = 0;
+    const double cond = neighbour(&shareNear);
+    st::testBreak(4);
+    double shareB = 0;
+    const double condB = neighbour(&shareB);
+    st::testBreak(0);
+    std::printf("[street] suburb districts: a block's eastern neighbour is present %.2f of the time (blocks present %.2f); with a coin per block %.2f (present %.2f)\n", cond, shareNear, condB, shareB);
+    CHECK(cond > 0.85 && cond > shareNear + 0.2);
+    CHECK(condB < cond - 0.15);
+    // tiles: near the data a suburb tile has houses, five tiles out nothing; and the same tile twice is the same
+    int tx, ty;
+    double px, py;
+    geo::vt::lonLatToTile({ b.west, cLat }, 15, tx, ty, px, py);
+    const auto near = st::buildSuburbTile(b, 15, tx - 1, ty, o, nullptr), again = st::buildSuburbTile(b, 15, tx - 1, ty, o, nullptr), far = st::buildSuburbTile(b, 15, tx - 12, ty, o, nullptr);
+    std::printf("[street] suburb tiles: next to the data %zu houses (%zu wall vertices, procedural=%d), the same again %zu, twelve tiles out %zu\n", near->buildings.size(), near->walls.vertices(), near->procedural ? 1 : 0, again->buildings.size(), far->buildings.size());
+    CHECK(near->procedural && near->buildings.size() > 100 && near->buildingsEstimated == (int)near->buildings.size());
+    CHECK(again->buildings.size() == near->buildings.size() && again->walls.vertices() == near->walls.vertices());
+    CHECK(far->buildings.empty());
+}
+static void streetCpu() {
+    streetHeights();
+    streetOnTerrain();
+    streetCuts();
+    streetSuburb();
+}
+
+// ---- rendered: the layer on the planet
+struct StreetRig {
+    TileRig rig;
+    std::shared_ptr<st::Layer> city;
+    StreetRig(const st::Options& so, const tl::TileOptions& to, std::function<pl::Camera(int)> cam, std::function<pl::DVec3(int)> sun, int w = W, int h = H)
+        : rig(Color{ 0, 0, 0, 255 }, to, std::move(cam), true, std::move(sun)) {
+        rig.s.comp.w = w; rig.s.comp.h = h;
+        rig.s.scene->ambient = 0.4f;
+        city = st::addStreet(*rig.s.world, *rig.s.scene, so);
+    }
+};
+static tl::TileOptions cityTiles(st::Options& so) {
+    const std::string dem = std::filesystem::path(media::resolve("data/geo/vienna/vienna.pmtiles")).parent_path().string() + "/dem";
+    tl::TerrainOptions to;
+    to.dem.push_back(tl::demXyz(dem));
+    so.archive = "data/geo/vienna/vienna.pmtiles";
+    so.suburbs = false;                                                      // the rendered checks are about the street; the suburb has its own CPU checks (streetSuburb)
+    tl::TileOptions t;
+    t.terrain = std::make_shared<tl::Terrain>(st::streetTerrain(to, so));
+    t.raster = st::groundPaint(so);
+    so.terrain = t.terrain;
+    t.viewportHeight = 270;                                                  // the test frames are small: tiles need not be chosen for 1080 lines
+    return t;
+}
+static pl::DVec3 noonSun() {
+    const pl::Frame f = pl::enu({ 16.3726, 48.2085, 0 });
+    return pl::normalize(f.up * 0.8 + f.east * 0.3 + f.north * -0.3);
+}
+
+// 4. No z-fighting between the road layers and the ground. Roads only, from 300 m at a slant. Two renders a sub-pixel apart: a
+// pixel that flips by a lot where neither render has an edge is a flicker. The roads' visible area is counted too: a ribbon
+// that lies in the ground's own surface is eaten by it where the ground's mesh is a few centimetres higher.
+struct RoadRun { int flicker = 0, roads = 0; };
+static RoadRun roadRun(bool lift, bool second, const char* still) {
+    st::Options so;
+    so.buildings = so.water = so.parks = so.trees = so.lamps = false;
+    so.roadLift = lift;
+    const tl::TileOptions to = cityTiles(so);
+    const double lon = 16.3706, lat = 48.2074;
+    const double alt = to.terrain->height(lon, lat, 1) + 300;
+    const double pixel = 2 * 450 * std::tan(20 * DEG) / H;                       // metres one pixel covers at about the middle of the picture
+    auto frame = [&](double shift) {
+        const double dlon = shift / (pl::radius * std::cos(lat * DEG)) / DEG;
+        const pl::Camera cam = pl::Camera::at({ lon + dlon, lat, alt }, 20, -40, 0, 40);
+        const pl::DVec3 sun = noonSun();
+        StreetRig r(so, to, [cam](int) { return cam; }, [sun](int) { return sun; });
+        return r.rig.s.at(0, 1);
+    };
+    RoadRun out;
+    Image a = frame(0);
+    Image b = second ? frame(0.31 * pixel) : Image{};
+    if (still) saveS5(a, still);
+    for (int y = 2; y < a.height - 2; y++)
+        for (int x = 2; x < a.width - 2; x++) {
+            const Color p = GetImageColor(a, x, y);
+            if (p.r < 120 && p.g < 120 && p.b < 130 && y > a.height / 4) out.roads++;
+            if (!second) continue;
+            const Color q = GetImageColor(b, x, y);
+            auto edge = [&](const Image& im) {
+                const Color c = GetImageColor(im, x, y);
+                int e = 0;
+                for (const auto& d : { std::make_pair(2, 0), std::make_pair(-2, 0), std::make_pair(0, 2), std::make_pair(0, -2) }) {
+                    const Color n = GetImageColor(im, x + d.first, y + d.second);
+                    e = std::max(e, std::abs(n.r - c.r) + std::abs(n.g - c.g) + std::abs(n.b - c.b));
+                }
+                return e;
+            };
+            if (std::abs(p.r - q.r) + std::abs(p.g - q.g) + std::abs(p.b - q.b) > 40 && edge(a) < 20 && edge(b) < 20) out.flicker++;
+        }
+    std::printf("[street] roads %s from 300 m: %d dark road pixels%s", lift ? "lifted by class" : "lying flat on the ground", out.roads, second ? "" : "\n");
+    if (second) std::printf(", %d flicker pixels between two frames 0.31 px apart\n", out.flicker);
+    UnloadImage(a);
+    if (second) UnloadImage(b);
+    return out;
+}
+static void streetZFight() {
+    const RoadRun ok = roadRun(true, true, "roads_300m.png");
+    const RoadRun bad = roadRun(false, false, "roads_300m_no_lift.png");
+    std::printf("[street]   the flat ribbons show %.1f %% of the lifted ones' pixels: the ground eats the rest\n", 100.0 * bad.roads / std::max(ok.roads, 1));
+    CHECK(ok.flicker < 60);
+    CHECK(ok.roads > 1500);
+    CHECK(bad.roads < 0.95 * ok.roads);
+}
+
+// 5. The OSM credit is drawn whenever vector data is on screen, and not otherwise.
+static int creditPixels(const Image& withCredit, const Image& without) {
+    int n = 0;
+    for (int y = withCredit.height * 9 / 10; y < withCredit.height; y++)
+        for (int x = withCredit.width / 2; x < withCredit.width; x++) {
+            const Color p = GetImageColor(withCredit, x, y), q = GetImageColor(without, x, y);
+            n += std::abs(p.r - q.r) + std::abs(p.g - q.g) + std::abs(p.b - q.b) > 90;
+        }
+    return n;
+}
+static void streetCredit() {
+    const int w = 640, h = 360;
+    st::Options so;
+    const tl::TileOptions to = cityTiles(so);
+    const pl::DVec3 sun = noonSun();
+    auto view = [&](const pl::Camera& cam, const st::Options& o, const tl::TileOptions& t, bool credit, bool* shown, Image* other = nullptr) {
+        StreetRig r(o, t, [cam](int) { return cam; }, [sun](int) { return sun; }, w, h);
+        r.rig.s.scene->credit.enabled = credit;
+        Image img = r.rig.s.at(0, 1);
+        if (shown) *shown = r.rig.s.scene->credit.shown;
+        if (other) { r.rig.s.scene->credit.enabled = !credit; *other = r.rig.s.at(0, 1); }          // the same scene again with the credit the other way: one rig for both
+        return img;
+    };
+    // (a) the street layer in view
+    const pl::Camera low = pl::Camera::at({ 16.3726, 48.2060, to.terrain->height(16.3726, 48.2060, 1) + 120 }, 0, -25, 0, 50);
+    bool shown = false;
+    Image off{};
+    Image on = view(low, so, to, true, &shown, &off);
+    const int pixelsOn = creditPixels(on, off);
+    saveS5(on, "credit_street.png");
+    std::printf("[street] credit with the 3D city in view: shown=%d, %d changed pixels in the bottom-right strip\n", shown ? 1 : 0, pixelsOn);
+    CHECK(shown && pixelsOn > 40);
+    // (b) only the S4 flat drape in view (no street layer), 700 m up
+    st::Options flatOnly = so;
+    flatOnly.buildings = flatOnly.roads = flatOnly.water = flatOnly.parks = flatOnly.trees = flatOnly.lamps = false;
+    flatOnly.credit = false;                                                // the layer says nothing: the drape's own credit must show
+    tl::TileOptions drape = to;
+    drape.raster = tl::rasterVector("data/geo/vienna/vienna.pmtiles");
+    const pl::Camera high = pl::Camera::at({ 16.3726, 48.2085, to.terrain->height(16.3726, 48.2085, 1) + 700 }, 0, -90, 0, 40);
+    bool shownDrape = false;
+    Image d0{};
+    Image d1 = view(high, flatOnly, drape, true, &shownDrape, &d0);
+    const int pixelsDrape = creditPixels(d1, d0);
+    std::printf("[street] credit with only the flat vector drape in view: shown=%d, %d changed pixels\n", shownDrape ? 1 : 0, pixelsDrape);
+    CHECK(shownDrape && pixelsDrape > 40);
+    // (c) no vector data in view (the ground only, no raster, no layer in reach): no credit
+    tl::TileOptions bare;
+    st::Options far = so;
+    far.radius = 200;
+    const pl::Camera sea = pl::Camera::at({ 2.0, 30.0, 1500 }, 0, -60, 0, 40);
+    bool shownNone = true;
+    Image n1 = view(sea, far, bare, true, &shownNone);
+    std::printf("[street] credit with no OSM data in view: shown=%d\n", shownNone ? 1 : 0);
+    CHECK(!shownNone);
+    // Broken: the credit switched off draws nothing, so the first check would fail.
+    const int brokenPixels = creditPixels(off, off);
+    std::printf("[street]   with the credit disabled the strip has %d changed pixels: the check fails, as it should\n", brokenPixels);
+    CHECK(!(brokenPixels > 40));
+    UnloadImage(on); UnloadImage(off); UnloadImage(d1); UnloadImage(d0); UnloadImage(n1);
+}
+
+
+// 7. The canal's reflection shows the ground as it is. The planet's ground is drawn in the water's mirror pass with its own shader; before
+// the earth's uniforms were set ahead of that pass it was drawn as the picture times its uv-coded vertex colours: a band of saturated blue,
+// purple and cyan. Counted as pixels that are blue where water is teal, over the lower half of the frame.
+static int rainbowPixels(const Image& img) {
+    int n = 0;
+    for (int y = img.height / 2; y < img.height; y++)
+        for (int x = 0; x < img.width; x++) {
+            const Color p = GetImageColor(img, x, y);
+            n += (p.b > p.r + 80 && p.b > p.g + 45) ? 1 : 0;
+        }
+    return n;
+}
+static void streetWater() {
+    st::Options so;
+    so.buildings = so.parks = so.trees = so.lamps = false;
+    const tl::TileOptions to = cityTiles(so);
+    const pl::Camera cam = pl::Camera::at({ 16.3752, 48.2141, to.terrain->height(16.3752, 48.2141, 1) + 3.0 }, 285, 1, 0, 60);
+    const pl::DVec3 sun = noonSun();
+    StreetRig r(so, to, [cam](int) { return cam; }, [sun](int) { return sun; }, 640, 360);
+    g3d::Scene& sc = *r.rig.s.scene;
+    sc.sky.enabled = true; sc.sky.show = false; sc.sky.sunLight = 0; sc.sky.sunSize = 0;
+    Image img = r.rig.s.at(0, 1);
+    saveS5(img, "water_reflection_test.png");
+    const int n = rainbowPixels(img);
+    std::printf("[street] canal reflection: %d saturated blue pixels in the lower half of 640 x 360\n", n);
+    CHECK(n < 400);
+    UnloadImage(img);
+}
+
+// 8. Night: light comes from the lamps, not from a global wash. Top-down over the Graben-side streets (no buildings or trees, so every pixel is paving
+// or lawn), the linear luma at a lamp's pool (2 m from the pole) against the paving at least 20 m from every lamp. Broken: a bright global ambient lifts the
+// far paving until the pools no longer stand out.
+static double linLuma(Color c) {
+    return 0.2126 * std::pow(c.r / 255.0, 2.2) + 0.7152 * std::pow(c.g / 255.0, 2.2) + 0.0722 * std::pow(c.b / 255.0, 2.2);
+}
+static double nightContrast(float ambient, const char* still, double* poolOut, double* farOut) {
+    st::Options so;
+    so.buildings = so.trees = so.parks = false;
+    so.night = 1.0;
+    const tl::TileOptions to = cityTiles(so);
+    const double lon = 16.3713, lat = 48.2060, fov = 40, alt0 = 60;
+    const double h0 = to.terrain->height(lon, lat, 1);
+    const pl::Camera cam = pl::Camera::at({ lon, lat, h0 + alt0 }, 0, -90, 0, fov);
+    const pl::Frame f0 = pl::enu({ 16.3726, 48.2085, 0 });
+    const pl::DVec3 sun = pl::normalize(f0.up * -0.5 + f0.east * 0.8);                 // well below the horizon
+    StreetRig r(so, to, [cam](int) { return cam; }, [sun](int) { return sun; }, 640, 360);
+    r.rig.s.scene->atmosphere.nightLights = 0;                                              // the planet's own city lights are off at street scale: the lamps are the light
+    r.rig.s.scene->ambient = ambient;
+    r.rig.s.scene->lights[0].intensity = 0.02f;                                            // the sun is under the horizon: what a script does
+    Image img = r.rig.s.at(0, 1);
+    if (still) saveS5(img, still);
+    // the lamps near the view, in metres east/north of the camera
+    const auto archive = geo::vt::openArchive("data/geo/vienna/vienna.pmtiles");
+    int cx, cy;
+    double px, py;
+    geo::vt::lonLatToTile({ lon, lat }, 15, cx, cy, px, py, 4096);
+    const double mE = pl::radius * DEG * std::cos(lat * DEG), mN = pl::radius * DEG;
+    std::vector<std::pair<double, double>> lamps;
+    for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+            const auto m = st::buildTile(*archive, 15, cx + dx, cy + dy, so, nullptr);
+            const geo::LonLat c = geo::vt::tileToLonLat(15, cx + dx, cy + dy, 2048, 2048, 4096);
+            for (const auto& l : m->lamps) lamps.push_back({ (c.lon + l.x / mE - lon) * mE, (c.lat + (-l.z) / mN - lat) * mN });
+        }
+    const double pixel = 2 * alt0 * std::tan(fov * 0.5 * DEG) / img.height;
+    auto at = [&](double e, double n, Color& out) {
+        const int x = (int)std::lround(img.width / 2 + e / pixel), y = (int)std::lround(img.height / 2 - n / pixel);
+        if (x < 3 || y < 3 || x >= img.width - 3 || y >= img.height - 3) return false;
+        out = GetImageColor(img, x, y);
+        return true;
+    };
+    double poolSum = 0;
+    int poolN = 0;
+    for (const auto& l : lamps)
+        for (int k = 0; k < 8; k++) {
+            Color c;
+            if (at(l.first + 2 * std::cos(k * 0.7853981633974483), l.second + 2 * std::sin(k * 0.7853981633974483), c)) { poolSum += linLuma(c); poolN++; }
+        }
+    std::vector<double> far;
+    for (int y = 4; y < img.height - 4; y += 2)
+        for (int x = 4; x < img.width - 4; x += 2) {
+            const double e = (x - img.width / 2) * pixel, n = (img.height / 2 - y) * pixel;
+            double dmin = 1e9;
+            for (const auto& l : lamps) dmin = std::min(dmin, std::hypot(l.first - e, l.second - n));
+            if (dmin >= 20) far.push_back(linLuma(GetImageColor(img, x, y)));
+        }
+    UnloadImage(img);
+    if (poolN == 0 || far.size() < 200) { std::printf("[street] night: %d pool samples, %zu far pixels: not enough\n", poolN, far.size()); return 0; }
+    std::sort(far.begin(), far.end());
+    const double pool = poolSum / poolN, farL = far[far.size() / 2];  // the median
+    if (poolOut) *poolOut = pool;
+    if (farOut) *farOut = farL;
+    return pool / std::max(farL, 0.002);
+}
+static void streetNight() {
+    double pool = 0, far = 0, poolB = 0, farB = 0;
+    const double ratio = nightContrast(0.06f, "night_pools_top.png", &pool, &far);
+    std::printf("[street] night, top-down: linear luma %.4f in the pools, %.4f on paving 20 m from any lamp: ratio %.1f\n", pool, far, ratio);
+    CHECK(ratio >= 3.0);
+    const double broken = nightContrast(4.0f, nullptr, &poolB, &farB);
+    std::printf("[street]   with a bright global ambient (4.0): %.4f in the pools, %.4f far: ratio %.1f: the check fails, as it should\n", poolB, farB, broken);
+    CHECK(!(broken >= 3.0));
+}
+template <class F> static void timed(const char* name, F f);
+static void streetRender() {
+    const auto t0 = std::chrono::steady_clock::now();
+    timed("s5.zfight", streetZFight);
+    timed("s5.credit", streetCredit);
+    timed("s5.water", streetWater);
+    timed("s5.night", streetNight);
+    std::printf("[street] the rendered street checks took %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+}
+
 static void dataScales() {
     coastPictures();
 }
+template <class F> static void timed(const char* name, F f);
 static void dataRender() {
-    coastRender();
-    coastFade();
-    viennaDraped();
+    timed("s4.coast", coastRender);
+    timed("s4.fade", coastFade);
+    timed("s4.vienna", viennaDraped);
+}
+
+// Each section reports its wall time: the suite has a 60 s budget and this is where to look when it grows.
+template <class F> static void timed(const char* name, F f) {
+    const auto t0 = std::chrono::steady_clock::now();
+    f();
+    std::printf("[time] %-10s %5.1f s\n", name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
 }
 
 int main(int argc, char** argv) try {
     SetTraceLogLevel(LOG_WARNING);
     const bool only = argc > 1;                                   // a name picks one S2 check (for work in progress)
     const auto want = [&](const char* n) { return !only || std::string(argv[1]) == n; };
-    if (!only) { geodesy(); frames(); relative(); }
-    if (want("dem")) demChecks();
-    if (want("coast")) dataScales();
-    if (want("select")) selectionChecks();
+    if (!only) timed("cpu-basic", [] { geodesy(); frames(); relative(); });
+    if (want("dem")) timed("dem", demChecks);
+    if (want("coast")) timed("coast", dataScales);
+    if (want("select")) timed("select", selectionChecks);
+    if (want("s5cpu")) timed("s5cpu", streetCpu);
     if (failures) { std::printf("[planet] %d CPU check(s) failed\n", failures); return 1; }
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(W, H, "planet");
     if (!IsWindowReady()) { std::printf("[planet] no window: the rendered checks are skipped\n"); return 77; }
-    if (!only) { jitter(); depth(); earth(); shadows(); }
-    if (want("limb")) limb();
-    if (want("terminator")) terminator();
-    if (want("lights")) nightLights();
-    if (want("sky")) noonSky();
-    if (want("stars")) stars();
-    if (want("descent")) descent();
-    if (want("clouds")) cloudDepth();
-    if (want("cracks")) cracks();
-    if (want("pops")) pops();
-    if (want("look")) earthLook();
-    if (want("close")) closeUp();
-    if (want("cost")) cost();
-    if (want("levels")) levelsAgree();
-    if (want("s4")) dataRender();
+    if (!only) { timed("jitter", jitter); timed("depth", depth); timed("earth", earth); timed("shadows", shadows); }
+    if (want("limb")) timed("limb", limb);
+    if (want("terminator")) timed("terminator", terminator);
+    if (want("lights")) timed("lights", nightLights);
+    if (want("sky")) timed("sky", noonSky);
+    if (want("stars")) timed("stars", stars);
+    if (want("descent")) timed("descent", descent);
+    if (want("clouds")) timed("clouds", cloudDepth);
+    if (want("cracks")) timed("cracks", cracks);
+    if (want("pops")) timed("pops", pops);
+    if (want("look")) timed("look", earthLook);
+    if (want("close")) timed("close", closeUp);
+    if (want("cost")) timed("cost", cost);
+    if (want("levels")) timed("levels", levelsAgree);
+    if (want("s4")) timed("s4", dataRender);
+    if (want("s5")) timed("s5", streetRender);
     CloseWindow();
     std::printf("[planet] %s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

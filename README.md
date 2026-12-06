@@ -348,6 +348,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   S4 (data at every scale): Natural Earth 50m ships beside 110m (10m via `tools/fetch_geo.py`), the coast on the planet is rasterised per tile at the
   scale the tile needs, and PMTiles/MBTiles readers with an MVT decoder drape OpenStreetMap over the DEM (bundled Vienna sample;
   `examples/scripts/planet_data.as`, `docs/planet.md` S4).
+  S5 (the street): `Scene3D.planetCity` builds the same vector tiles into a 3D city (extruded buildings with lit windows, road
+  ribbons, canal water with reflections, park lawns and trees, street lamps, a soft edge where the data ends; wet streets and snow
+  come from the weather; "(c) OpenStreetMap contributors" is drawn automatically) in `examples/scripts/osm_city.as`,
+  `docs/planet.md` S5.
 * Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show

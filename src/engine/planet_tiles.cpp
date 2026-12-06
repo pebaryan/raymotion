@@ -278,7 +278,8 @@ private:
 class RasterXyz : public RasterSource {
 public:
     using Loader = std::function<std::shared_ptr<Rgba>(int z, long long x, long long y)>;
-    RasterXyz(Pyramid pyr, std::string key, Loader load) : pyr_(pyr), key_(std::move(key)), load_(std::move(load)) {}
+    RasterXyz(Pyramid pyr, std::string key, Loader load, std::string credit = {}) : pyr_(pyr), key_(std::move(key)), load_(std::move(load)), credit_(std::move(credit)) {}
+    std::string credit() const override { return credit_; }
     bool sample(double lon, double lat, double resolution, Color& c) const override {
         if (pyr_.zmax < 0) return false;
         for (int z = pyr_.zoomFor(lat, resolution); z >= pyr_.zmin; z--)
@@ -331,6 +332,7 @@ private:
     Pyramid pyr_;
     std::string key_;
     Loader load_;
+    std::string credit_;
     mutable TileCache<Rgba> cache_;
 };
 
@@ -441,7 +443,7 @@ RasterPtr rasterVector(const std::string& path, const geo::vt::Style& style) {
             out->w = out->h = 256;
             geo::vt::render(data, style, 256, (double)(x & (r - 1)) * extent / (double)r, (double)(y & (r - 1)) * extent / (double)r, (double)extent / (double)(r * 256), metresPerUnit, out->px);
             return out;
-        }));
+        }, "\xC2\xA9 OpenStreetMap contributors"));
     });
 }
 
@@ -1200,6 +1202,12 @@ std::shared_ptr<Layer> addTiles(World& world, g3d::Scene& scene, const TileOptio
         }
         for (size_t i = sel.size(); i < state->objects.size(); i++) state->objects[i]->visible = false;
         const int drawn = (int)sel.size();
+        if (o.raster && sc.credit.enabled) {                 // vector data from OpenStreetMap on screen: its credit
+            const std::string credit = o.raster->credit();
+            bool pictured = false;
+            for (size_t i = 0; i < sel.size() && !pictured; i++) pictured = tileData(cfg, sel[i].id, stamp, built)->hasPicture;
+            if (!credit.empty() && pictured) { sc.credit.shown = true; sc.credit.text = credit; }
+        }
         LayerAccess::set(*state->layer, drawn, built, std::move(sel));
         // The far plane: the horizon of the camera and of the highest ground in view.
         return cam.horizon() + std::sqrt(2 * radius * std::max(hmax, 0.0)) + 100.0;

@@ -4,6 +4,7 @@
 #include "rmtn/media.hpp"
 #include "rmtn/splat.hpp"
 #include "rmtn/draw.hpp"
+#include "rmtn/fonts.hpp"
 #include <raymath.h>
 #include <rlgl.h>
 #include <algorithm>
@@ -213,8 +214,12 @@ bool fieldVertex(vec3 corner, out vec3 pos, out vec3 nrm, out vec4 col) {
 
 // ---- water: the wave sum is shared by the surface's vertices and every fragment's caustics
 const char* WATER_COMMON = R"(
+#ifdef LOG_DEPTH
+uniform float logC;                       // 1 / log2(1 + far): see CUTOUT_FS (declared here first, refrWorld reads it)
+#define LOGC_DECLARED
+#endif
 uniform int waterOn; uniform int waterMode;
-uniform float waterLevel; uniform float waterEye; uniform float waterTime; uniform vec2 waterCentre;
+uniform float waterLevel; uniform float waterEye; uniform float waterTime; uniform vec2 waterCentre; uniform vec2 bodyShift;
 uniform int waveCount; uniform vec4 waveA[8]; uniform vec4 waveB[8];
 // Height of the sea at p and its slope. A wave is (direction.xy, wavenumber, amplitude) and
 // (angular speed, phase, sharpness); sharpness 1 is a sine, more narrows the crests. `foot`
@@ -334,9 +339,10 @@ vec3 foldUp(vec3 r) { return normalize(vec3(r.x, sqrt(r.y * r.y + 0.0036), r.z))
 // The reflection image at uv as linear premultiplied rgb and its coverage (1 where something was drawn),
 // fading out towards the image's edge, where the sky takes over.
 vec4 planarAt(vec2 uv, float lod) {
-    vec4 t = textureLod(reflTex, uv, lod);
+    vec2 uc = clamp(uv, vec2(0.002), vec2(0.998));                     // past the picture's edge the nearest pixel stands in for what is off screen
+    vec4 t = textureLod(reflTex, uc, lod);
     vec3 lin = pow(t.rgb / max(t.a, 1e-3), vec3(2.2)) * t.a;
-    float edge = smoothstep(0.0, 0.05, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    float edge = mix(1.0, smoothstep(0.0, 0.05, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y))), 0.3);   // only a little of it fades to the sky: a full fade drew a white band at the frame's sides
     return vec4(lin, t.a) * edge;
 }
 float refrDepthAt(vec2 uv) {
@@ -344,8 +350,16 @@ float refrDepthAt(vec2 uv) {
     return texelFetch(refrDepth, clamp(ivec2((refrMap.xy + uv * refrMap.zw) * vec2(sz)), ivec2(0), sz - 1), 0).r;
 }
 vec3 refrWorld(vec2 uv, float d) {
+#ifdef LOG_DEPTH
+    // The depth picture is logarithmic (w = exp2(d / logC) - 1, w the view distance along the axis): the point is on the
+    // ray from the eye through the far-plane point of this pixel, at w / far of the way along it.
+    float wv = exp2(d / logC) - 1.0, wf = exp2(1.0 / logC) - 1.0;
+    vec4 cf = refrInvVP * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    return viewPos + (cf.xyz / cf.w - viewPos) * (wv / wf);
+#else
     vec4 c = refrInvVP * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
     return c.xyz / c.w;
+#endif
 }
 // What lies under the surface at this pixel, seen along the refracted ray: linear rgb after the water has
 // absorbed it over the real path, and 1 in .a (0 when the ray meets nothing drawn, so it is deep water).
@@ -598,32 +612,33 @@ const char* WATER_SURFACE_FS = R"(
 // The surface itself, as a straight colour and an alpha to blend over what is behind it.
 vec4 waterSurface() {
     vec2 g;
+    vec2 wxz = fragPos.xz - bodyShift;                    // a body drawn from shape coordinates keeps its waves on its own ground
     // Derivatives first (uniform flow). Waves a few pixels long or less fade out of the normal; the slope
     // variance they took away (waveLost) widens the glint below, so a far chop is a rough sheen, not a pattern.
-    float foot = waterFilter > 0.5 ? max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz))) : 0.0;
+    float foot = waterFilter > 0.5 ? max(length(dFdx(wxz)), length(dFdy(wxz))) : 0.0;
     bool ocean = oceanOn == 1 && waterMode == 1;
     float h, lost, oceanFoam = 0.0;
     if (ocean) {                                   // the spectrum: textures at the mip level of the footprint in the lookup plane
         float footP = waterFilter > 0.5 ? max(length(dFdx(oceanP)), length(dFdy(oceanP))) : 0.0;
         oceanFragment(oceanP, footP, h, g, oceanFoam, lost);
         lost += oceanTail;                         // the spectrum above the finest grid: roughness the grids cannot hold
-        g -= 2.0 * oceanCurve * fragPos.xz;        // the planet's curvature tilts the surface: h = -d^2 / 2R
+        g -= 2.0 * oceanCurve * wxz;        // the planet's curvature tilts the surface: h = -d^2 / 2R
     } else {
-        h = waveHeightLod(fragPos.xz, foot, g);
+        h = waveHeightLod(wxz, foot, g);
         lost = waveLost;
     }
     float dist = length(viewPos - fragPos);
-    if (rippleRate > 0.0) g += rippleSlope(fragPos.xz, max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz))));    // rain rings
+    if (rippleRate > 0.0) g += rippleSlope(wxz, max(length(dFdx(wxz)), length(dFdy(wxz))));    // rain rings
     float wakeFoam = 0.0, wakeMag = 0.0;
     if (wakeCount > 0 || rippleCount > 0) {                    // boats' wakes and dropped stones (Scene::wakes, Scene::ripples)
-        float fp = max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz)));
+        float fp = max(length(dFdx(wxz)), length(dFdy(wxz)));
         vec2 g0 = g;
-        if (wakeCount > 0) wakeField(fragPos.xz, fp, g, wakeFoam);
-        if (rippleCount > 0) g += rippleField(fragPos.xz, fp);
+        if (wakeCount > 0) wakeField(wxz, fp, g, wakeFoam);
+        if (rippleCount > 0) g += rippleField(wxz, fp);
         wakeMag = length(g - g0);
     }
     bool isBody = waterMode == 2;
-    if (isBody && bodyFlow.w > 0.5) g += riverSlope(max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz))), lost);
+    if (isBody && bodyFlow.w > 0.5) g += riverSlope(max(length(dFdx(wxz)), length(dFdy(wxz))), lost);
     // A body reads the opaque scene behind its surface: how deep the water is above what lies under it (the
     // surface's height over where the view ray meets the scene), and that scene's colour there.
     float bedDepth = 1.0e3, edgeFade = 1.0;
@@ -736,9 +751,9 @@ vec4 waterSurface() {
         // Whitecaps from the cascade's map (the share of foam, already band-limited by its mip level), broken up into lace
         // by noise that fades to its mean as it gets finer than a pixel; then spray streaks along the wind.
         float nf1 = 1.0 - smoothstep(0.1, 0.4, foot), nf2 = 1.0 - smoothstep(0.03, 0.12, foot);
-        float n = 0.5 + nf1 * (vnoise(fragPos.xz * 1.3 + waterTime * 0.07) - 0.5) * 0.9 + nf2 * (vnoise(fragPos.xz * 5.3 - waterTime * 0.11) - 0.5) * 0.7;
+        float n = 0.5 + nf1 * (vnoise(wxz * 1.3 + waterTime * 0.07) - 0.5) * 0.9 + nf2 * (vnoise(wxz * 5.3 - waterTime * 0.11) - 0.5) * 0.7;
         float nf3 = 1.0 - smoothstep(0.012, 0.05, foot);
-        n += nf3 * (vnoise(fragPos.xz * 15.0 + waterTime * 0.2) - 0.5) * 0.6;
+        n += nf3 * (vnoise(wxz * 15.0 + waterTime * 0.2) - 0.5) * 0.6;
         // a sharp edge broken into lace: the map's share, pushed through a step whose position the noise moves
         // The map repeats every patch, and a patch holds only a few whitecaps, so a lattice of the same dash would show from
         // above: a slow mask (scales that are not whole patches) takes about half of them out, the rest are made up in the map.
@@ -752,7 +767,7 @@ vec4 waterSurface() {
         foamA = waterFoam * mix(0.9, 0.55, soft) * smoothstep(0.2 - 0.15 * soft - fw, 0.5 + 0.6 * soft + fw, fx);
         if (oceanSpray > 0.0 || oceanStorm > 0.0) {
             vec2 wd = oceanWind, cw = vec2(-wd.y, wd.x);
-            float along = dot(fragPos.xz, wd) - waterTime * 3.0, across = dot(fragPos.xz, cw);
+            float along = dot(wxz, wd) - waterTime * 3.0, across = dot(wxz, cw);
             across += (vnoise(vec2(along * 0.03, across * 0.02)) - 0.5) * 9.0 + (vnoise(vec2(along * 0.11 + 9.0, across * 0.05)) - 0.5) * 3.0;     // the streaks wander sideways, slowly: not ruled lines
             float sfade = 1.0 - smoothstep(0.35, 1.4, foot);
             float st = vnoise(vec2(across * 2.2, along * 0.05)) * 0.65 + vnoise(vec2(across * 5.5, along * 0.14)) * 0.35;
@@ -770,7 +785,7 @@ vec4 waterSurface() {
             }
         }
     } else {
-        float fn = vnoise(fragPos.xz * 2.2 + waterTime * 0.15) * 0.6 + vnoise(fragPos.xz * 7.0) * 0.4;
+        float fn = vnoise(wxz * 2.2 + waterTime * 0.15) * 0.6 + vnoise(wxz * 7.0) * 0.4;
         foamA = waterFoam * smoothstep(0.55, 0.85, crest + (fn - 0.5) * 0.5);
     }
     foamA = max(foamA, wakeFoam);
@@ -814,7 +829,7 @@ vec4 waterSurface() {
     }
     if (isBody) {                                         // the shore: foam in the shallows, a soft edge into the bank
         float e = bodyShore.w;                             // wave energy: 0 calm, 1 rough (the foam grows with it)
-        float shore = bodyShore.z > 0.0 ? bodyShore.z * shoreFoam(bedDepth, bodyShore.y, e, fragPos.xz, foot, waterTime) : 0.0;
+        float shore = bodyShore.z > 0.0 ? bodyShore.z * shoreFoam(bedDepth, bodyShore.y, e, wxz, foot, waterTime) : 0.0;
         float ramp = smoothstep(0.0, 0.08 * bodyShore.y + 0.5 * foot, bedDepth);
         float fa = max(foamA * 0.8, shore * (0.3 + 0.55 * e)) * ramp;       // foam is never opaque on a calm shore
         vec3 foamCol = vec3(clamp(dot(foamLight, vec3(0.3333)), 0.6, 1.0)) * vec3(1.0, 0.995, 0.98);      // white, lit
@@ -943,7 +958,7 @@ void main() {
         return;
     }
     if (waterMode == 2) {                     // a body's surface: flat at its level plus the river's fall, in world coordinates
-        vec4 world = vec4(vertexPosition.x, waterLevel + vertexPosition.y, vertexPosition.z, 1.0);
+        vec4 world = vec4(vertexPosition.x + bodyShift.x, waterLevel + vertexPosition.y, vertexPosition.z + bodyShift.y, 1.0);
         fragPos = world.xyz;
         fragNormal = vertexNormal;            // a river's (speed, heading, width)
         fragColor = vec4(1.0);
@@ -1012,7 +1027,9 @@ const char* CUTOUT_FS = R"(
 // and write depth = log2(1 + w) / log2(1 + far) per fragment, with w = the view distance along the axis
 // (1 / gl_FragCoord.w, perspective-correct). `logC` = 1 / log2(1 + far). Other programs leave it empty.
 #ifdef LOG_DEPTH
+#ifndef LOGC_DECLARED
 uniform float logC;
+#endif
 #define WRITE_LOG_DEPTH() gl_FragDepth = clamp(log2(1.0 + 1.0 / gl_FragCoord.w) * logC, 0.0, 1.0)
 #else
 #define WRITE_LOG_DEPTH()
@@ -1100,7 +1117,7 @@ out vec4 finalColor;
 uniform int earthOn; uniform sampler2D earthMap; uniform sampler2D earthLights; uniform sampler2D cloudTex;
 uniform vec3 earthCentre; uniform vec3 axE; uniform vec3 axU; uniform vec3 axS; uniform vec3 earthSun;
 uniform int earthSunLight; uniform vec3 earthTau; uniform float earthRadius; uniform float earthShin; uniform float earthNight;
-uniform float cloudK; uniform float cloudCover; uniform float cloudH; uniform float earthTexel; uniform float earthGlint; uniform int earthCompare;
+uniform float cloudK; uniform float cloudCover; uniform float cloudH; uniform float earthTexel; uniform float earthGlint; uniform float earthAmb; uniform int earthCompare;
 //@EARTH_SHARED@
 
 // A tangent-space normal map without stored tangents: the frame is rebuilt from the screen
@@ -1556,6 +1573,7 @@ void main() {
             twI *= 1.0 - exp(-20.0 * dot(earthTau, vec3(0.3, 0.59, 0.11)));    // no air, no twilight
             vec3 twc = mix(vec3(0.55, 0.26, 0.10), vec3(0.07, 0.10, 0.18), smoothstep(0.5, 4.0, dep));
             color += diffColor * lightColor[sunI] * twc * twI * 0.16 * (0.55 + 0.45 * earthShade);
+            color += diffColor * mix(groundColor, skyColor, 0.5) * earthAmb * (1.0 - smoothstep(-0.05, 0.1, earthMu));   // the hemisphere light once the sun is down (street layer only)
         } else if (hasEnv == 1) {
             float ndv = max(dot(n, v), 1e-4);
             vec3 r = reflect(-v, n);
@@ -3682,6 +3700,7 @@ void setWaterUniforms(const Scene& s, const Camera& cam) {
     SetShaderValue(lit, K.reflMode, &none, SHADER_UNIFORM_INT);
     SetShaderValue(lit, K.refrMode, &none, SHADER_UNIFORM_INT);
     SetShaderValue(lit, GetShaderLocation(lit, "oceanOn"), &none, SHADER_UNIFORM_INT);
+    { const Vector2 noShift{ 0, 0 }; SetShaderValue(lit, GetShaderLocation(lit, "bodyShift"), &noShift, SHADER_UNIFORM_VEC2); }   // only a body drawn from shape coordinates has one
     if (!on) return;
     const double seconds = frameTime(gpu.frame) / std::max(w.fps, 1.f);   // frames to seconds
     setOceanUniforms(w, cam, seconds);
@@ -5565,6 +5584,7 @@ void setEarthUniforms(const Scene& s) {
     shF(sh, "earthRadius", (float)planet::radius);
     shF(sh, "earthShin", std::clamp(2.f / m2 - 2.f, 20.f, 3000.f));
     shF(sh, "earthGlint", std::max(a.glint, 0.f));
+    shF(sh, "earthAmb", std::max(a.groundAmbient, 0.f));
     shI(sh, "earthCompare", a.compare);
     shF(sh, "earthNight", std::max(a.nightLights, 0.f));
     shF(sh, "cloudK", a.farClouds * farCloudFade(a));
@@ -5710,7 +5730,7 @@ bool validBody(const WaterBody& b) { return b.isRiver() || b.outline.size() >= 3
 // Whether a body can be on screen (its bounding circle against the view cone), and how far it is along the view.
 bool bodyInView(const WaterBody& b, const Camera& cam, float aspect, float* depth = nullptr) {
     const Vector4 e = b.extent();
-    const Vector3 c{ 0.5f * (e.x + e.z), b.level, 0.5f * (e.y + e.w) };
+    const Vector3 c{ 0.5f * (e.x + e.z) + b.anchor.x, b.level, 0.5f * (e.y + e.w) + b.anchor.y };
     const float r = 0.5f * std::hypot(e.z - e.x, e.w - e.y) + 1.f;
     const Matrix view = MatrixLookAt(cam.position, cam.target, safeUp(Vector3Subtract(cam.target, cam.position), cam.upVector));
     const Vector3 p = Vector3Transform(c, view);
@@ -5835,6 +5855,7 @@ void setBodyUniforms(const Scene& s, const Camera& cam, const BodyDraw& d) {
     const Vector4 shore{ std::max(b.edgeSoft, 0.f), std::max(b.foamWidth, 0.01f) * (0.4f + 0.6f * energy), std::clamp(b.shoreFoam, 0.f, 1.f), energy };
     const Vector4 flow{ std::max(b.flowPeriod, 0.2f), std::max(b.ripple, 0.f), std::max(b.rippleLength, 0.05f), b.isRiver() ? 1.f : 0.f };
     SetShaderValue(lit, GetShaderLocation(lit, "bodyShore"), &shore, SHADER_UNIFORM_VEC4);
+    SetShaderValue(lit, GetShaderLocation(lit, "bodyShift"), &b.anchor, SHADER_UNIFORM_VEC2);
     SetShaderValue(lit, GetShaderLocation(lit, "bodyFlow"), &flow, SHADER_UNIFORM_VEC4);
     { const int dbg = s.ground.debug; SetShaderValue(lit, GetShaderLocation(lit, "bodyDebug"), &dbg, SHADER_UNIFORM_INT); }
 }
@@ -6307,7 +6328,9 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     const WetFrame wet = wetFrame(s);
     setWetUniforms(s, wet, precip);
     if (reflect) {
+        if (atmOn) setEarthUniforms(s);                 // the planet's ground is drawn in the mirror with its own shader too (without this it showed the picture times its uv-coded vertex colours)
         renderReflection(s, cam, *cull.mirror, rview, mirrorItems, shadows, envTex, scale, cloudsOn ? &cloudNow : nullptr, vw0, vh0);
+        if (atmOn) releaseEarthUnits();
         // The mirrored clouds use texture unit 7 (CLOUD_LOW_SLOT) and leave it empty, which is where the rain's depth map was bound for
         // the ground's shelter test: without this the whole ground read as sheltered and kept no snow (a water body was enough).
         setWetUniforms(s, wet, precip);
@@ -7406,6 +7429,8 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
     if (s.up) s.up(t, s);
     if (cam.up) cam.up(t, cam);
     for (Light& l : s.lights) if (l.up) l.up(t, l);
+    s.credit.shown = false;                              // the layers whose map data is on screen set it again below
+    s.credit.text.clear();
     if (s.relative) s.relative(t, s, cam);
     Cull cull;
     cull.cam = &cam;
@@ -7462,6 +7487,15 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
         else vp = { c.o.x + vp.x * c.s, c.o.y + vp.y * c.s, vp.width * c.s, vp.height * c.s };
         renderBody(s, cam, vp, target, scale, t, cull);
     });
+    if (s.credit.enabled && s.credit.shown && !s.credit.text.empty()) {      // the map credit, wherever the layers' data is on screen
+        Rectangle vp = viewport;
+        if (vp.width <= 0 || vp.height <= 0) { const Vector2 cs = canvasSize(); vp = { 0, 0, cs.x / std::max(c.s, 1e-4f), cs.y / std::max(c.s, 1e-4f) }; }
+        const float size = std::max(8.f, s.credit.size * vp.height);
+        const Font font = fonts::ui();
+        const Vector2 at{ vp.x + s.credit.x * vp.width, vp.y + s.credit.y * vp.height };
+        dr::text(font, c, s.credit.text.c_str(), { at.x + 1, at.y + 1 }, size, 0, { 0, 0, 0, 150 }, 1.0, 1.0);
+        dr::text(font, c, s.credit.text.c_str(), at, size, 0, s.credit.color, 1.0, 1.0);
+    }
 }
 
 } // namespace g3d

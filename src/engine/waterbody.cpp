@@ -244,7 +244,8 @@ uint64_t waterBodyKey(const WaterBody& b) {
     for (float v : b.width) f(v);
     f(-2.f);
     for (float v : b.levels) f(v);
-    f(b.level); f(b.fall); f(b.flowSpeed); f(b.narrowFaster ? 1.f : 0.f);
+    if (!b.levels.empty()) f(b.level);                       // the mesh depends on the level only through a river's `levels`; a shape moved by `anchor` or `level` keeps its mesh
+    f(b.fall); f(b.flowSpeed); f(b.narrowFaster ? 1.f : 0.f);
     return h;
 }
 
