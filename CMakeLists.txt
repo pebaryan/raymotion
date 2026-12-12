@@ -80,6 +80,8 @@ add_library(rmtn_engine STATIC
   src/engine/planet_street.cpp
   src/engine/planet_street_layer.cpp
   src/engine/planet_labels.cpp
+  src/engine/planet_earth.cpp
+  src/engine/planet_lines.cpp
   src/engine/planet_flight.cpp
   src/engine/atmosphere.cpp
   src/engine/paper_look.cpp

@@ -57,8 +57,20 @@ DemPtr demXyz(const std::string& folder, DemEncoding encoding = DemEncoding::Ter
 // NODATA_value, then the rows from the north. Bilinear between cell centres; covers the whole grid.
 DemPtr demAscii(const std::string& path, int debugBreak = 0);
 
+// The global height grid of `python tools/fetch_geo.py earth` (planet.hpp, "earthdata") as a source that covers the whole
+// planet; null when the file is absent or earthdata::enabled() is false.
+DemPtr globalHeights();
+
 struct TerrainOptions {
     std::vector<DemPtr> dem;                  // the first that covers a place gives its height
+    // Where no `dem` covers, the ground comes from the global grid (`global`, or earthdata's when `globalHeights` is set and the
+    // file is there) with the relief's fine detail added where the grid says the ground is rough; where neither exists, from the
+    // procedural relief. Near the edge of a `dem` (within `seamReach` metres) its heights blend into that ground, so there is
+    // no cliff where the local data ends. Order: DEM, then global grid, then procedural. `procedural = false` leaves no
+    // background at all (a flat globe).
+    DemPtr global;
+    bool globalHeights = true;
+    double seamReach = 12000;                 // metres over which a dem's edge blends into the background (0: a hard edge)
     bool procedural = true;                   // elsewhere: coarse relief over the land mask (illustrative, not data)
     double heightScale = 1;                   // multiplies every height (1 = true; 0 with no DEM: a smooth globe)
     unsigned seed = 1;
@@ -74,12 +86,17 @@ public:
     // Metres above the sphere at (lon, lat). `resolution`: the sample spacing wanted (m), which cuts the procedural
     // octaves finer than it and picks the DEM zoom. Pure: the same inputs always give the same height.
     double height(double lon, double lat, double resolution = 1000) const;
+    // The ground with the `dem` sources left out: the global grid with detail, else the procedural relief (metres, before
+    // heightScale and the sea clamp). What a dem's edge blends into.
+    double background(double lon, double lat, double resolution = 1000) const;
+    bool hasGlobal() const { return global_ != nullptr; }
     // Only the procedural relief, in metres (before heightScale and the sea clamp).
     static double procedural(double lon, double lat, double resolution, unsigned seed, bool cutByResolution = false);
     const TerrainOptions& options() const { return options_; }
     std::string key() const { return key_; }
 private:
     TerrainOptions options_;
+    DemPtr global_;
     std::string key_;
 };
 

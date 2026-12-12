@@ -1610,6 +1610,8 @@ struct Scene {
     // is drawn. planet::labels uses it for the map labels. With `depthPicture.want` the opaque depth of this frame is
     // in `depthPicture` when it runs.
     std::function<void(int t, Scene& self, const Ctx& c, Rectangle viewport)> overlay;
+    // The same, drawn just before `overlay`, so that it lies under it: planet::lines puts rivers and borders here, under the labels.
+    std::function<void(int t, Scene& self, const Ctx& c, Rectangle viewport)> underlay;
     DepthPicture depthPicture;
 
     // Ink lines found in screen space from depth, normals and object boundaries: outer

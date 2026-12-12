@@ -410,6 +410,7 @@ static void cost() {
 }
 
 int main() try {
+    planet::earthdata::enable(false);                                  // the old tests describe the fallback look
     SetTraceLogLevel(LOG_WARNING);
     projection();
     noOverlap();

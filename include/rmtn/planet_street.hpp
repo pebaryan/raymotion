@@ -43,6 +43,11 @@ struct Options {
     bool buildings = true, roads = true, water = true, parks = true, trees = true, lamps = true, windows = true;
     bool suburbs = true;                       // with edge > 0: continue the city past the data by rule (procedural low houses, streets and a tinted ground, thinning out irregularly)
     double suburbReach = 2600;                 // metres past the data over which that continuation fades out
+    // The flat map paint of the ground (groundPaint) is drawn from this zoom of the archive down to its finest (the sample has z0 to 15): coarser
+    // tiles hold only water, parks and land use, so the data area is never a bare square seen from 10 to 60 km. Zoom 13 was the old value (the paint then
+    // started at a few kilometres up). Water is also painted past the data (from the same tiles) when `drapeWater` is set: the Danube is there.
+    int drapeMinZoom = 7;
+    bool drapeWater = true;
     bool estimatedRoofs = false;               // untagged footprints that are rectangles get a gabled or hipped roof (a guess, not data)
     double night = -1;                         // 0 day .. 1 night for lit windows and lamps; -1: from the sun's height at the camera
     float litShare = 0.45f;                    // the share of windows that are lit at full night

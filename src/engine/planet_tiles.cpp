@@ -558,19 +558,83 @@ double Terrain::procedural(double lon, double lat, double resolution, unsigned s
     return ramp * (200.0 + foothills + mask * (relief + 100.0 * mask));
 }
 
+namespace {
+// The global grid is a smooth 4.6 km surface. Where it says the ground is rough (the most it climbs or falls within a cell of
+// where it is), the same ridged octaves as the procedural relief add the detail below 6 km; on plains they add almost nothing.
+// Zero-mean, so the grid's own heights stay the mean heights.
+double fineRelief(double lon, double lat, double resolution, unsigned seed, double relief, bool cutByResolution) {
+    const double cl = std::cos(lat * DEG), x = cl * std::cos(lon * DEG), y = cl * std::sin(lon * DEG), z = std::sin(lat * DEG);
+    const double shortest = (cutByResolution || resolution > 60000.0) ? std::max(2.5 * resolution, 10.0) : 10.0;
+    double range = 0, weight = 1, amp = 1, hills = 0;
+    int k = 0;
+    for (double lambda = 6e3; lambda >= shortest && k < 20; lambda *= 0.5, k++) {
+        const double s = radius / lambda, n = vnoise(x * s, y * s, z * s, seed + 977u + 31u * (unsigned)k);
+        double r = 1.0 - std::fabs(2.0 * n - 1.0);
+        r = 0.8 * r + 0.2 * r * r;
+        r *= weight;
+        weight = std::clamp(r * 2.2, 0.0, 1.0);
+        range += r * amp;
+        hills += (n - 0.5) * amp;
+        amp *= 0.66;
+    }
+    return std::clamp(0.35 * relief, 0.0, 500.0) * (0.6 * (range - 0.55) + 1.0 * hills);
+}
+
+// How far inside the data of `d` the place is, 0 at its edge to 1 `reach` metres in: the nearest edge is found along eight rays
+// (the first uncovered step, then bisection), so the weight is continuous and does not step as a probe crosses the edge.
+double interior(const DemSource& d, double lon, double lat, double resolution, double reach) {
+    if (reach <= 0) return 1;
+    const double my = radius * DEG, mx = my * std::max(std::cos(lat * DEG), 1e-3);
+    double scratch = 0, nearest = reach;
+    bool all = true;
+    for (int k = 0; k < 8; k++) {
+        const double ca = std::cos(k * kPi / 4), sa = std::sin(k * kPi / 4);
+        auto covered = [&](double m) { return d.sample(lon + m * ca / mx, lat + m * sa / my, resolution, scratch); };
+        if (covered(reach)) continue;
+        all = false;
+        double lo = 0, hi = reach;
+        for (int i = 0; i < 12; i++) { const double m = 0.5 * (lo + hi); if (covered(m)) lo = m; else hi = m; }
+        nearest = std::min(nearest, hi);
+    }
+    return all ? 1.0 : smooth(0, reach, nearest);
+}
+} // namespace
+
 Terrain::Terrain(TerrainOptions options) : options_(std::move(options)) {
+    if (options_.procedural) global_ = options_.global ? options_.global : (options_.globalHeights && earthdata::haveHeights() ? globalHeights() : nullptr);
     std::ostringstream k;
-    k << "terrain/2/" << options_.seed << "/" << options_.heightScale << "/" << options_.procedural << "/" << options_.clampSea << "/" << options_.cutByResolution;
+    k << "terrain/3/" << options_.seed << "/" << options_.heightScale << "/" << options_.procedural << "/" << options_.clampSea << "/" << options_.cutByResolution
+      << "/g" << (global_ ? global_->key() : "0") << "/s" << options_.seamReach;
     for (const DemPtr& d : options_.dem) k << "/" << d->key();
     key_ = k.str();
 }
 
+double Terrain::background(double lon, double lat, double resolution) const {
+    if (!options_.procedural) return 0.0;
+    double g = 0;
+    if (!global_ || !global_->sample(lon, lat, resolution, g)) return procedural(lon, lat, resolution, options_.seed, options_.cutByResolution);
+    if (g <= 1.0) return g;
+    // The relief of the grid round here: the largest difference among the cell and its eight neighbours.
+    const double step = 360.0 / 8640.0, cl = std::max(std::cos(lat * DEG), 1e-3);
+    double lo = g, hi = g, v = 0;
+    for (int j = -1; j <= 1; j++)
+        for (int i = -1; i <= 1; i++) {
+            if ((i || j) && global_->sample(lon + i * step / cl, std::clamp(lat + j * step, -89.9, 89.9), resolution, v)) { lo = std::min(lo, v); hi = std::max(hi, v); }
+        }
+    const double rough = smooth(0, 60, g);
+    return g + rough * fineRelief(lon, lat, resolution, options_.seed, hi - lo, options_.cutByResolution);
+}
+
 double Terrain::height(double lon, double lat, double resolution) const {
     double h = 0;
-    bool have = false;
+    const DemSource* used = nullptr;
     for (const DemPtr& d : options_.dem)
-        if (d->sample(lon, lat, resolution, h)) { have = true; break; }
-    if (!have) h = options_.procedural ? procedural(lon, lat, resolution, options_.seed, options_.cutByResolution) : 0.0;
+        if (d->sample(lon, lat, resolution, h)) { used = d.get(); break; }
+    if (!used) h = background(lon, lat, resolution);
+    else if (global_ && options_.seamReach > 0) {                // a local DEM's edge blends into the global ground; with only the procedural relief behind it the edge stays a step (S3)
+        const double w = interior(*used, lon, lat, resolution, options_.seamReach);
+        if (w < 1) { const double b = background(lon, lat, resolution); h = b + w * (h - b); }
+    }
     h *= options_.heightScale;
     return options_.clampSea ? std::max(h, 0.0) : h;
 }

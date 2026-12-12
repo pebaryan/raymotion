@@ -632,6 +632,7 @@ static void dem() {
 }
 
 int main() {
+    planet::earthdata::enable(false);
     SetTraceLogLevel(LOG_WARNING);
     mvtHandBuilt();
     mvtVienna();

@@ -405,12 +405,12 @@ Journey spaceToStreet(const std::string& place, double lon, double lat, const Jo
     }
     const Geo look = offsetBy(j.street.lon, j.street.lat, j.heading, o.ahead);
     const double endPitch = -std::asin(std::clamp(o.eye / o.ahead, 0.0, 0.9)) * RAD;
-    const double mid = j.heading - 30;                                          // the city leg comes in at an angle to the street, and turns
-    const double startHeading = o.startHeading > -360 ? o.startHeading : j.heading - 60;
+    const double startHeading = o.startHeading > -360 ? o.startHeading : 0.0;          // north up through orbit and region: no turn of the picture until the city
     Waypoint orbit{ { j.lon + o.offsetLon, std::clamp(j.lat + o.offsetLat, -85.0, 85.0), 0 }, o.startDistance, startHeading, -90, o.fov };
     Waypoint region{ { j.lon, j.lat, 0 }, o.regionDistance, startHeading, -90, o.fov };
-    Waypoint city{ { look.lon, look.lat, 0 }, o.cityDistance, mid, -62, o.fov };
-    Waypoint block{ { look.lon, look.lat, 0 }, o.blockDistance, j.heading - 10, -17, o.fov };
+    const double cityHeading = o.cityHeading > -360 ? o.cityHeading : startHeading + 0.55 * (j.heading - 10 - startHeading);   // the turn to the street bearing starts in the city leg: just over half of it here, the rest over block and end
+    Waypoint city{ { look.lon, look.lat, 0 }, o.cityDistance, cityHeading, -62, o.fov };
+    Waypoint block{ { look.lon, look.lat, 0 }, o.blockDistance, cityHeading + 0.6 * (j.heading - 10 - cityHeading), -17, o.fov };   // the turn is spread over the three last legs
     Waypoint end{ { look.lon, look.lat, 0 }, o.ahead, j.heading, endPitch, o.fov };
     j.keys = { orbit, region, city, block, end };
     return j;

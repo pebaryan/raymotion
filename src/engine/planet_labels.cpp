@@ -1129,16 +1129,18 @@ Layout layout(const Camera& camera, int width, int height, const Options& option
         for (const Cand& c : fr.cands) if (c.alpha > 0.004) m[c.id] = (float)c.alpha;
     }
     // keep the highest priorities, drawn lowest first
+    // The last fifth of the allowance fades out by rank, so a name does not pop when another rises above it.
     int kept = 0;
-    std::vector<const Cand*> keep;
+    std::vector<std::pair<const Cand*, double>> keep;
     for (const Cand& c : fr.cands) {
         if (c.alpha <= 0.004) continue;
         if (++kept > options.maxLabels) break;
-        keep.push_back(&c);
+        const double lo = 0.8 * options.maxLabels, fade = options.maxLabels > 8 ? 1.0 - smooth(lo, (double)options.maxLabels + 1.0, (double)kept) : 1.0;
+        keep.push_back({ &c, fade });
     }
     for (auto it = keep.rbegin(); it != keep.rend(); ++it) {
-        Placed p = (*it)->out;
-        p.alpha = (float)(*it)->alpha;
+        Placed p = it->first->out;
+        p.alpha = (float)(it->first->alpha * it->second);
         out.labels.push_back(std::move(p));
     }
     return out;

@@ -1,4 +1,4 @@
-// Planet descent -- One unbroken camera move from orbit over Europe to a street in Vienna, with the sky going from black to blue, cloud, wind and map labels
+// Planet descent -- One unbroken camera move from orbit over Europe to a street in Vienna, with the sky going from black to blue, cloud, wind and map labels.
 // Category: 3D
 
 // The space-to-street flight (docs/planet.md, "S7"). One call, planetSpaceToStreet, builds the whole descent for a place:

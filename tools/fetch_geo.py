@@ -4,6 +4,9 @@ Nothing at render time touches the network; the renderer reads the files this wr
 Python standard library only (urllib, gzip, sqlite3, struct): there is nothing to install.
 
     python tools/fetch_geo.py ne10                      Natural Earth 1:10m into assets/data/geo/*-10m.geojson
+    python tools/fetch_geo.py earth                     the whole Earth: colour-8192x4096.jpg (Natural Earth I, public domain) and
+                                                        elevation-8640x4320.png (Terrarium-encoded global heights) in assets/data/geo/earth/
+                                                        (needs numpy and Pillow; about 190 MB of downloads, 25 MB of results)
     python tools/fetch_geo.py dem --bbox W,S,E,N --zoom 8-12 [--out DIR]
                                                         Terrarium DEM tiles (AWS Terrain Tiles) as DIR/z/x/y.png
     python tools/fetch_geo.py osm --bbox W,S,E,N --zoom 0-15 [--source URL_OR_FILE] [--out FILE]
@@ -16,7 +19,8 @@ Python standard library only (urllib, gzip, sqlite3, struct): there is nothing t
 
 Where things go (gitignored, except assets/data/geo/vienna/, which ships with the repo):
     assets/data/geo/countries-10m.geojson ... cities-10m.geojson   geo:: picks them up when present
-    assets/data/geo/downloads/       the raw Natural Earth files
+    assets/data/geo/earth/           the global colour picture and heights (python tools/fetch_geo.py earth)
+    assets/data/geo/downloads/       the raw Natural Earth files and the Terrain Tiles of the global heights
     assets/data/geo/dem/<name>/      Terrarium tiles
     assets/data/geo/osm/<name>.pmtiles   vector extracts
 
@@ -52,6 +56,15 @@ PLACES = {
 LICENCES = {
     "ne": ("Natural Earth", "Public domain. No permission needed; credit is kind: \"Made with Natural Earth.\"\n"
            "    https://www.naturalearthdata.com/about/terms-of-use/"),
+    "earth": ("The whole Earth: colour (Natural Earth I with Shaded Relief and Water) and heights (Terrain Tiles, zoom 5)",
+              "Colour: Natural Earth, public domain (\"All versions of Natural Earth raster + vector map data ... are in the public\n"
+              "    domain ... No permission is needed to use Natural Earth. Crediting the authors is unnecessary.\"), by Tom Patterson\n"
+              "    and Nathaniel Vaughn Kelso; a credit is kind: \"Made with Natural Earth.\"  1:50m, resampled to 8192 x 4096.\n"
+              "    https://www.naturalearthdata.com/about/terms-of-use/\n"
+              "    Heights: the AWS Terrain Tiles at zoom 5, resampled to 8640 x 4320; at that scale they come from the U.S. NOAA ETOPO1\n"
+              "    global relief model and USGS GMTED2010 (both public domain); the credit for the Terrain Tiles is the text under\n"
+              "    [Terrain Tiles on AWS] below. A blue-marble style satellite photograph (NASA Earth Observatory, public domain with a\n"
+              "    credit asked) would also do: put any equirectangular picture over colour-8192x4096.jpg."),
     "dem": ("Terrain Tiles on AWS (Terrarium encoding)",
             "Open data on the AWS Open Data programme. Each source needs its own credit; required text:\n"
             "    ArcticDEM terrain data DEM(s) were created from DigitalGlobe, Inc., imagery and funded under National\n"
@@ -131,6 +144,128 @@ def cmd_ne10(args):
     else:
         say("have    the five *-10m.geojson files (use --force to build them again)")
     licence("ne")
+
+
+# ---------------------------------------------------------------- the whole Earth: colour and heights
+EARTH = os.path.join(GEO, "earth")
+EARTH_COLOUR_URL = "https://naturalearth.s3.amazonaws.com/50m_raster/NE1_50M_SR_W.zip"
+EARTH_COLOUR_FILE = "colour-8192x4096.jpg"
+EARTH_HEIGHT_FILE = "elevation-8640x4320.png"
+
+
+def need_imaging():
+    try:
+        import numpy  # noqa: F401
+        import PIL  # noqa: F401
+    except ImportError:
+        raise SystemExit("earth: this command needs numpy and Pillow (pip install numpy pillow); the other commands need nothing")
+
+
+def deshade(img):
+    """The picture has a north-west hill shading baked in; the renderer lights the real heights from its own sun, so the
+    two would disagree. Keep the colours and the broad tones, and most of the light and dark of the shading is taken out:
+    the brightness is replaced by a blurred copy plus a quarter of what the blur removed."""
+    import numpy as np
+    from PIL import ImageFilter, Image
+    a = np.asarray(img, dtype=np.float32) / 255.0
+    y = a @ np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+    yb = np.asarray(Image.fromarray((y * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(5)), dtype=np.float32) / 255.0
+    y2 = yb + 0.25 * (y - yb)
+    k = np.clip(y2 / np.maximum(y, 1e-3), 0.6, 1.6)[..., None]
+    sea = (a[..., 2] > a[..., 0] * 1.15)[..., None]            # the sea keeps its own tones
+    out = np.where(sea, a, np.clip(a * k, 0, 1))
+    return Image.fromarray((out * 255 + 0.5).astype(np.uint8), "RGB")
+
+
+def earth_colour(args):
+    """Natural Earth I with shaded relief and water (public domain, 1:50m, 10800 x 5400) down to 8192 x 4096."""
+    import zipfile
+    from PIL import Image
+    Image.MAX_IMAGE_PIXELS = None
+    out = os.path.join(EARTH, EARTH_COLOUR_FILE)
+    if os.path.exists(out) and not args.force:
+        say("have    %s" % EARTH_COLOUR_FILE)
+        return
+    zpath = os.path.join(GEO, "downloads", "earth", "NE1_50M_SR_W.zip")
+    if get(EARTH_COLOUR_URL, zpath, False):
+        say("fetched NE1_50M_SR_W.zip (%.1f MB)" % (os.path.getsize(zpath) / 1e6))
+    with zipfile.ZipFile(zpath) as z:
+        name = [n for n in z.namelist() if n.lower().endswith(".tif") and "NE1_50M_SR_W" in n][0]
+        with z.open(name) as f:
+            img = Image.open(f)
+            img.load()
+    img = img.convert("RGB").resize((8192, 4096), Image.LANCZOS)
+    img = deshade(img)
+    os.makedirs(EARTH, exist_ok=True)
+    img.save(out, quality=92, optimize=True)
+    say("wrote   %s (%.1f MB)" % (EARTH_COLOUR_FILE, os.path.getsize(out) / 1e6))
+
+
+def earth_heights(args):
+    """Global heights from the AWS Terrain Tiles (Terrarium) at zoom 5, resampled to an equirectangular 8640 x 4320 grid
+    (0.0417 degrees, about 4.6 km at the equator), kept Terrarium-encoded (R * 256 + G + B / 256 - 32768 metres)."""
+    import io
+    import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
+    from PIL import Image
+    out = os.path.join(EARTH, EARTH_HEIGHT_FILE)
+    if os.path.exists(out) and not args.force:
+        say("have    %s" % EARTH_HEIGHT_FILE)
+        return
+    z = 5
+    n = 1 << z
+    cache = os.path.join(GEO, "downloads", "earth", "terrarium5")
+
+    def one(xy):
+        x, y = xy
+        dest = os.path.join(cache, str(x), "%d.png" % y)
+        for attempt in range(4):
+            try:
+                get(TERRARIUM_URL % (z, x, y), dest, False)
+                return
+            except (urllib.error.URLError, OSError):
+                if attempt == 3:
+                    raise
+    say("fetching %d Terrarium tiles at zoom %d ..." % (n * n, z))
+    with ThreadPoolExecutor(8) as ex:
+        list(ex.map(one, [(x, y) for x in range(n) for y in range(n)]))
+    size = 256 * n
+    merc = np.zeros((size, size), dtype=np.float32)
+    for x in range(n):
+        for y in range(n):
+            t = np.asarray(Image.open(os.path.join(cache, str(x), "%d.png" % y)).convert("RGB"), dtype=np.float32)
+            merc[y * 256:(y + 1) * 256, x * 256:(x + 1) * 256] = t[..., 0] * 256 + t[..., 1] + t[..., 2] / 256 - 32768
+    W, H = 8640, 4320
+    lon = (np.arange(W) + 0.5) / W * 360 - 180
+    lat = 90 - (np.arange(H) + 0.5) / H * 180
+    lat = np.clip(lat, -85.0511, 85.0511)
+    px = (lon + 180) / 360 * size - 0.5
+    py = (0.5 - np.log(np.tan(np.pi / 4 + np.radians(lat) / 2)) / (2 * np.pi)) * size - 0.5
+    x0 = np.clip(np.floor(px).astype(int), 0, size - 1)
+    x1 = np.clip(x0 + 1, 0, size - 1)
+    tx = (px - np.floor(px)).astype(np.float32)
+    y0 = np.clip(np.floor(py).astype(int), 0, size - 1)
+    y1 = np.clip(y0 + 1, 0, size - 1)
+    ty = (py - np.floor(py)).astype(np.float32)
+    h = np.empty((H, W), dtype=np.float32)
+    for r in range(H):
+        a = merc[y0[r]][x0] * (1 - tx) + merc[y0[r]][x1] * tx
+        b = merc[y1[r]][x0] * (1 - tx) + merc[y1[r]][x1] * tx
+        h[r] = a * (1 - ty[r]) + b * ty[r]
+    whole = np.round(np.clip(h + 32768.0, 0, 65535))           # whole metres: a 4.6 km grid needs no more, and the blue channel then compresses to nothing
+    rgb = np.stack([np.floor(whole / 256), np.mod(whole, 256), np.zeros_like(whole)], axis=-1).astype(np.uint8)
+    os.makedirs(EARTH, exist_ok=True)
+    Image.fromarray(rgb, "RGB").save(out, optimize=True)
+    say("wrote   %s (%.1f MB); heights %.0f .. %.0f m" % (EARTH_HEIGHT_FILE, os.path.getsize(out) / 1e6, h.min(), h.max()))
+
+
+def cmd_earth(args):
+    need_imaging()
+    earth_colour(args)
+    earth_heights(args)
+    say("  the engine reads %s and %s from assets/data/geo/earth/ when they are there" % (EARTH_COLOUR_FILE, EARTH_HEIGHT_FILE))
+    licence("earth")
+    licence("dem")
 
 
 # ---------------------------------------------------------------- DEM
@@ -225,7 +360,7 @@ def cmd_city(args):
 
 
 def cmd_licences(_):
-    for key in ("ne", "dem", "osm"):
+    for key in ("ne", "earth", "dem", "osm"):
         licence(key)
 
 
@@ -242,6 +377,7 @@ def main():
             p.add_argument("--zoom", help="a zoom or a range, e.g. 8-12")
 
     common(sub.add_parser("ne10"))
+    common(sub.add_parser("earth"))
     common(sub.add_parser("dem"), True)
     p = sub.add_parser("osm")
     common(p, True)
@@ -263,7 +399,7 @@ def main():
     if args.cmd == "cut":
         args.source = None
         args.cmd = "osm"
-    {"ne10": cmd_ne10, "dem": cmd_dem, "osm": cmd_osm, "city": cmd_city, "info": cmd_info, "licences": cmd_licences}[args.cmd](args)
+    {"ne10": cmd_ne10, "earth": cmd_earth, "dem": cmd_dem, "osm": cmd_osm, "city": cmd_city, "info": cmd_info, "licences": cmd_licences}[args.cmd](args)
 
 
 if __name__ == "__main__":

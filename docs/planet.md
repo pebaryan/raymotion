@@ -785,6 +785,18 @@ The wall in the building test is a synthetic depth picture (the layout's depth i
 - The depth read-back costs a pipeline stall each frame; `occlusion=false` is not exposed to scripts (it only removes the horizon and depth tests).
 - Letters are drawn one by one, so no kerning pairs; the halo is uniform (not a distance field).
 
+## S7b: the region look (whole-Earth files, lines, no data hole)
+
+The descent from 4 s to 12 s was a flat green felt. S7b gives it the real Earth when files are present, and keeps the old look when they are not.
+
+- **`python tools/fetch_geo.py earth`** downloads Natural Earth I (colour, de-shaded) and AWS Terrain Tiles z5 (heights) into `assets/data/geo/earth/` (gitignored; 5.3 MB and 42.3 MB; needs numpy and Pillow). Licences: `assets/data/geo/ATTRIBUTION.md`. The engine uses them when present (`planet::earthdata`); `RM_NO_EARTH_DATA=1` or `earthdata::enable(false)` returns to the fallback look. Colour tints the tile surface at orbit and region scale and fades out below about 150 m a pixel. Heights are DEM, then the global grid, then procedural; the DEM's edge is blended into the global grid over 12 km (`TerrainOptions::seamReach`), so there is no seam.
+- **`planet::lines`** (`planet_lines.hpp`): rivers and country borders (Natural Earth 50m, 10m when fetched) as 2D strokes of a fixed pixel width, windowed by ground resolution, horizon, depth and `avoid` bounds (no river line over the city's own water). `planetSpaceToStreet` turns them on; `planetLines(...)` in scripts.
+- **No data hole:** `street::Options::drapeMinZoom = 7` (was 13) drapes the coarse vector tiles under the city, and `drapeWater` paints their water (the Danube) past the data's edge.
+- **Heading:** north up (`JourneyOptions::startHeading = 0`) through orbit and region; the turn to the street bearing is made over city, block and end (`cityHeading`).
+- **Ground noise:** the broad octaves are domain-warped and rotated and lose contrast at region scale (`calm`).
+- **Tests** (`raymotion_planet_tests s7bcpu` and `s7b`): global height against an independent PNG decode (skipped without the file); no seam at the DEM edge; river width within a band from 15 to 600 km; data-area luma and saturation against its ring at 15 km. Each has a break proof printed with its numbers.
+- **Limits:** no heights south of 85.05 S; heights in half-metre int16; the Natural Earth colour is stylised, not imagery; the lines are an overlay drawn above clouds; lakes come from the existing coast picture; a noisy rim remains round the data square.
+
 ## S7: the flight (`planet::Flight`, `planet::spaceToStreet`)
 
 One camera move from orbit to a street, a pure function of `u` in [0, 1] (the film's own time). Nothing carries from frame to frame: any frame can be

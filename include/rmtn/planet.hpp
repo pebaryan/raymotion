@@ -251,6 +251,33 @@ Raster nightLights(int width, const std::string& image = "");
 Raster cloudCover(int width, unsigned seed);
 } // namespace air
 
+// ---- the whole Earth, from files (0.16 S7b). `python tools/fetch_geo.py earth` writes two pictures into
+// assets/data/geo/earth/ (gitignored, not bundled); the engine uses them when they are there and falls back to
+// the procedural look when they are not:
+//   colour-8192x4096.jpg      equirectangular colour (Natural Earth I, public domain): tints the surface at orbit and
+//                             region scale, fading into the procedural detail near the ground;
+//   elevation-8640x4320.png   equirectangular heights, Terrarium-encoded (R * 256 + G + B / 256 - 32768 m), 0.0417 degrees:
+//                             the terrain's height wherever no local DEM covers (DEM > global grid > procedural).
+namespace earthdata {
+// A process-wide switch (default on). Off: the files are ignored, so a test can compare with the procedural look. It is read
+// when a Terrain is made and each frame by the surface shader.
+bool enabled();
+void enable(bool on);
+bool haveHeights();                          // the elevation file is there (and decodes)
+bool haveColour();                           // the colour file is there
+// Metres above the sphere at (lon, lat): bilinear between the grid's cell centres, longitude wrapping; NaN when absent or
+// disabled. Bathymetry is negative.
+double height(double lon, double lat);
+// The grid's own size and the raw value of cell (x, y), row 0 at the north (tests compare it with an independent decode).
+int heightWidth();
+int heightHeight();
+double heightCell(int x, int y);
+// The colour picture as RGBA8, 8192 x 4096 (empty when absent). Made on each call: the caller keeps what it needs.
+air::Raster colourPicture();
+// Tests only: 1 reads every height one cell to the east, 0 restores.
+void testBreak(int what);
+} // namespace earthdata
+
 // ---- helpers shared with the tests
 
 // The Euler rotation (degrees, Object3D::rotation) that turns an object's +z to `forward` and its +y to `up`

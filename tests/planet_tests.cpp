@@ -7,6 +7,7 @@
 // must then FAIL, so the numbers are shown to measure the defect. Stills go to out/planet/.
 #include "rmtn/raymotion.hpp"
 #include "rmtn/planet_street.hpp"
+#include "rmtn/planet_lines.hpp"
 #include <raymath.h>
 #include <algorithm>
 #include <array>
@@ -2106,6 +2107,176 @@ static void dataRender() {
     timed("s4.vienna", viennaDraped);
 }
 
+// ================================================================ S7b: the whole Earth from files, lines, the data hole
+
+struct EarthOn {                                                   // the data switched on for a block of a test (the suite runs with it off)
+    EarthOn() { pl::earthdata::enable(true); }
+    ~EarthOn() { pl::earthdata::enable(false); pl::earthdata::testBreak(0); }
+};
+
+// 1. The global height lookup against an independent decode of the PNG. Skipped when the file is absent.
+static double decodeCell(const Image& img, int x, int y) {
+    const Color c = GetImageColor(img, ((x % img.width) + img.width) % img.width, std::clamp(y, 0, img.height - 1));
+    return c.r * 256.0 + c.g + c.b / 256.0 - 32768.0;
+}
+static double heightError() {
+    const std::string path = media::resolve("data/geo/earth/elevation-8640x4320.png");
+    Image img = LoadImage(path.c_str());
+    CHECK(img.data != nullptr);
+    double worst = 0;
+    for (int i = 0; i < 40; i++) {
+        const double lon = -179.0 + 358.0 * rnd01(77, i * 3 + 1), lat = -80.0 + 150.0 * rnd01(77, i * 3 + 2);
+        const double fx = (lon + 180) / 360 * img.width - 0.5, fy = (90 - lat) / 180 * img.height - 0.5;
+        const int x0 = (int)std::floor(fx), y0 = (int)std::floor(fy);
+        const double tx = fx - x0, ty = fy - y0;
+        const double a = decodeCell(img, x0, y0) * (1 - tx) + decodeCell(img, x0 + 1, y0) * tx, b = decodeCell(img, x0, y0 + 1) * (1 - tx) + decodeCell(img, x0 + 1, y0 + 1) * tx;
+        worst = std::max(worst, std::fabs(pl::earthdata::height(lon, lat) - (a * (1 - ty) + b * ty)));
+    }
+    UnloadImage(img);
+    return worst;
+}
+static void globalHeights() {
+    EarthOn on;
+    if (!pl::earthdata::haveHeights()) { std::printf("[s7b] global heights: SKIPPED (run tools/fetch_geo.py earth)\n"); return; }
+    const double e = heightError();
+    const double mtBlanc = pl::earthdata::height(6.865, 45.833), plain = pl::earthdata::height(19.5, 47.0), sea = pl::earthdata::height(-30, 30);
+    std::printf("[s7b] global heights: worst error against the decoded PNG over 40 points %.3f m; Mont Blanc %.0f m, Hungarian plain %.0f m, mid-Atlantic %.0f m\n", e, mtBlanc, plain, sea);
+    CHECK(e < 0.6);                                                // half-metre rounding of the int16 grid
+    CHECK(mtBlanc > 2500 && mtBlanc < 5000);
+    CHECK(plain > 50 && plain < 250);
+    CHECK(sea < -1000);
+    pl::earthdata::testBreak(1);                                   // break proof: one cell east
+    const double broken = heightError();
+    pl::earthdata::testBreak(0);
+    std::printf("[s7b]   break (one cell east): worst error %.1f m\n", broken);
+    CHECK(broken > 3.0);
+}
+
+// 2. No seam at the edge of a DEM against the global grid: a box of 300 m inside a 500 m world, walked across its edge.
+struct BoxDem : tl::DemSource {
+    double h;
+    explicit BoxDem(double m) : h(m) {}
+    bool sample(double lon, double lat, double, double& m) const override { if (lon < 12.0 || lon > 12.2 || lat < 47.0 || lat > 47.2) return false; m = h; return true; }
+    std::string key() const override { return "box" + std::to_string(h); }
+};
+struct FlatWorld : tl::DemSource {
+    bool sample(double, double, double, double& m) const override { m = 500; return true; }
+    std::string key() const override { return "flat500"; }
+};
+static double seamJump(double reach) {
+    tl::TerrainOptions to;
+    to.dem.push_back(std::make_shared<BoxDem>(300));
+    to.global = std::make_shared<FlatWorld>();
+    to.seamReach = reach;
+    tl::Terrain t(to);
+    double worst = 0, prev = t.height(12.04, 47.1, 1);
+    for (double lon = 12.04; lon > 11.9; lon -= 0.0002) {          // 14 m a step, across the west edge at 12.0
+        const double h = t.height(lon, 47.1, 1);
+        worst = std::max(worst, std::fabs(h - prev));
+        prev = h;
+    }
+    return worst;
+}
+static void demSeam() {
+    const double jump = seamJump(12000), broken = seamJump(0);
+    std::printf("[s7b] DEM edge against the global grid: largest step between samples 14 m apart %.2f m (the 200 m difference spread over the 12 km reach); with the reach off %.1f m\n", jump, broken);
+    CHECK(jump < 1.5);
+    CHECK(broken > 100);
+}
+
+// 3. Rivers keep a screen width in a band across scales: a long river along a parallel, seen from 15 km up to 600 km.
+static void riverWidth(double* lo, double* hi, int* seen, int viewH) {
+    pl::lines::Options o;
+    o.useData = true; o.borders = false; o.occlusion = false;
+    std::vector<geo::LonLat> river;
+    for (double lon = 6; lon <= 18; lon += 0.05) river.push_back({ lon, 47.0 });
+    o.riverData.push_back(river);
+    *lo = 1e9; *hi = 0; *seen = 0;
+    for (double alt : { 15000.0, 40000.0, 150000.0, 600000.0 }) {
+        const pl::Camera cam = pl::Camera::at({ 12.0, 46.0, alt }, 0, -60, 0, 40);
+        const pl::lines::Layout l = pl::lines::layout(cam, viewH * 16 / 9, viewH, o);
+        for (const auto& s : l.strokes) {
+            bool any = false;
+            for (float a : s.alpha) any |= a > 0.5f;
+            if (!any) continue;
+            (*seen)++;
+            *lo = std::min<double>(*lo, s.width); *hi = std::max<double>(*hi, s.width);
+        }
+    }
+}
+static void riverWidths() {
+    double lo, hi; int seen;
+    riverWidth(&lo, &hi, &seen, 720);
+    const double want = 1.7 * 720 / 1080.0;
+    std::printf("[s7b] river stroke width over 15..600 km: %.2f to %.2f px on 720 lines (%d visible strokes; wanted %.2f)\n", lo, hi, seen, want);
+    CHECK(seen >= 4);
+    CHECK(lo > want * 0.7 && hi < want * 1.4);
+    pl::lines::testBreak(1);                                       // break proof: a width on the ground (3 km)
+    riverWidth(&lo, &hi, &seen, 720);
+    pl::lines::testBreak(0);
+    std::printf("[s7b]   break (3 km wide lines): %.2f to %.2f px\n", lo, hi);
+    CHECK(seen == 0 || hi > want * 3 || lo < want * 0.3);
+}
+
+// 4. The Vienna data area is as rich as its surroundings at 15 km: mean luma and saturation inside the data against a ring around it.
+struct Richness { double luma = 0, sat = 0; int n = 0; };
+static void richness(int drapeMinZoom, Richness* in, Richness* ring, const char* still) {
+    st::Options so;
+    so.archive = "data/geo/vienna/vienna.pmtiles";
+    so.drapeMinZoom = drapeMinZoom;
+    const std::string dem = std::filesystem::path(media::resolve(so.archive)).parent_path().string() + "/dem";
+    tl::TerrainOptions to;
+    to.dem.push_back(tl::demXyz(dem));
+    tl::TileOptions o;
+    o.terrain = std::make_shared<tl::Terrain>(st::streetTerrain(to, so));
+    o.raster = st::groundPaint(so);
+    o.viewportHeight = H;
+    const auto archive = geo::vt::openArchive(so.archive);
+    const geo::Bounds b = st::dataBounds(*archive, archive->info().maxZoom);
+    const double lon0 = 0.5 * (b.west + b.east), lat0 = 0.5 * (b.south + b.north);
+    const pl::Camera cam = pl::Camera::at({ lon0, lat0, o.terrain->height(lon0, lat0, 1) + 15000 }, 0, -90, 0, 40);
+    const pl::DVec3 sun = pl::normalize(pl::enu({ lon0, lat0, 0 }).up * 0.9 + pl::enu({ lon0, lat0, 0 }).east * 0.3);
+    TileRig rig(Color{ 0, 0, 0, 255 }, o, [cam](int) { return cam; }, true, [sun](int) { return sun; });
+    Image img = rig.s.at(0, 1);
+    if (still) saveS4(img, still);
+    const double mx = std::cos(lat0 * DEG) * pl::radius * DEG, my = pl::radius * DEG;
+    *in = Richness(); *ring = Richness();
+    for (int y = 0; y < H; y += 2)
+        for (int x = 0; x < W; x += 2) {
+            pl::DVec3 hit;
+            if (!pixelGround(cam, x, y, hit)) continue;
+            const pl::Geo g = pl::toGeo(hit);
+            const double dE = std::max({ b.west - g.lon, g.lon - b.east, 0.0 }) * mx, dN = std::max({ b.south - g.lat, g.lat - b.north, 0.0 }) * my;
+            const double out = std::max(dE, dN);
+            const bool inside = g.lon > b.west && g.lon < b.east && g.lat > b.south && g.lat < b.north;
+            Richness* r = inside ? in : (out > 700 && out < 3500 ? ring : nullptr);
+            if (!r) continue;
+            const Color c = GetImageColor(img, x, y);
+            const double mxc = std::max({ c.r, c.g, c.b }), mnc = std::min({ c.r, c.g, c.b });
+            r->luma += lumaOf(c); r->sat += mxc > 0 ? (mxc - mnc) / mxc : 0; r->n++;
+        }
+    for (Richness* r : { in, ring }) if (r->n) { r->luma /= r->n; r->sat /= r->n; }
+    UnloadImage(img);
+}
+static void dataHole() {
+    Richness in, ring, in14, ring14;
+    richness(7, &in, &ring, "vienna_15km_drape.png");
+    richness(14, &in14, &ring14, "vienna_15km_nodrape.png");
+    std::printf("[s7b] data area at 15 km: luma %.1f, saturation %.3f (%d px) against the ring %.1f, %.3f (%d px); with the drape from zoom 14: luma %.1f (its ring %.1f), saturation %.3f\n",
+                in.luma, in.sat, in.n, ring.luma, ring.sat, ring.n, in14.luma, ring14.luma, in14.sat);
+    CHECK(in.n > 100 && ring.n > 300);
+    CHECK(in.luma / ring.luma > 0.85 && in.luma / ring.luma < 2.0 && std::fabs(in.sat - ring.sat) < 0.12);   // never a dark hollow; the paper-coloured map is brighter than the green felt, not a different order
+    CHECK(in.luma - in14.luma > 40);                               // break proof: from zoom 14 the data area is the dark hollow again (far darker than with the drape)
+}
+
+static void s7bCpu() {
+    timed("s7b.heights", globalHeights);
+    timed("s7b.seam", demSeam);
+    timed("s7b.rivers", riverWidths);
+    const int b50 = pl::lines::borderSegments(geo::Detail::M50);
+    std::printf("[s7b] border segments at 50m: %d\n", b50);
+    CHECK(b50 > 2000);
+}
 // Each section reports its wall time: the suite has a 60 s budget and this is where to look when it grows.
 template <class F> static void timed(const char* name, F f) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -2114,6 +2285,7 @@ template <class F> static void timed(const char* name, F f) {
 }
 
 int main(int argc, char** argv) try {
+    planet::earthdata::enable(false);                                  // the old tests describe the fallback look; the S7b tests enable the data themselves
     SetTraceLogLevel(LOG_WARNING);
     const bool only = argc > 1;                                   // a name picks one S2 check (for work in progress)
     const auto want = [&](const char* n) { return !only || std::string(argv[1]) == n; };
@@ -2122,6 +2294,7 @@ int main(int argc, char** argv) try {
     if (want("coast")) timed("coast", dataScales);
     if (want("select")) timed("select", selectionChecks);
     if (want("s5cpu")) timed("s5cpu", streetCpu);
+    if (want("s7bcpu")) timed("s7bcpu", s7bCpu);
     if (failures) { std::printf("[planet] %d CPU check(s) failed\n", failures); return 1; }
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
     InitWindow(W, H, "planet");
@@ -2142,6 +2315,7 @@ int main(int argc, char** argv) try {
     if (want("levels")) timed("levels", levelsAgree);
     if (want("s4")) timed("s4", dataRender);
     if (want("s5")) timed("s5", streetRender);
+    if (want("s7b")) timed("s7b", dataHole);
     CloseWindow();
     std::printf("[planet] %s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

@@ -1283,19 +1283,22 @@ std::shared_ptr<const TileModel> buildSuburbTile(const geo::Bounds& data, int z,
 namespace {
 class CityDem : public tiles::DemSource {
 public:
-    CityDem(std::vector<tiles::DemPtr> base, std::shared_ptr<WaterField> water, geo::Bounds data, double taper, unsigned seed, std::string key)
-        : base_(std::move(base)), water_(std::move(water)), data_(data), taper_(taper), seed_(seed), key_(std::move(key)) {}
+    CityDem(std::vector<tiles::DemPtr> base, std::shared_ptr<WaterField> water, geo::Bounds data, double taper, unsigned seed, bool wide, std::string key)
+        : base_(std::move(base)), water_(std::move(water)), data_(data), taper_(taper), seed_(seed), wide_(wide), key_(std::move(key)) {}
     bool sample(double lon, double lat, double resolution, double& metres) const override {
         const double mx = radius * DEG * std::cos(lat * DEG), my = radius * DEG;
         const double dx = std::max({ (data_.west - lon) * mx, (lon - data_.east) * mx, 0.0 }), dy = std::max({ (data_.south - lat) * my, (lat - data_.north) * my, 0.0 });
         const double d = std::hypot(dx, dy);
-        const double w = taper_ <= 0 ? (d > 0 ? 0.0 : 1.0) : 1.0 - smooth01(0, taper_, d);
+        // With a global height grid behind it the DEM is used wherever it covers: its own edge (tens of kilometres out) blends into the
+        // global ground inside Terrain, so the city does not end in a patch of procedural relief a few kilometres from the data. Without
+        // one (a clean checkout) the DEM tapers into the procedural relief over `taper_` metres past the data, as before.
+        const double w = wide_ ? (taper_ <= 0 && d > 0 ? 0.0 : 1.0) : taper_ <= 0 ? (d > 0 ? 0.0 : 1.0) : 1.0 - smooth01(0, taper_, d);
         if (w <= 0) return false;
         double h = 0;
         bool have = false;
         for (const tiles::DemPtr& s : base_) if (s->sample(lon, lat, resolution, h)) { have = true; break; }
         if (!have) return false;
-        if (water_ && d == 0) h = water_->carve(h, lon, lat);
+        if (water_ && d == 0) h = water_->carve(h, lon, lat);          // the canal is carved inside the data only
         if (w < 1) {
             const double proc = tiles::Terrain::procedural(lon, lat, resolution, seed_);
             h = proc + w * (h - proc);
@@ -1310,6 +1313,7 @@ private:
     geo::Bounds data_;
     double taper_;
     unsigned seed_;
+    bool wide_;
     std::string key_;
 };
 
@@ -1317,12 +1321,18 @@ private:
 class FeatheredPaint : public tiles::RasterSource {
 public:
     std::string credit() const override { return inner_->credit(); }
-    FeatheredPaint(tiles::RasterPtr inner, geo::Bounds data, double feather, std::shared_ptr<WaterField> water, bool suburbs, int zoom, double reach, std::string key)
-        : inner_(std::move(inner)), data_(data), feather_(feather), water_(std::move(water)), suburbs_(suburbs), zoom_(zoom), reach_(reach), key_(std::move(key)) {}
+    FeatheredPaint(tiles::RasterPtr inner, tiles::RasterPtr waterOnly, geo::Bounds data, double feather, std::shared_ptr<WaterField> water, bool suburbs, int zoom, double reach, std::string key)
+        : inner_(std::move(inner)), waterOnly_(std::move(waterOnly)), data_(data), feather_(feather), water_(std::move(water)), suburbs_(suburbs), zoom_(zoom), reach_(reach), key_(std::move(key)) {}
     bool sample(double lon, double lat, double resolution, Color& c) const override {
         const double mx = radius * DEG * std::cos(lat * DEG), my = radius * DEG;
         const double inside = std::min({ (lon - data_.west) * mx, (data_.east - lon) * mx, (lat - data_.south) * my, (data_.north - lat) * my });
-        if (inside <= 0) {                                             // past the data: the suburb's ground, where there is one
+        if (inside <= 0) {                                             // past the data: the water of the coarser tiles (the Danube), over the suburb's ground where there is one
+            Color w;
+            if (waterOnly_ && waterOnly_->sample(lon, lat, resolution, w) && w.a > 8) {
+                if (suburbs_ && suburbPaint(lon, lat, c)) { const double k = w.a / 255.0; c.r = (unsigned char)std::lround(c.r + (w.r - c.r) * k); c.g = (unsigned char)std::lround(c.g + (w.g - c.g) * k); c.b = (unsigned char)std::lround(c.b + (w.b - c.b) * k); c.a = (unsigned char)std::max<int>(c.a, w.a); return true; }
+                c = w;
+                return true;
+            }
             if (!suburbs_) return false;
             return suburbPaint(lon, lat, c);
         }
@@ -1398,7 +1408,7 @@ public:
     }
     std::string key() const override { return key_; }
 private:
-    tiles::RasterPtr inner_;
+    tiles::RasterPtr inner_, waterOnly_;
     geo::Bounds data_;
     double feather_;
     std::shared_ptr<WaterField> water_;
@@ -1429,7 +1439,8 @@ tiles::TerrainOptions streetTerrain(const tiles::TerrainOptions& base, const Opt
     out.dem.clear();
     char tag[96];
     std::snprintf(tag, sizeof tag, "|taper%g|s%u", taper, base.seed);
-    out.dem.push_back(std::make_shared<CityDem>(base.dem, wf, dataBounds(*a, z), taper, base.seed, "city:" + fkey + tag));
+    const bool wide = base.procedural && (base.global || (base.globalHeights && earthdata::haveHeights()));
+    out.dem.push_back(std::make_shared<CityDem>(base.dem, wf, dataBounds(*a, z), taper, base.seed, wide, "city:" + fkey + tag + (wide ? "|wide" : "")));
     return out;
 }
 
@@ -1437,12 +1448,19 @@ tiles::RasterPtr groundPaint(const Options& options, double feather) {
     const std::shared_ptr<const geo::vt::Archive> a = geo::vt::openArchive(options.archive);
     geo::vt::Style s;
     s.earth = 0xb4aca0ff; s.park = 0x6e9a56ff; s.landuse = 0xb2b89cff; s.natural = 0x86b070ff; s.water = 0x4d6366ff; s.building = 0x8d857aff;
-    s.roads = false; s.buildings = true; s.outlines = false; s.minZoom = 13;
+    s.roads = false; s.buildings = true; s.outlines = false; s.minZoom = options.drapeMinZoom;
     tiles::RasterPtr inner = tiles::rasterVector(options.archive, s);
+    tiles::RasterPtr water;                                           // past the data's edge: the water only, from the same tiles
+    if (options.drapeWater) {
+        geo::vt::Style w;
+        w.earth = w.landuse = w.natural = w.park = w.building = w.road = w.minorRoad = w.path = w.rail = 0;
+        w.water = 0x4d6366ff; w.roads = false; w.buildings = false; w.outlines = false; w.minZoom = options.drapeMinZoom;
+        water = tiles::rasterVector(options.archive, w);
+    }
     char tag[64];
-    std::snprintf(tag, sizeof tag, "|f%g", feather);
+    std::snprintf(tag, sizeof tag, "|f%g|z%d%d", feather, options.drapeMinZoom, (int)options.drapeWater);
     const auto wf = fields().find(options.archive);
-    return std::make_shared<FeatheredPaint>(inner, dataBounds(*a, zoomFor(*a, options.zoom)), feather, wf == fields().end() ? nullptr : wf->second, options.suburbs && feather > 0, zoomFor(*a, options.zoom), options.suburbReach, "feather:" + inner->key() + tag + "|bank|sub" + std::to_string(options.suburbs && feather > 0) + "r" + std::to_string((int)options.suburbReach));
+    return std::make_shared<FeatheredPaint>(inner, water, dataBounds(*a, zoomFor(*a, options.zoom)), feather, wf == fields().end() ? nullptr : wf->second, options.suburbs && feather > 0, zoomFor(*a, options.zoom), options.suburbReach, "feather:" + inner->key() + tag + "|bank|sub" + std::to_string(options.suburbs && feather > 0) + "r" + std::to_string((int)options.suburbReach));
 }
 
 // ---------------------------------------------------------------- roofs for a flight to clear

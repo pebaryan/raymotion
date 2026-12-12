@@ -1125,6 +1125,7 @@ uniform int earthOn; uniform sampler2D earthMap; uniform sampler2D earthLights; 
 uniform vec3 earthCentre; uniform vec3 axE; uniform vec3 axU; uniform vec3 axS; uniform vec3 earthSun;
 uniform int earthSunLight; uniform vec3 earthTau; uniform float earthRadius; uniform float earthShin; uniform float earthNight;
 uniform float cloudK; uniform float cloudCover; uniform float cloudH; uniform float earthTexel; uniform float earthGlint; uniform float earthAmb; uniform int earthCompare;
+uniform sampler2D earthColour; uniform float earthColourOn;          // the global colour picture (tools/fetch_geo.py earth), when it is there
 //@EARTH_SHARED@
 
 // A tangent-space normal map without stored tangents: the frame is rebuilt from the screen
@@ -1355,6 +1356,7 @@ vec3 hatch(vec3 albedo, vec3 n) {
 )" R"(
 // The planet's surface at fragPos: sets the exact sphere normal, the sea mask, the night lights and the clouds' shadow.
 vec3 earthUp = vec3(0.0, 1.0, 0.0); float earthSea = 0.0; float earthShade = 1.0; vec3 earthEmit = vec3(0.0); float earthMu = 1.0;
+float earthColourW = 0.0;                                          // how much of the global colour picture is in the surface colour here (0..1)
 // The planet's tiles (planet::tiles, Material::earthTile): fine detail, biome by height and slope, snow, a sharper
 // coast, the user's picture where there is one. The large noise octaves come from the point's direction (no seams, no
 // repeat), the small ones from the tile's own metre coordinates (periodic over 65 km, exact to millimetres).
@@ -1380,6 +1382,16 @@ float tileNoise3(vec3 p, uint salt) {
     uvec3 a1 = a + uvec3(0u, 0u, 1u);
     float z1 = mix(mix(tileRand(a1 + uvec3(0u, 0u, salt)), tileRand(a1 + uvec3(1u, 0u, salt)), f.x), mix(tileRand(a1 + uvec3(0u, 1u, salt)), tileRand(a1 + uvec3(1u, 1u, salt)), f.x), f.y);
     return mix(z0, z1, f.z);
+}
+// The same noise seen through a turn of its axes (a different one for each salt) and a warp by a second, finer lattice: value
+// noise on one lattice shows its square cells in the broad octaves seen from far, and these hide them.
+float warpedNoise3(vec3 p, uint salt) {
+    float a = 1.2 + float(salt) * 0.7, c = cos(a), s = sin(a);
+    p = vec3(c * p.x - s * p.z, p.y, s * p.x + c * p.z);
+    float b = 0.9 + float(salt) * 1.3, c2 = cos(b), s2 = sin(b);
+    p = vec3(p.x, c2 * p.y - s2 * p.z, s2 * p.y + c2 * p.z);
+    vec3 w = vec3(tileNoise3(p * 0.37 + 17.0, salt + 40u), tileNoise3(p * 0.37 + 53.0, salt + 41u), tileNoise3(p * 0.37 + 91.0, salt + 42u)) - 0.5;
+    return tileNoise3(p + w * 1.6, salt);
 }
 float tileVis(float cell, float foot) { return smoothstep(1.0, 3.0, cell / max(foot, 1e-4)); }   // an octave finer than a few pixels is dropped
 vec3 bumpNormal(vec3 n, vec3 p, float height) {                    // Mikkelsen's bump from the screen derivatives of a height (metres)
@@ -1421,12 +1433,13 @@ void tileSurface(inout vec4 base, vec4 m, vec3 e, float foot) {
     }
 )" R"(
     // Noise: bigger octaves by direction, the small ones by tile coordinate.
-    float n1 = tileNoise3(earthUp * (earthRadius / 60000.0), 11u), n2 = tileNoise3(earthUp * (earthRadius / 8000.0), 12u);
-    float n3 = tileNoise3(earthUp * (earthRadius / 1000.0), 13u), n4 = tileNoise3(earthUp * (earthRadius / 250.0), 14u);
+    float n1 = warpedNoise3(earthUp * (earthRadius / 60000.0), 11u), n2 = warpedNoise3(earthUp * (earthRadius / 8000.0), 12u);
+    float n3 = warpedNoise3(earthUp * (earthRadius / 1000.0), 13u), n4 = tileNoise3(earthUp * (earthRadius / 250.0), 14u);
     float n5 = tileNoise2(tp, 32.0, 21u), n6 = tileNoise2(tp, 4.0, 22u), n7 = tileNoise2(tp, 0.5, 23u), n8 = tileNoise2(tp, 0.125, 24u);
     float f1 = tileVis(60000.0, foot), f2 = tileVis(8000.0, foot), f3 = tileVis(1000.0, foot), f4 = tileVis(250.0, foot);
     float f5 = tileVis(32.0, foot), f6 = tileVis(4.0, foot), f7 = tileVis(0.5, foot), f8 = tileVis(0.125, foot);
-    float variation = (n1 - 0.5) * 0.22 * f1 + (n2 - 0.5) * 0.24 * f2 + (n3 - 0.5) * 0.22 * f3 + (n4 - 0.5) * 0.18 * f4
+    float calm = (1.0 - 0.5 * smoothstep(200.0, 2500.0, foot)) * (1.0 - 0.5 * earthColourW);   // region scale: the contrast of the broad octaves comes down (and the picture brings its own)
+    float variation = ((n1 - 0.5) * 0.22 * f1 + (n2 - 0.5) * 0.24 * f2 + (n3 - 0.5) * 0.22 * f3) * calm + (n4 - 0.5) * 0.18 * f4
                     + (n5 - 0.5) * 0.10 * f5 + (n6 - 0.5) * 0.08 * f6 + (n7 - 0.5) * 0.07 * f7 + (n8 - 0.5) * 0.06 * f8;
     float dry = smoothstep(0.35, 0.75, n2 * 0.6 + n4 * 0.4);
     vec3 land = landC * (1.0 + variation * detailGain);
@@ -1474,6 +1487,15 @@ void earthSurface(inout vec4 base) {
     float foot = max(length(posDx), length(posDy));                  // metres one pixel covers
     float lod = max(log2(max(foot / earthTexel, 1e-3)), 0.0);
     vec4 m = textureLod(earthMap, vec2(u, v), lod);
+    if (earthColourOn > 0.5) {
+        // The picture's colour on the land; it fades out below about 150 m a pixel, where the procedural detail and the data take over.
+        vec3 ne = textureLod(earthColour, vec2(u, v), max(lod - 1.0, 0.0)).rgb;
+        float neWater = smoothstep(1.05, 1.3, ne.b / max(ne.r, 0.02));
+        float w = smoothstep(8.0, 160.0, foot) * (1.0 - smoothstep(0.35, 0.7, m.a)) * (1.0 - neWater);
+        vec3 natural = pow(clamp(ne, 0.0, 1.0), vec3(3.2)) * vec3(0.66, 0.70, 0.52);   // the picture's pastels as a land albedo: pale plains to olive, taiga and rain forest darker, desert to tan
+        m.rgb = mix(m.rgb, natural, 0.85 * w);
+        earthColourW = w;
+    }
     base.rgb = m.rgb;
     earthSea = m.a;
     earthN = earthUp;
@@ -1966,10 +1988,11 @@ struct AirGpu {
 
 // The planet's air (Scene::atmosphere): the full-screen pass, the transmittance table, and the planet's maps, all
 // made lazily at the first frame that needs them. Units 24..27 hold them for the lit shader and the pass.
-constexpr int EARTH_MAP_SLOT = 24, EARTH_LIGHTS_SLOT = 25, CLOUD_COVER_SLOT = 26, TRANS_SLOT = 27;
+constexpr int EARTH_MAP_SLOT = 24, EARTH_LIGHTS_SLOT = 25, CLOUD_COVER_SLOT = 26, TRANS_SLOT = 27, EARTH_COLOUR_SLOT = 28;
 struct AtmoGpu {
     Shader pass{};
-    unsigned trans = 0, earth = 0, lights = 0, cover = 0;
+    unsigned trans = 0, earth = 0, lights = 0, cover = 0, colour = 0;
+    bool colourTried = false;            // the global colour picture is looked for once (planet::earthdata)
     std::string transKey, lightsKey, coverKey;
     bool earthActive = false;            // this frame the lit shader draws Material::earth surfaces from the maps
     float lastBakeMs = 0;
@@ -5584,6 +5607,11 @@ void ensureAtmosphere(const Scene& s) {
         g.lights = makeMapTexture(planet::air::nightLights(4096, a.lightsImage), true, true);
         g.lightsKey = a.lightsImage;
     }
+    if (!g.colour && !g.colourTried && planet::earthdata::enabled()) {        // the picture of tools/fetch_geo.py earth, when it is there
+        g.colourTried = true;
+        const planet::air::Raster pic = planet::earthdata::colourPicture();
+        if (pic.width > 0) g.colour = makeMapTexture(pic, true, true);
+    }
     const std::string ck = std::to_string(a.cloudSeed);
     if (!g.cover || g.coverKey != ck) {
         if (g.cover) rlUnloadTexture(g.cover);
@@ -5619,10 +5647,13 @@ void setEarthUniforms(const Scene& s) {
     shF(sh, "cloudH", a.cloudHeight);
     shF(sh, "earthTexel", (float)(2 * planet::kPi * planet::radius / 4096));
     bindUnit(EARTH_MAP_SLOT, g.earth); bindUnit(EARTH_LIGHTS_SLOT, g.lights); bindUnit(CLOUD_COVER_SLOT, g.cover);
+    const bool colourOn = g.colour != 0 && planet::earthdata::enabled();
+    shI(sh, "earthColour", EARTH_COLOUR_SLOT); shF(sh, "earthColourOn", colourOn ? 1.f : 0.f);
+    bindUnit(EARTH_COLOUR_SLOT, colourOn ? g.colour : g.earth);
     g.earthActive = true;
 }
 void releaseEarthUnits() {
-    for (int slot : { EARTH_MAP_SLOT, EARTH_LIGHTS_SLOT, CLOUD_COVER_SLOT, TRANS_SLOT }) bindUnit(slot, 0);
+    for (int slot : { EARTH_MAP_SLOT, EARTH_LIGHTS_SLOT, CLOUD_COVER_SLOT, TRANS_SLOT, EARTH_COLOUR_SLOT }) bindUnit(slot, 0);
     gpu.atmo.earthActive = false;
 }
 
@@ -7544,10 +7575,11 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
         dr::text(font, c, s.credit.text.c_str(), { at.x + 1, at.y + 1 }, size, 0, { 0, 0, 0, 150 }, 1.0, 1.0);
         dr::text(font, c, s.credit.text.c_str(), at, size, 0, s.credit.color, 1.0, 1.0);
     }
-    if (s.overlay) {                                     // 2D work over the finished picture (planet labels)
+    if (s.underlay || s.overlay) {                       // 2D work over the finished picture (planet rivers and borders, then the labels)
         Rectangle vp = viewport;
         if (vp.width <= 0 || vp.height <= 0) { const Vector2 cs = canvasSize(); vp = { 0, 0, cs.x / std::max(c.s, 1e-4f), cs.y / std::max(c.s, 1e-4f) }; }
-        s.overlay(t, s, c, vp);
+        if (s.underlay) s.underlay(t, s, c, vp);
+        if (s.overlay) s.overlay(t, s, c, vp);
     }
 }
 

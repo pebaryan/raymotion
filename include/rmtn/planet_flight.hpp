@@ -126,7 +126,8 @@ struct JourneyOptions {
     double startDistance = 1.6e7;      // metres from the camera to the point looked at at the start: the whole globe in frame at 40 degrees
     double offsetLon = -18, offsetLat = -8;   // where the start looks, relative to the place, so the first part of the move is a pan too
     double heading = -1000;            // the street's compass bearing, degrees; below -360: the place's own (Vienna 198) or 200
-    double startHeading = -1000;       // the compass bearing the camera looks toward from orbit; below -360: 60 degrees short of the street's, so the picture turns little
+    double startHeading = -1000;       // the compass bearing the camera looks toward from orbit and over the region; below -360: 0, north up (the picture does not turn there)
+    double cityHeading = -1000;        // the bearing at the city waypoint (9 km); below -360: the start heading, so the turn to the street's bearing happens in the last two legs (city to block, block to street)
     double eye = 1.8;                  // metres: the camera's height above the ground at the end
     double ahead = 30;                 // metres from the camera to the point looked at at the end
     double regionDistance = 6.0e5, cityDistance = 9000, blockDistance = 420;   // the legs between

@@ -446,6 +446,7 @@ static void journey() {
 }
 
 int main() try {
+    planet::earthdata::enable(false);                                  // the old tests describe the fallback look
     leg();
     perceivedSpeed();
     clearance();
