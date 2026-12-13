@@ -1802,8 +1802,8 @@ lon,lat}
     // The readout of the last flight call (S8): what a film shows as its scale. Throws before any flight call.
     planet::FlightState lastFlight;double lastFov=40;bool haveFlight=false;
     const planet::FlightState& readoutState(const char* what)const{if(!haveFlight)throw std::runtime_error(std::string(what)+" needs a planetSpaceToStreet, planetFlight or planetFlyTo call first");return lastFlight;}
-    // Metres above the ground below 100 km (the flight's own agl: the street is 1.8 m, not Vienna's 170 m above the sphere), above the sphere higher up where no ground is asked.
-    double planetAltitude(){const auto& s=readoutState("planetAltitude");return s.ground>-1e29?s.agl:s.altitude;}
+    // Metres above the terrain (not the roofs the flight clears) below 100 km: the street is 1.8 m, not Vienna's 170 m above the sphere; above the sphere higher up.
+    double planetAltitude(){const auto& s=readoutState("planetAltitude");if(s.ground<-1e29)return s.altitude;const auto t=flightTerrain();const planet::Geo g=planet::toGeo(s.camera.position);const double h=t?t->height(g.lon,g.lat,std::clamp(std::max(g.alt,0.0)*0.02,2.0,3000.0)):0.0;return std::max(s.altitude-h,0.0);}
     // Metres of ground one pixel covers at the centre of a picture `pixelHeight` tall: the distance to the point looked at x 2 tan(fov/2) / pixels.
     double planetResolution(int pixelHeight){if(pixelHeight<1||pixelHeight>16384)throw std::runtime_error("planetResolution needs a picture height of 1..16384 pixels");return readoutState("planetResolution").distance*2.0*std::tan(lastFov*3.14159265358979323846/360.0)/pixelHeight;}
     // The data in use at that scale (docs/planet.md S4 and S5): Natural Earth 110m above 6 km a pixel, 50m below it, then the terrain with the city's vector tiles draped, then the 3D city.

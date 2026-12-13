@@ -21,7 +21,7 @@
 | | |
 | --- | --- |
 | Mode | `utility` |
-| Goal | be legible in context: one unbroken move across eight orders of magnitude, with the scale shown, not claimed |
+| Goal | be legible in context: one unbroken move across seven orders of magnitude, with the scale shown, not claimed |
 | Proof object | the **scale readout**: altitude (m or km), ground resolution (m per pixel at the centre) and the data layer in use, all read from the camera at draw time, beside a **log-altitude ruler** whose ticks (one per decade) pass the marker at an even rate, which is the constant-perceived-speed property made visible |
 | Required evidence | spec: no number typed in; every readout value is computed from the flight at draw time |
 | Text | one caption card per chapter (title, note, call); readout top-right; API line on the end card |
@@ -40,7 +40,7 @@ n/a: 16:9 only.
 
 ## 2. One-line argument
 
-> One call flies eight orders of magnitude at one perceived speed, and each data layer takes over
+> One call flies seven orders of magnitude at one perceived speed, and each data layer takes over
 > from the one above it without a cut.
 
 ## 3. Chapters
@@ -55,7 +55,7 @@ on the limb at the start so the terminator and night lights read from orbit.
 | 2 | 13.0-20.0 | Cloud | `Cloud` / `the camera passes through the weather layer` / `planetAtmosphere · clouds` | the descent through the cloud deck: shake, speed lines, haze; the ground resolves below | readout `alt` 10 km to 1 km, `res` under 10 m/px; layer changes to `terrain + OSM drape` at the moment the drape appears | wind loudest at about 260 m |
 | 3 | 20.0-28.0 | City | `City` / `buildings extruded from OpenStreetMap, lamps and lit windows` / `planetCity` | over Vienna: buildings, the canal, parks, street names following the road; the camera turns to the street bearing | readout `alt` 1 km to 20 m, `res` about 0.5 m/px; layer `OSM 3D city`; credit `(c) OpenStreetMap contributors` | wind falls; pad resolves toward the end |
 | 4 | 28.0-31.5 | Street | none (readout only) | the camera lands at 2 m on the street and holds | readout `alt 2 m`, `res` about 1 mm/px; ruler at the bottom, a full lap of decades behind it | near silence, a soft chord |
-| 5 | 31.5-36.0 | End card | `ONE CALL. EIGHT ORDERS OF MAGNITUDE.` + API line | the final frame dims under a scrim; the API line arrives, then logo, then repo line | none (packaging) | pad resolves |
+| 5 | 31.5-36.0 | End card | `ONE CALL. SEVEN ORDERS OF MAGNITUDE.` + API line | the final frame dims under a scrim; the API line arrives, then logo, then repo line | none (packaging) | pad resolves |
 
 One idea per chapter: 0 the planet, 1 data drawn at region scale, 2 weather, 3 a city built from
 data, 4 the same camera at human scale, 5 packaging.

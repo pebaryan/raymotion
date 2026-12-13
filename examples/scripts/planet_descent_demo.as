@@ -50,12 +50,13 @@ string decadeLabel(int d) {
     return "10 000 km";
 }
 
+
 void configure(Composition &inout c) {
     c.name = "planet-descent-demo";
     c.w = 1920; c.h = 1080; c.fps = 30; c.duration = 1080;
     c.background = 0x000000;
     scene(0, c.duration, "draw");
-    media::audio(0, c.duration, "out/script-assets/planet-descent-demo-wind.wav", 0, 0, 1, false, 0.55f);
+    media::audio(0, c.duration, "out/script-assets/planet-descent-demo-wind.wav", 0, 0, 1, false, 0.35f);
     // The pad: one chord per chapter, a step up each time, resolving on the end card (frames / 30 = seconds).
     synth::enable();
     // orbit 0-6 s: A minor, open
@@ -125,7 +126,7 @@ void drawEndCard(int frame) {
     float s = smooth(945.0f, 957.0f, float(frame));
     if (s <= 0.0f) return;
     draw::rect(0, 0, 1920, 1080, 0x0c1016, 0.86f * s);
-    draw::text("ONE CALL. EIGHT ORDERS OF MAGNITUDE.", 960, 380, 64, 0xf2f4ff, s, 0.5f, 0.5f, draw::FONT_UI_BOLD);
+    draw::text("ONE CALL. SEVEN ORDERS OF MAGNITUDE.", 960, 380, 64, 0xf2f4ff, s, 0.5f, 0.5f, draw::FONT_UI_BOLD);
     float l = smooth(969.0f, 978.0f, float(frame));
     draw::text("world.planetSpaceToStreet(\"Vienna\", u, 28);", 960, 500, 34, 0xffd27a, l, 0.5f, 0.5f, draw::FONT_MONO);
     float n = smooth(979.0f, 988.0f, float(frame));
