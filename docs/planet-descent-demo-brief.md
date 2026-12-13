@@ -230,3 +230,29 @@ from the cloud base), tested at 320x180.
 | Stills | | | |
 | Draft | | | |
 | Final QC | | | |
+
+## 12b. As built (2026-12-13, `examples/scripts/planet_descent_demo.as`)
+
+Where the film differs from the brief above:
+
+- **No cloud chapter.** The prefab picks the clearest cloud seed near Vienna, so the camera passes no visible
+  cloud at cover 0.34 or at 0.75 (stills 420-540). Chapter 2 is therefore `Ground`: terrain, then the OSM tiles,
+  take over from the map data with no cut. The proof object is the readout's layer line, not weather. The
+  end card still says the clouds are procedural.
+- **Chapter times** are the cards' frames (51-168 Orbit, 177-378 Region, 387-588 Ground, 597-828 City), set from
+  measured heights above the ground: 5 007 km at frame 90, 357 km at 240, 93 km at 330, 23.8 km at 420, 6.3 km
+  at 500, 2.8 km at 540, 669 m at 620. The descent is front-loaded: the readout is already at 5 000 km at 3 s.
+- **Altitude is height above the ground** below 100 km (`planetAltitude` returns the flight's `agl`; the first
+  build read 176 m at the street because Vienna is 170 m above the sphere), above the sphere higher up.
+- **The ruler's pace is steady, not exact:** about 0.007 decades a frame from orbit to 93 km, 0.007 to 4.7 km,
+  0.010 to 0.011 in the last 300 frames. The brief's "even rate" is softened to "steady".
+- **Layer line:** it changes by rule of resolution and height (`planetLayer`), with no cross-fade, and no layer
+  tick sounds; only the bell at the landing and a low swell at 12.6 s are in the score.
+- **Sun** is 14 degrees at azimuth 100, so the windows are not lit; the City card says nothing about them.
+- **New script queries:** `Scene3D.planetAltitude()`, `planetResolution(pixelHeight)`, `planetLayer(pixelHeight)`.
+- **Defects seen and not fixed (engine, for the QC):** a noisy speckled rim round the Vienna data square from
+  about 6 km (frame 500); a thin straight dotted red line crossing the ground north-south west of the city
+  (frames 420-540); a smeared band at the north pole on the first frame; the first frame already carries labels
+  and borders, so it is not sparse.
+- `still` and `render` now open a hidden window (`src/engine/cli.cpp`) so a build or render does not take
+  the foreground.
