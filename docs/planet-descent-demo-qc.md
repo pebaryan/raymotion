@@ -173,3 +173,23 @@ Reviewer signature: Claude, 2026-12-13
 - What nearly failed: the Cloud chapter (the prefab picks the clearest sky, so no cloud is on screen), the end card's "eight orders", the readout's height reference.
 - What should be extracted into the engine: a master gain for `synth` and a terrain-only height query beside the flight's `agl`.
 - What should never be copied into another film: a chapter that names a layer without checking it is on screen; typed numbers in captions.
+
+## 13. Revision 2026-12-15 (owner: "the movement jumps when descending to the city details; the outside borders are noise")
+
+Author-only review, so the caps in section 3 still apply and the verdict stays **Revise** until the owner watches.
+
+| Defect | Cause | Fix | Evidence |
+| --- | --- | --- | --- |
+| Noisy rim round the data square (defect 1 above) | `FeatheredPaint` blend wrapped in unsigned arithmetic; and `RasterXyz::bilinear` filled a corner in a missing tile from another missing corner (uninitialised memory), which gave random colours at the data edge | int arithmetic; nearest existing corner | encoded MP4 at 16.67 s: edge is a smooth tone change; `planet_tests` `paintRim`: widest channel spread 68 (map colours at most 68), 0 wild, 0 steps above 90 over 13 982 samples (before: 155 spread, steps of 105) |
+| Camera step of about 25 m at frame 779 (defect 5, and the 803 pop) | roofs made the clearance a field of cliffs; the camera was lifted a building's height in one frame | clearance need taken over a window of the film's own time (max over +-36 frames, Hann-averaged over +-24), a pure function of u | probe, `cityHeading=188`: largest acceleration after frame 650 25 m -> 1.0 m/frame^2; default heading 0.4; `flight_tests` `roofs`: 0.46 with the window, 20.55 with it off (break 7). The `cityHeading=188` workaround is removed from the film |
+
+Final render rebuilt after the last source edit: 1080 frames, 36.000 s, h264 1920x1080 30 fps + aac, full decode clean, -11.0 LUFS, LRA 5.2, peak -1.4 dBFS (still above the brief's -3, meets -1 dBTP; unchanged open item).
+
+Gate 2c on the new MP4 (`out/qc/planet-descent-demo-sweep`), 2 flags:
+
+| Flag | Reason it stays |
+| --- | --- |
+| 0:27.70-0:27.97 (f831-839), change up to 30.1 | the dive into the street: frames at 27.6, 27.75, 27.85 and 27.97 s read 30, 25, 21 and 17 m between the façades, one continuous descent, then the ease-out into the hold. Fast because the façades fill the frame; no step in the camera (probe above) |
+| 0:31.60-0:31.83 (f948-955), 9.9 | the end card's scrim, designed |
+
+Sweep frames t1-t36 were described in section 5d; the picture of t1-t24 is unchanged except the rim (checked above) and t25-t30 (street) which now show the continuous dive. Still open: dotted red line, pole smear on frame 1, tree crown near f790, audio peak, thumbnail, the owner's watch.

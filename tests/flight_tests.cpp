@@ -237,6 +237,43 @@ static void clearance() {
     CHECK(minOverBroken < 0);
 }
 
+// ---------------------------------------------------------------- 4b. no jump over roofs
+// A field of 30 m blocks (40 m cells, a hash decides which stand) round the street end of the journey: the path crosses their edges. The clearance
+// used to follow them one frame at a time, a step of the building's height; it is now taken over a window of the film's time.
+static void roofs() {
+    std::printf("[flight] the clearance over roofs has no step\n");
+    const pl::Journey j = vienna();
+    auto blocks = [&](double lon, double lat) {
+        const double e = (lon - j.street.lon) * 111320 * std::cos(j.street.lat * DEG), n = (lat - j.street.lat) * 110540;
+        const int cx = (int)std::floor(e / 40.0), cy = (int)std::floor(n / 40.0);
+        const unsigned h = (unsigned)(cx * 73856093) ^ (unsigned)(cy * 19349663);
+        return (h >> 7) % 3 == 0 ? viennaTerrain()->height(lon, lat, 20) + 30.0 : -1e30;
+    };
+    auto worstStep = [&](int debugBreak, double& minOver) {
+        pl::FlightOptions o = viennaOptions(debugBreak);
+        o.seconds = 28;
+        o.obstacle = blocks;
+        const pl::Flight f(j.keys, o);
+        double worst = 0;
+        minOver = 1e9;
+        pl::DVec3 p1{}, p2{};
+        for (int i = 0; i <= 839; i++) {
+            const auto st = f.at(i / 839.0);
+            const pl::DVec3 p = st.camera.position;
+            if (i >= 2 && i >= 600) worst = std::max(worst, pl::length(p - p1 * 2 + p2));
+            p2 = p1; p1 = p;
+            if (st.ground > -1e29 && st.altitude < 2500) minOver = std::min(minOver, st.altitude - st.ground);
+        }
+        return worst;
+    };
+    double over = 0, overBroken = 0;
+    const double smooth = worstStep(0, over), broken = worstStep(7, overBroken);
+    std::printf("  worst second difference of the camera position from frame 600 (metres a frame squared): %.2f; with the window off (break 7): %.2f; closest to the ground envelope %.2f m\n", smooth, broken, over);
+    CHECK(smooth < 2.0);
+    CHECK(broken > 8.0);
+    CHECK(over >= 1.0);
+}
+
 // ---------------------------------------------------------------- 4. purity
 static void purity() {
     std::printf("[flight] the path is a pure function of u\n");
@@ -450,6 +487,7 @@ int main() try {
     leg();
     perceivedSpeed();
     clearance();
+    roofs();
     purity();
     flips();
     bank();

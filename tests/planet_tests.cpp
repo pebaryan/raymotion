@@ -2269,10 +2269,47 @@ static void dataHole() {
     CHECK(in.luma - in14.luma > 40);                               // break proof: from zoom 14 the data area is the dark hollow again (far darker than with the drape)
 }
 
+// The ground paint across the edge of the data: where the suburb's tone blends into the map's over the last 160 m, no sample may leave the range of the
+// two. (A blend done in unsigned arithmetic wrapped wherever the suburb tone was darker, and the rim of the data square was random saturated colours.)
+static void paintRim() {
+    st::Options so;
+    so.archive = "data/geo/vienna/vienna.pmtiles";
+    const tl::RasterPtr paint = st::groundPaint(so);
+    const auto archive = geo::vt::openArchive(so.archive);
+    const geo::Bounds b = st::dataBounds(*archive, archive->info().maxZoom);
+    const double midLat = 0.5 * (b.south + b.north), mx = pl::radius * DEG * std::cos(midLat * DEG);
+    int samples = 0, wild = 0, jumps = 0;
+    double widest = 0, worstJump = 0;
+    for (int row = 0; row < 40; row++) {
+        const double lat = b.south + (b.north - b.south) * (0.2 + 0.6 * row / 39.0);
+        Color prev{ 0, 0, 0, 0 };
+        bool havePrev = false;
+        for (double inside = -50; inside < 300; inside += 1.0) {                    // metres from the west edge of the data
+            const double lon = b.west + inside / mx;
+            Color c;
+            if (!paint->sample(lon, lat, 2.0, c) || c.a < 200) { havePrev = false; continue; }
+            samples++;
+            const int spread = std::max({ (int)c.r, (int)c.g, (int)c.b }) - std::min({ (int)c.r, (int)c.g, (int)c.b });
+            widest = std::max<double>(widest, spread);
+            if (spread > 95) { wild++; if (wild <= 4) std::printf("  wild: inside %.0f m, row %d: %d %d %d a=%d\n", inside, row, (int)c.r, (int)c.g, (int)c.b, (int)c.a); }
+            if (havePrev) {
+                const int d = std::max({ std::abs((int)c.r - (int)prev.r), std::abs((int)c.g - (int)prev.g), std::abs((int)c.b - (int)prev.b) });
+                worstJump = std::max<double>(worstJump, d);
+                if (d > 90) jumps++;
+            }
+            prev = c; havePrev = true;
+        }
+    }
+    std::printf("[paint] the rim of the data, %d samples over 40 rows: widest channel spread %.0f, %d above 95 (a map colour has at most 68); worst step between samples 1 m apart %.0f, %d above 90\n", samples, widest, wild, worstJump, jumps);
+    CHECK(samples > 1000);
+    CHECK(wild == 0);
+    CHECK(jumps == 0);
+}
 static void s7bCpu() {
     timed("s7b.heights", globalHeights);
     timed("s7b.seam", demSeam);
     timed("s7b.rivers", riverWidths);
+    timed("s7b.rim", paintRim);
     const int b50 = pl::lines::borderSegments(geo::Detail::M50);
     std::printf("[s7b] border segments at 50m: %d\n", b50);
     CHECK(b50 > 2000);

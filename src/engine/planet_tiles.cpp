@@ -310,13 +310,22 @@ private:
         const double gx = mercX(lon) * span - 0.5, gy = mercY(lat) * span - 0.5;
         const double fx = std::floor(gx), fy = std::floor(gy), tx = gx - fx, ty = gy - fy;
         unsigned char px[2][2][4];
-        bool any = false;
+        bool have[2][2], any = false;
         for (int j = 0; j < 2; j++)
-            for (int i = 0; i < 2; i++) any |= pixel(z, (long long)fx + i, (long long)fy + j, px[j][i]);
+            for (int i = 0; i < 2; i++) { have[j][i] = pixel(z, (long long)fx + i, (long long)fy + j, px[j][i]); any |= have[j][i]; }
         if (!any) return false;
-        for (int j = 0; j < 2; j++)                              // a corner in a missing tile takes its neighbour's value
+        for (int j = 0; j < 2; j++)                              // a corner in a missing tile takes the value of the nearest corner that exists (never of another missing one: that is uninitialised memory)
             for (int i = 0; i < 2; i++)
-                if (!pixel(z, (long long)fx + i, (long long)fy + j, px[j][i])) std::memcpy(px[j][i], px[ty < 0.5 ? 0 : 1][tx < 0.5 ? 0 : 1], 4);
+                if (!have[j][i]) {
+                    int bj = -1, bi = -1, best = 99;
+                    for (int jj = 0; jj < 2; jj++)
+                        for (int ii = 0; ii < 2; ii++)
+                            if (have[jj][ii]) {
+                                const int d = std::abs(jj - j) * 2 + std::abs(ii - i) * 2 + ((jj == (ty < 0.5 ? 0 : 1)) ? 0 : 1) + ((ii == (tx < 0.5 ? 0 : 1)) ? 0 : 1);
+                                if (d < best) { best = d; bj = jj; bi = ii; }
+                            }
+                    std::memcpy(px[j][i], px[bj][bi], 4);
+                }
         double sum[3] = { 0, 0, 0 }, alpha = 0, weight = 0;
         for (int j = 0; j < 2; j++)
             for (int i = 0; i < 2; i++) {

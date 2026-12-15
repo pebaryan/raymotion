@@ -141,7 +141,7 @@ void draw(int frame) {
     g3d::Scene3D@ world = g3d::scene();
     int f = frame < FLIGHT_FRAMES() ? frame : FLIGHT_FRAMES() - 1;
     double u = double(f) / double(FLIGHT_FRAMES() - 1);
-    world.planetSpaceToStreet("Vienna", u, FLIGHT_SECONDS(), 0, 0, -1000, 14, 100, 0.34, true, 1, 1, -1000, 188);
+    world.planetSpaceToStreet("Vienna", u, FLIGHT_SECONDS(), 0, 0, -1000, 14, 100);
     world.render(frame, 0, 0, W(), H());
     drawReadout(world, frame);
     drawCard(frame);

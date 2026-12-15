@@ -256,3 +256,4 @@ Where the film differs from the brief above:
   and borders, so it is not sparse.
 - `still` and `render` now open a hidden window (`src/engine/cli.cpp`) so a build or render does not take
   the foreground.
+- 2026-12-15: the film calls `planetSpaceToStreet("Vienna", u, 28, 0, 0, -1000, 14, 100)` with no heading workaround; the engine's roof clearance is now continuous and the data-edge rim is fixed (see QC section 13).

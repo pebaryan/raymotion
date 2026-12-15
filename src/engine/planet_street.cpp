@@ -1356,7 +1356,7 @@ public:
             globalUnits(lon, lat, gx, gy);
             const unsigned rgb = suburbRgb(gx, gy);
             const double k = 0.5 * (1.0 - smooth01(0, 160, inside));
-            c.r = (unsigned char)std::lround(c.r + (((rgb >> 16) & 255) - c.r) * k); c.g = (unsigned char)std::lround(c.g + (((rgb >> 8) & 255) - c.g) * k); c.b = (unsigned char)std::lround(c.b + ((rgb & 255) - c.b) * k);
+            c.r = (unsigned char)std::lround(c.r + ((int)((rgb >> 16) & 255) - (int)c.r) * k); c.g = (unsigned char)std::lround(c.g + ((int)((rgb >> 8) & 255) - (int)c.g) * k); c.b = (unsigned char)std::lround(c.b + ((int)(rgb & 255) - (int)c.b) * k);   // signed: an unsigned difference wrapped where the suburb tone was darker, and the channel became noise
         }
         const double f = feather_ <= 0 || suburbs_ ? 1.0 : smooth01(0, feather_, inside);
         c.a = (unsigned char)std::lround(c.a * f);

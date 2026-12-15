@@ -297,7 +297,38 @@ FlightState Flight::at(double u) const {
         const double g0 = groundAt(o, g.lon, g.lat, res0, obs);
         const double a = std::max(g.alt - g0, 0.0);
         const double ground = envelope(o, g.lon, g.lat, std::clamp(0.6 * a, 0.0, 250.0), 0.05 + 0.02 * a, res0, obs);
-        const double need = ground + o.minClearance + o.clearanceFraction * a, k = 0.2 + 0.01 * a;
+        double need = ground + o.minClearance + o.clearanceFraction * a;
+        if (o.obstacle && o.debugBreak != 7 && g.alt < 3 * o.obstacleBelow) {
+            // Roofs make the ground a field of cliffs: where the camera's path crosses a footprint the need for clearance steps by the building's
+            // height in one frame, and the camera jumped. The need is therefore taken over a window of the film's own time: the highest need within
+            // `reach` seconds either side (so the camera starts to rise before the roof and stays over it after), then averaged over a narrower
+            // window with a Hann weight so that it is continuous. The narrower window lies inside the wider, so the result is never below the need
+            // at this moment. All of it is a function of u: nothing carries from frame to frame.
+            const double frame = 1.0 / (30.0 * std::max(o.seconds, 1e-3)), reach = 36 * frame, blur = 24;
+            auto needAt = [&](double uu) {
+                const Camera c = I.cameraOf(I.smoothAt(pathFraction(std::clamp(uu, 0.0, 1.0)) * total_));
+                const Geo q = toGeo(c.position);
+                if (q.alt >= 3 * o.obstacleBelow) return -1e30;
+                const double r0 = std::clamp(std::max(q.alt, 0.0) * 0.02, 2.0, 3000.0);
+                const bool ob = q.alt < o.obstacleBelow;
+                const double gt = groundAt(o, q.lon, q.lat, r0, false);                  // the radius and the clearance share follow the height above the terrain, which has no cliffs
+                const double aa = std::max(q.alt - gt, 0.0);
+                const double gr = envelope(o, q.lon, q.lat, std::clamp(0.6 * aa, 0.0, 250.0), 0.05 + 0.02 * aa, r0, ob);
+                return gr + o.minClearance + o.clearanceFraction * aa;
+            };
+            const int W = (int)std::lround(reach / frame), B = (int)blur;
+            std::vector<double> n((size_t)(2 * (W + B) + 1));
+            for (int i = -(W + B); i <= W + B; i++) n[(size_t)(i + W + B)] = needAt(u + i * frame);
+            double sum = 0, wsum = 0;
+            for (int j = -B; j <= B; j++) {
+                double m = -1e30;
+                for (int i = -W; i <= W; i++) m = std::max(m, n[(size_t)(j + i + W + B)]);
+                const double w = 0.5 * (1 + std::cos(kPi * j / (B + 1)));
+                sum += w * m; wsum += w;
+            }
+            need = sum / wsum;
+        }
+        const double k = 0.2 + 0.01 * a;
         const double alt = 0.5 * (g.alt + need + std::sqrt(sq(g.alt - need) + k * k));
         if (alt > g.alt) cam.position = cam.position + enu({ g.lon, g.lat, 0 }).up * (alt - g.alt);
         g.alt = std::max(alt, g.alt);
