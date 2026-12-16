@@ -36,6 +36,7 @@ Not opened one by one: the other 7 sweep frames (t0001..t0014 were checked by th
 
 - The first render started line 2's mouth 0.19 s early: the aligner places the first word at 0.0 although the audio starts at 0.19 s. `tools/snap_words.py` fixed it, and it also opened real pauses the aligner had glued (the long ones are 0.2-0.34 s).
 - With real pauses in the data the spread mouth also rests at them, because the spread rule closes at punctuation. The reel's difference is therefore the drift of the shapes against the words, not the existence of a pause. The labels say "spread over the line" and "timed to each word", and make no claim beyond that.
+- Open defect: a word whose box is under 46 px wide (here "Half", 0.17 s, and the aligner's first/last stubs) is drawn as an empty box; the label is skipped to avoid overflow. Fix: draw the label above the track or shrink the font for short words.
 - Short quiet runs inside words can read as pauses (for instance after the "th" of "with"); the cue that results is a 0.14 s rest, which is plausible but not verified against the audio by ear.
 
 ## Scores (author-only caps apply)
