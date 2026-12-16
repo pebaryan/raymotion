@@ -474,7 +474,10 @@ alignment of the voice-over: `wordsFile` is the `words.json` that `align_words.p
 (`{"clip.wav": [["word", start, end], ...]}`), `clip` names the entry (the file name is enough)
 and `offset` is the second the clip starts in the film. Each word's letters are spread over the
 word's own span, a gap under 0.12 s keeps the mouth moving, a longer one closes it, and shapes
-under 60 ms merge into the stronger neighbour. Feed the arrays to a face descriptor's `mouths`.
+under 60 ms merge into the stronger neighbour. Feed the arrays to a face descriptor's `mouths`,
+or give the descriptor `"speechWords":{"file":...,"clip":...,"offset":seconds}` to do both in
+one step (an array of such objects speaks several clips). `rig::words(wordsFile, clip, offset, texts, starts, ends)` returns the aligned words
+themselves, for drawing a word track.
 `rig::faceState(characterJson, seconds, labels, values, skinRGBA)` samples the native face track.
 `labels` is `[expression, previousExpression]`; `values` is
 `[mix, mouthCode, previousMouthCode, mouthMix, blink, gazeX, gazeY]`; `skinRGBA` contains one
