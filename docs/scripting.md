@@ -343,6 +343,7 @@ The `synth` namespace adds procedural notes to the composition soundtrack in `co
 call `synth::enable()` and then add note events with start/duration in seconds, frequency,
 amplitude, and an optional pluck envelope. This uses the native deterministic sine-partial
 song renderer and requires no generated audio file. See `examples/scripts/synth_card.as`.
+`synth::gain(factor)` scales the whole score: the engine normalises it to 0.85 of full scale first, so a note's own amplitude only sets the balance inside the score.
 `subtitles::create()` makes an empty track in `configure()`; `track.add(startSeconds, endSeconds, text, italic = false)` inserts a cue in time order and returns its index; `setCue`, `removeCue`, and `clear` edit the track. This supports generated tracks without an intermediate SRT file. `subtitles::parse`/`load` continue to read existing SRT or WebVTT tracks. `tts::speak(lines, startFrame, volume, command, cacheDir, gap,
 lead, wordsPerSecond, captions)` declares lines during `configure` and returns the voiceover cue
 index. `tts::lineCount`, `lineText`, `lineFile`, `lineStart`, `lineSeconds`, `lineSpoken`,

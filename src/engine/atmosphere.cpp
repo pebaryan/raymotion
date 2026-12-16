@@ -266,13 +266,14 @@ const Raster& earthAlbedo(int width) {
             // Sea: deep far out, shallower and greener near the coast; ice at the poles.
             const double near = 0.6 * smooth(0.02, 0.3, shelf[(size_t)y * w + x]) * (0.25 + 1.0 * na);   // a faint, uneven shelf tint
             C3 s = mix3(deep, shallow, near);
-            s = mix3(s, seaIce, smooth(66, 74, alat + nb * 5 - 2.5) * (1 - near * 0.4));
+            const double iceW = smooth(66, 74, alat + nb * 5 - 2.5) * (1 - near * 0.4);
+            s = mix3(s, seaIce, iceW);
             const C3 col = mix3(s, c, land);
             unsigned char* p = &out.px[((size_t)y * w + x) * 4];
             p[0] = (unsigned char)std::clamp(std::lround(col.r), 0L, 255L);
             p[1] = (unsigned char)std::clamp(std::lround(col.g), 0L, 255L);
             p[2] = (unsigned char)std::clamp(std::lround(col.b), 0L, 255L);
-            p[3] = (unsigned char)std::lround(255 * (1 - land));
+            p[3] = (unsigned char)std::lround(255 * (1 - land) * (1 - iceW));   // sea ice is a solid surface: no sun glint, no wave shading
         }
     }
     return cache.emplace(width, std::move(out)).first->second;

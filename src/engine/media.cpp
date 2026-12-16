@@ -910,7 +910,7 @@ std::vector<float> mixAudio(const Comp& c, int rate) {
     }
     if (c.music && !c.song.empty()) {
         std::vector<float> song = renderSong(c.song, (double)frames / rate, rate);
-        for (size_t s = 0; s < frames && s < song.size(); s++) { out[s * 2] += song[s]; out[s * 2 + 1] += song[s]; }
+        for (size_t s = 0; s < frames && s < song.size(); s++) { out[s * 2] += song[s] * c.songGain; out[s * 2 + 1] += song[s] * c.songGain; }
     }
     for (auto& v : out) v = std::max(-1.f, std::min(1.f, v));
     return out;

@@ -79,6 +79,7 @@ struct Description {
     unsigned int background = 0x04040a;
     int backgroundAlpha = 255;
     bool music = false;
+    float songGain = 1.0f;                   // synth::gain: the score is normalised to 0.85 of full scale, then scaled by this
     Song song;
     std::vector<Scene> scenes;
     std::vector<MediaCue> media;

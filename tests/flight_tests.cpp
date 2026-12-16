@@ -249,6 +249,7 @@ static void roofs() {
         const unsigned h = (unsigned)(cx * 73856093) ^ (unsigned)(cy * 19349663);
         return (h >> 7) % 3 == 0 ? viennaTerrain()->height(lon, lat, 20) + 30.0 : -1e30;
     };
+    double endOver = 1e9;
     auto worstStep = [&](int debugBreak, double& minOver) {
         pl::FlightOptions o = viennaOptions(debugBreak);
         o.seconds = 28;
@@ -263,6 +264,7 @@ static void roofs() {
             if (i >= 2 && i >= 600) worst = std::max(worst, pl::length(p - p1 * 2 + p2));
             p2 = p1; p1 = p;
             if (st.ground > -1e29 && st.altitude < 2500) minOver = std::min(minOver, st.altitude - st.ground);
+            if (i == 839) endOver = st.altitude - st.ground;
         }
         return worst;
     };
@@ -272,6 +274,8 @@ static void roofs() {
     CHECK(smooth < 2.0);
     CHECK(broken > 8.0);
     CHECK(over >= 1.0);
+    std::printf("  the last frame is %.2f m over the ground (the landing is not held up by the roofs before it)\n", endOver);
+    CHECK(endOver < 4.0);
 }
 
 // ---------------------------------------------------------------- 4. purity

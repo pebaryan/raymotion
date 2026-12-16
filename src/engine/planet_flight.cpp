@@ -304,7 +304,7 @@ FlightState Flight::at(double u) const {
             // `reach` seconds either side (so the camera starts to rise before the roof and stays over it after), then averaged over a narrower
             // window with a Hann weight so that it is continuous. The narrower window lies inside the wider, so the result is never below the need
             // at this moment. All of it is a function of u: nothing carries from frame to frame.
-            const double frame = 1.0 / (30.0 * std::max(o.seconds, 1e-3)), reach = 36 * frame, blur = 24;
+            const double frame = 1.0 / (30.0 * std::max(o.seconds, 1e-3)), reach = 10 * frame, blur = 14;
             auto needAt = [&](double uu) {
                 const Camera c = I.cameraOf(I.smoothAt(pathFraction(std::clamp(uu, 0.0, 1.0)) * total_));
                 const Geo q = toGeo(c.position);

@@ -59,6 +59,7 @@ void configure(Composition &inout c) {
     media::audio(0, c.duration, "out/script-assets/planet-descent-demo-wind.wav", 0, 0, 1, false, 0.35f);
     // The pad: one chord per chapter, a step up each time, resolving on the end card (frames / 30 = seconds).
     synth::enable();
+    synth::gain(0.8);                      // the score is normalised to -1.4 dBFS; 0.8 puts its peak near -3.4 dBFS (the brief asks for -3 or below)
     // orbit 0-6 s: A minor, open
     synth::note(0.8, 5.6, 110.0, 0.30, false); synth::note(0.8, 5.6, 164.81, 0.20, false); synth::note(0.8, 5.6, 220.0, 0.16, false);
     // region 6-13 s: C major
@@ -85,7 +86,7 @@ void drawCard(int frame) {
         card(i, from, to, title, note, call);
         float a = smooth(float(from), float(from + 9), float(frame)) * (1.0f - smooth(float(to - 9), float(to), float(frame)));
         if (a <= 0.0f) continue;
-        draw::roundRect(64, 760, 780, 256, 14, 0x0c1016, 0.86f * a);
+        draw::roundRect(64, 760, 900, 256, 14, 0x0c1016, 0.86f * a);
         draw::text(title, 96, 790, 60, 0xf2f4ff, a, 0, 0, draw::FONT_UI_BOLD);
         draw::text(note, 96, 872, 28, 0xb4bfcc, a);
         draw::text(call, 96, 950, 26, 0xffd27a, a, 0, 0, draw::FONT_MONO);
