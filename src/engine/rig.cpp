@@ -2,6 +2,7 @@
 #include "rmtn/rig.hpp"
 #include "rmtn/draw.hpp"
 #include "rmtn/fonts.hpp"
+#include "rmtn/json.hpp"
 #include "rmtn/media.hpp"
 #include "rig_internal.hpp"
 #include <raymath.h>
@@ -675,6 +676,80 @@ std::vector<std::pair<double, char>> visemes(const std::string& text, double fro
     out.push_back({ to, 'X' });
     return out;
 }
+
+std::vector<TimedWord> loadWords(const std::string& file, const std::string& clip) {
+    // Parsed once per file: a script may ask for the cues of every line on every frame.
+    static std::mutex mu;
+    static std::map<std::string, std::shared_ptr<const Json>> cache;
+    const std::string path = media::resolve(file);
+    std::shared_ptr<const Json> doc;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(path);
+        if (it == cache.end()) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) throw std::runtime_error("rig: cannot read words file: " + file);
+            std::stringstream ss;
+            ss << in.rdbuf();
+            it = cache.emplace(path, std::make_shared<const Json>(Json::parse(ss.str()))).first;
+        }
+        doc = it->second;
+    }
+    auto base = [](const std::string& s) { const size_t k = s.find_last_of("/\\"); return k == std::string::npos ? s : s.substr(k + 1); };
+    const Json* list = nullptr;
+    if (doc->isObject())
+        for (const auto& [key, value] : doc->asObject())
+            if (key == clip || base(key) == base(clip)) { list = &value; break; }
+    if (!list || !list->isArray()) throw std::runtime_error("rig: no words for clip '" + clip + "' in " + file);
+    std::vector<TimedWord> words;
+    for (const Json& item : list->asArray()) {
+        if (!item.isArray() || item.size() < 3 || !item[0].isString() || !item[1].isNumber() || !item[2].isNumber())
+            throw std::runtime_error("rig: a word entry must be [\"word\", start, end] in " + file);
+        words.push_back({ item[0].asString(), item[1].asNumber(), item[2].asNumber() });
+    }
+    return words;
+}
+
+std::vector<std::pair<double, char>> visemes(const std::vector<TimedWord>& words, double offset, double minShape) {
+    // How much a shape matters on screen: a closed mouth and a wide or pursed one read
+    // better than a half-open one, so they win when two shapes are too close together.
+    auto weight = [](char c) {
+        switch (c) {
+        case 'A': return 5;
+        case 'D': case 'F': case 'G': return 4;
+        case 'C': case 'E': return 3;
+        case 'H': return 2;
+        case 'B': return 1;
+        default: return 0;
+        }
+    };
+    constexpr double pause = 0.12;   // a gap longer than this shuts the mouth
+    std::vector<std::pair<double, char>> raw;
+    for (size_t i = 0; i < words.size(); i++) {
+        const TimedWord& w = words[i];
+        std::string letters;
+        for (char ch : w.text) if (std::isalpha((unsigned char)ch)) letters += ch;
+        if (letters.empty()) letters = "ah";                 // a number or symbol still has a voice
+        const double from = w.start + offset, to = std::max(w.end, w.start + 0.08) + offset;
+        auto cues = visemes(letters, from, to);
+        cues.pop_back();                                      // the closing X: decided by the gap below
+        raw.insert(raw.end(), cues.begin(), cues.end());
+        if (i + 1 == words.size() || words[i + 1].start - w.end > pause) raw.push_back({ to, 'X' });
+    }
+    std::vector<std::pair<double, char>> out;
+    for (const auto& [t, c] : raw) {
+        if (out.empty()) { out.push_back({ t, c }); continue; }
+        if (c == out.back().second) continue;
+        if (t - out.back().first < minShape) {
+            if (c == 'X') out.push_back({ out.back().first + minShape, c });   // never lose a closing rest
+            else if (weight(c) > weight(out.back().second)) out.back().second = c;
+            continue;
+        }
+        out.push_back({ t, c });
+    }
+    return out;
+}
+FaceTrack& FaceTrack::say(const std::vector<TimedWord>& words, double offset) { return mouths(visemes(words, offset)); }
 
 // ------------------------------------------------------------------ outfits
 Rectangle region(Region r) {

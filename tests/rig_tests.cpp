@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace rmtn;
@@ -174,6 +175,41 @@ static void faces() {
     bool sawD = false, sawE = false;
     for (auto& [t, m] : cues) { sawD |= m == 'D'; sawE |= m == 'E'; }
     CHECK(sawD && sawE);
+
+    // Aligned words: each word's shapes stay inside the word, a pause closes the mouth, a
+    // short gap does not, and no two cues are closer than the minimum shape length.
+    {
+        const std::vector<rig::TimedWord> words = { { "Mama", 1.0, 1.4 }, { "oh,", 1.45, 1.8 }, { "ninety-nine", 2.5, 3.1 }, { "2012", 3.1, 3.4 } };
+        const auto c = rig::visemes(words, 10.0);
+        CHECK(!c.empty() && c.front().first == 11.0 && c.front().second == 'A');
+        CHECK(std::is_sorted(c.begin(), c.end(), [](auto& a, auto& b) { return a.first < b.first; }));
+        CHECK(c.back().first >= 13.4 && c.back().second == 'X');
+        bool restAfterOh = false, restBetweenMamaAndOh = false;
+        for (auto& [t, m] : c) {
+            if (m == 'X' && near((float)t, 11.8f, 0.07f)) restAfterOh = true;
+            if (m == 'X' && t > 11.4 && t < 11.45) restBetweenMamaAndOh = true;
+        }
+        CHECK(restAfterOh && !restBetweenMamaAndOh);
+        bool tight = true, voiced = false;
+        for (size_t k = 1; k < c.size(); k++) tight &= c[k].first - c[k - 1].first >= 0.06 - 1e-9;
+        for (auto& [t, m] : c) voiced |= t > 13.1 && t < 13.4 && m != 'X';   // "2012" is a number but still speaks
+        CHECK(tight && voiced);
+        rig::FaceTrack spoken;
+        spoken.say(words, 10.0);
+        CHECK(spoken.at(11.05).mouth == 'A' && spoken.at(12.2).mouth == 'X');
+    }
+    {
+        namespace fs = std::filesystem;
+        const fs::path p = fs::temp_directory_path() / "rm_words_test.json";
+        { std::ofstream(p) << R"({"a/one.wav": [["Hi", 0.0, 0.3], ["there", 0.35, 0.8]], "two.wav": [["no", 0.1, 0.4]]})"; }
+        const auto w = rig::loadWords(p.string(), "one.wav");
+        CHECK(w.size() == 2 && w[1].text == "there" && near((float)w[1].end, 0.8f));
+        CHECK(rig::loadWords(p.string(), "two.wav").size() == 1);
+        bool threw = false;
+        try { rig::loadWords(p.string(), "three.wav"); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);
+        fs::remove(p);
+    }
 
     rig::FaceTrack ft;
     ft.expression(1, "happy", 0.5).look(2, { 1, 0 }, 0).say(3, 4, "hello");

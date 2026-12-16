@@ -278,6 +278,9 @@ FacePtr simpleFace(FaceStyle style = {});
 FacePtr svgFace(const std::string& file);
 FacePtr svgFaceFromText(const std::string& svgText);
 
+// A spoken word and when it is said (seconds, from a forced alignment of the voice-over).
+struct TimedWord { std::string text; double start = 0, end = 0; };
+
 // What the face does over time. Blinks come by themselves (seeded, every 2-5 s).
 class FaceTrack {
 public:
@@ -288,6 +291,8 @@ public:
     FaceTrack& blink(double at);
     // Mouth shapes for `text` spread over [from, to] (letters to shapes, a rough guess).
     FaceTrack& say(double from, double to, const std::string& text);
+    // The mouth for aligned words (see rig::visemes(words)), the clip starting at `offset`.
+    FaceTrack& say(const std::vector<TimedWord>& words, double offset = 0);
     // Exact mouth cues: (seconds, shape letter), e.g. from Rhubarb Lip Sync.
     FaceTrack& mouths(std::vector<std::pair<double, char>> cues);
     // Rhubarb Lip Sync's TSV output ("0.00\tX" per line), shifted by `offset` seconds.
@@ -303,6 +308,15 @@ private:
 };
 // Letters of `text` as mouth cues over [from, to].
 std::vector<std::pair<double, char>> visemes(const std::string& text, double from, double to);
+
+// The words of one clip from a words file: {"clip.wav": [["word", start, end], ...]}, the
+// layout tools/vo_batch.py's align_words.py writes. Throws if the file or the clip is missing.
+std::vector<TimedWord> loadWords(const std::string& file, const std::string& clip);
+// Mouth cues for aligned words: each word's letters are spread over its own span, a short
+// gap between words keeps the mouth moving, a longer one closes it (X), and shapes shorter
+// than `minShape` seconds are merged into their stronger neighbour so the mouth does not
+// flicker. `offset` shifts the clip to where it starts in the film.
+std::vector<std::pair<double, char>> visemes(const std::vector<TimedWord>& words, double offset = 0, double minShape = 0.06);
 
 // ------------------------------------------------------------------ outfits
 // One texture wraps the torso, hips, arms and legs. Each region is a strip: across is
