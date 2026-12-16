@@ -56,6 +56,30 @@ static void structure() {
     CHECK(a != b && b->position.x == 0 && parent.children.size() == 2);
 }
 
+// A person with a Voice: the head carries the painted face and the two dot eyes are gone; the
+// same role without a Voice keeps the eyes and a plain head.
+static void speaking() {
+    for (human3d::Role role : human3d::all()) {
+        auto plain = std::make_shared<g3d::Scene>();
+        human3d::add(*plain, role);
+        CHECK(plain->find("left-eye") != nullptr && plain->find("head")->material.dynamicMap == nullptr);
+
+        auto track = std::make_shared<rig::FaceTrack>();
+        track->say(1.0, 2.0, "hello there");
+        human3d::Voice voice;
+        voice.track = track;
+        voice.fps = 24;
+        auto scene = std::make_shared<g3d::Scene>();
+        auto* root = human3d::add(*scene, role, voice);
+        CHECK(root != nullptr && root->name == human3d::name(role));
+        CHECK(scene->find("left-eye") == nullptr && scene->find("right-eye") == nullptr);
+        auto* head = scene->find("head");
+        CHECK(head != nullptr && head->material.dynamicMap != nullptr);
+        CHECK(head->material.dynamicMap->width == 512 && head->material.dynamicMap->draw != nullptr);
+        CHECK(scene->find("nose") != nullptr && scene->find("left-arm") != nullptr);
+    }
+}
+
 static std::shared_ptr<g3d::Scene> studio() {
     auto scene = std::make_shared<g3d::Scene>();
     scene->background = { 20, 31, 43, 255 };
@@ -137,6 +161,7 @@ static bool preview(const std::filesystem::path& dir) {
 
 int main(int argc, char** argv) {
     structure();
+    speaking();
     if (argc == 3 && std::string(argv[1]) == "--preview") CHECK(preview(argv[2]));
     if (failures) { std::fprintf(stderr, "%d human3d check(s) failed\n", failures); return 1; }
     std::puts("human3d tests passed");

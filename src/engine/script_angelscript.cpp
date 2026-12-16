@@ -5833,7 +5833,12 @@ return std::string(computer3d::name(k)); }
  else if(type=="human") {
             const auto values=human3d::all(); const int index=namedIndex(values,[](auto k){
 return std::string(human3d::name(k)); }
-); if(index<0) throw std::runtime_error("unknown human prefab role: "+kind); object=parent?human3d::add(*parent,values[(size_t)index]):human3d::add(scene,values[(size_t)index]); }
+); if(index<0) throw std::runtime_error("unknown human prefab role: "+kind);
+            const bool speaks=prefab.has("speech")||prefab.has("speechWords")||prefab.has("mouths")||prefab.has("expressions")||prefab.has("gaze")||prefab.has("blinks")||prefab.flag("face",false);
+            if(speaks){ Json faceDesc=prefab; faceDesc.set("preset","toon"); const auto speaker=cachedScriptCharacter(faceDesc); human3d::Voice voice; voice.track=std::make_shared<const rig::FaceTrack>(speaker->face); voice.fps=fps;
+                const auto& box=prefab["faceBox"]; if(box.isArray()&&box.size()>=4)voice.box={(float)box[0].asNumber(),(float)box[1].asNumber(),(float)box[2].asNumber(),(float)box[3].asNumber()};
+                object=parent?human3d::add(*parent,values[(size_t)index],voice):human3d::add(scene,values[(size_t)index],voice); }
+            else object=parent?human3d::add(*parent,values[(size_t)index]):human3d::add(scene,values[(size_t)index]); }
  else if(type=="interior") {
             const auto values=interior3d::all(); const int index=namedIndex(values,[](auto k){
 return std::string(interior3d::name(k)); }
