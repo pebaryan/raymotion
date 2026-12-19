@@ -75,7 +75,10 @@ std::vector<Color> outfitRows(const Outfit& o, Region r, float v0, float v1, int
 
 // The lit strands of a head of hair: the same hue, brighter (a lift toward white would grey it).
 inline Color sheen(Color c) {
-    auto up = [](unsigned char v) { return (unsigned char)std::min(255.f, v * 1.5f + 22.f); };
+    const float lum = (0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b) / 255.f;
+    const float k = 1.f + 0.55f - 0.3f * lum - 0.2f * lum * lum;
+    const float add = 22.f * (1.f - lum);
+    auto up = [&](unsigned char v) { return (unsigned char)std::min(246.f, v * k + add); };
     return Color{ up(c.r), up(c.g), up(c.b), c.a };
 }
 

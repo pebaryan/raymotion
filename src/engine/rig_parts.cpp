@@ -124,7 +124,9 @@ void hair() {
             behind(super("back", Joint::Head, { 0, h * 0.4f, -h * 0.2f }, { h * 1.02f, h * 0.85f, h * 0.62f }, 0.8f, 1, Paint::Hair)),
             super("lock-L", Joint::Head, { h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair),
             super("lock-R", Joint::Head, { -h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair),
-            super("fringe", Joint::Head, { 0, h * 0.82f, h * 0.27f }, { h * 0.74f, h * 0.2f, h * 0.24f }, 0.7f, 1, Paint::Hair) };
+            super("fringe", Joint::Head, { 0, h * 0.82f, h * 0.27f }, { h * 0.74f, h * 0.2f, h * 0.24f }, 0.7f, 1, Paint::Hair) ,
+            [&] { Prim streak = rotated(super("sheen", Joint::Head, { 0, h * 0.93f, h * 0.25f }, { h * 0.5f, h * 0.06f, h * 0.18f }, 1, 1, Paint::HairLight), { 24, 0, 0 });
+                  streak.depth2d = 0.06f; return streak; }() };
     });
     def("hair.bun", Slot::Hair, [](const Build& b, Side s, float k) {
         auto v = parts::get("hair.short").make(b, s, k);
