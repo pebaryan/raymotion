@@ -224,7 +224,10 @@ void hair() {
 
 // ---- torsos and hips (the chest joint is the waist; the pelvis joint the hip line)
 Prim neck(const Build& b, float r = 0.3f) {
-    return super("neck", Joint::Chest, { 0, b.torso.y + b.neck * 0.5f, 0 }, { b.torso.x * r, b.neck + b.head * 0.18f, b.torso.x * r }, 0.4f, 1, Paint::Skin);
+    // Sorts behind the head, whose chin it reaches into, and behind the torso's collar.
+    Prim n = super("neck", Joint::Chest, { 0, b.torso.y + b.neck * 0.5f, 0 }, { b.torso.x * r, b.neck + b.head * 0.18f, b.torso.x * r }, 0.4f, 1, Paint::Skin);
+    n.depth2d = -0.05f;
+    return n;
 }
 void torsos() {
     def("torso.round", Slot::Torso, [](const Build& b, Side, float) {
