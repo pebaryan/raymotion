@@ -17,7 +17,7 @@
 
 | Frame | What I saw |
 | --- | --- |
-| 40 (before the layout move) | six styles front, names under; fringe tufts on the forehead, bun attached, sheen streak on short/bun/ponytail/long |
+| 40 | six styles front; strands flow from a parting, crescent of light on the crown; bangs break the hairline (earlier version, before the strand rework, was judged "still bad" by the owner) |
 | 100 | turned about 55 degrees: fringe, bun and sheen stay on the skull; bob's side lock reads as a flat blob over the ear; ponytail's tail barely shows |
 | 230 | six colours: sheen visible on chestnut, ink black, copper, blond and silver; teal spiky has none (spiky has no streak) |
 | 330 | end card over the dimmed heads |

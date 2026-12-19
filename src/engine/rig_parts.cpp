@@ -103,10 +103,8 @@ std::vector<Prim> fringe(float h, float sweep) {
     auto tuft = [&](float x, float y, float w, float tilt, Paint paint) {
         return rotated(super("tuft", Joint::Head, { sweep * x * h, y * h, h * 0.255f }, { w * h, h * 0.2f, h * 0.24f }, 1, 1, paint), { 16, 0, sweep * tilt });
     };
-    Prim streak = rotated(super("sheen", Joint::Head, { sweep * -0.02f * h, h * 0.93f, h * 0.25f }, { h * 0.42f, h * 0.06f, h * 0.18f }, 1, 1, Paint::HairLight), { 24, 0, sweep * 10 });
-    streak.depth2d = 0.06f;
-    return { tuft(-0.2f, 0.8f, 0.36f, 24, Paint::Hair), tuft(0.02f, 0.84f, 0.4f, 16, Paint::Hair), streak,
-             super("burn-L", Joint::Head, { h * 0.43f, h * 0.62f, -h * 0.04f }, { h * 0.08f, h * 0.24f, h * 0.15f }, 1, 1, Paint::Hair),
+    (void)tuft;
+    return { super("burn-L", Joint::Head, { h * 0.43f, h * 0.62f, -h * 0.04f }, { h * 0.08f, h * 0.24f, h * 0.15f }, 1, 1, Paint::Hair),
              super("burn-R", Joint::Head, { -h * 0.43f, h * 0.62f, -h * 0.04f }, { h * 0.08f, h * 0.24f, h * 0.15f }, 1, 1, Paint::Hair) };
 }
 void hair() {
@@ -123,16 +121,12 @@ void hair() {
             capOf(dome("cap", Joint::Head, { 0, h * 0.56f, -h * 0.04f }, { h * 1.04f, h * 0.94f, h * 1.0f }, -0.05f, Paint::Hair), 0.42f),
             behind(super("back", Joint::Head, { 0, h * 0.4f, -h * 0.2f }, { h * 1.02f, h * 0.85f, h * 0.62f }, 0.8f, 1, Paint::Hair)),
             super("lock-L", Joint::Head, { h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair),
-            super("lock-R", Joint::Head, { -h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair),
-            super("fringe", Joint::Head, { 0, h * 0.82f, h * 0.27f }, { h * 0.74f, h * 0.2f, h * 0.24f }, 0.7f, 1, Paint::Hair) ,
-            [&] { Prim streak = rotated(super("sheen", Joint::Head, { 0, h * 0.93f, h * 0.25f }, { h * 0.5f, h * 0.06f, h * 0.18f }, 1, 1, Paint::HairLight), { 24, 0, 0 });
-                  streak.depth2d = 0.06f; return streak; }() };
+            super("lock-R", Joint::Head, { -h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair) };
     });
     def("hair.bun", Slot::Hair, [](const Build& b, Side s, float k) {
         auto v = parts::get("hair.short").make(b, s, k);
         v.push_back(super("tie", Joint::Head, { 0, b.head * 0.97f, -b.head * 0.22f }, { b.head * 0.3f, b.head * 0.08f, b.head * 0.3f }, 1, 1, Paint::Accent));
         v.push_back(super("bun", Joint::Head, { 0, b.head * 1.06f, -b.head * 0.22f }, Vector3Scale({ 1, 0.9f, 1 }, b.head * 0.32f), 1, 1, Paint::Hair));
-        v.push_back(super("bun-lit", Joint::Head, { b.head * 0.07f, b.head * 1.1f, -b.head * 0.12f }, Vector3Scale({ 1.0f, 0.3f, 0.6f }, b.head * 0.2f), 1, 1, Paint::HairLight));
         return v;
     });
     def("hair.ponytail", Slot::Hair, [](const Build& b, Side s, float k) {
@@ -148,7 +142,7 @@ void hair() {
         const float spikes[][3] = { { 0, 1.0f, 0.1f }, { -0.25f, 0.95f, 0.05f }, { 0.25f, 0.95f, 0.05f },
                                     { -0.12f, 0.9f, -0.25f }, { 0.12f, 0.9f, -0.25f }, { 0, 0.85f, 0.3f } };
         for (int i = 0; i < 6; i++) {
-            Prim c = super("spike", Joint::Head, { spikes[i][0] * h, spikes[i][1] * h, spikes[i][2] * h }, { h * 0.2f, h * 0.28f, h * 0.2f }, 1, 1, Paint::Hair);
+            Prim c = super("spike", Joint::Head, { spikes[i][0] * h, spikes[i][1] * h, spikes[i][2] * h }, { h * 0.15f, h * 0.22f, h * 0.15f }, 1, 1, Paint::Hair);
             c.kind = Prim::Kind::Cone;
             c.rot = { spikes[i][2] * 90, 0, -spikes[i][0] * 110 };
             v.push_back(c);
