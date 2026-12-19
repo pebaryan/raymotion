@@ -993,6 +993,7 @@ std::string signature(const Look& l, const std::string& slot) {
         switch (p.paint) {
         case Paint::Skin: c = l.skin; break;
         case Paint::Hair: c = l.hairColor; break;
+        case Paint::HairLight: c = l.hairColor; o << "light"; break;
         case Paint::Shoes: c = l.shoes; break;
         case Paint::Accent: c = l.accent; break;
         case Paint::Metal: c = l.metal; break;

@@ -73,10 +73,17 @@ void drawLabel(const Ctx& c, Rectangle box, const std::string& text, Color bg, b
 // survive, a small motif does not. Cached by outfit id.
 std::vector<Color> outfitRows(const Outfit& o, Region r, float v0, float v1, int n);
 
+// The lit strands of a head of hair: the same hue, brighter (a lift toward white would grey it).
+inline Color sheen(Color c) {
+    auto up = [](unsigned char v) { return (unsigned char)std::min(255.f, v * 1.5f + 22.f); };
+    return Color{ up(c.r), up(c.g), up(c.b), c.a };
+}
+
 inline Color paintColor(const Look& l, const Prim& p) {
     switch (p.paint) {
     case Paint::Skin: case Paint::Face: return l.skin;
     case Paint::Hair: return l.hairColor;
+    case Paint::HairLight: return sheen(l.hairColor);
     case Paint::Shoes: return l.shoes;
     case Paint::Accent: return l.accent;
     case Paint::Metal: return l.metal;

@@ -356,7 +356,7 @@ const char* name(Slot s);
 
 // Where a primitive takes its colour from. Label: `color`, with the look's `sign` text
 // (or the prim's own `label`) across its front, readable from the back too.
-enum class Paint { Skin, Hair, Shoes, Accent, Metal, Dark, Outfit, Face, Fixed, Label };
+enum class Paint { Skin, Hair, Shoes, Accent, Metal, Dark, Outfit, Face, Fixed, Label, HairLight };
 
 // A shape attached to a joint. Super: a superellipsoid (squareV/squareH 1 = round, small
 // = boxy; cylinder = squareV small, squareH 1) tapered to `taper` times its width at the
