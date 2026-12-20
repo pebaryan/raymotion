@@ -1,0 +1,122 @@
+// paper_world_tests.cpp -- g3d::paperLandscape (rmtn/paper_world.hpp), CPU only: the cuts have the right
+// area, holes and nesting, each layer sits on the one below it, and every sheet builds.
+#include "rmtn/raymotion.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+static const float PI_F = 3.14159265358979f;
+
+using namespace rmtn;
+using namespace rmtn::g3d;
+
+static int failures = 0;
+#define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
+
+static float area(const std::vector<Vector2>& p) {
+    double a = 0;
+    for (size_t i = 0; i < p.size(); i++) a += (double)p[i].x * p[(i + 1) % p.size()].y - (double)p[(i + 1) % p.size()].x * p[i].y;
+    return (float)std::fabs(a / 2);
+}
+
+// A cone of radius 0.5 m: h = 1 at the centre, 0 at r = 0.5.
+static float cone(float x, float z) { return std::max(0.f, 1.f - std::hypot(x, z) / 0.5f); }
+// A ring: high between r = 0.2 and r = 0.4, low in the middle and outside.
+static float ring(float x, float z) { const float r = std::hypot(x, z); return std::max(0.f, 1.f - std::fabs(r - 0.3f) / 0.1f); }
+
+static void contourArea() {
+    for (float level : { 0.25f, 0.5f, 0.75f }) {
+        auto regions = paperContours(cone, level, 1.4f, 1.4f, 90, 2, 0);
+        CHECK(regions.size() == 1);
+        if (regions.size() != 1) continue;
+        CHECK(regions[0].holes.empty());
+        const float r = 0.5f * (1 - level), want = PI_F * r * r;
+        CHECK(std::fabs(area(regions[0].outer) - want) < 0.03f * want);      // within 3 % of the true disc
+    }
+    CHECK(paperContours(cone, 1.5f, 1.4f, 1.4f, 90, 2, 0).empty());          // above the summit: nothing
+}
+
+static void ringHasHole() {
+    auto regions = paperContours(ring, 0.5f, 1.4f, 1.4f, 120, 2, 0);
+    CHECK(regions.size() == 1);
+    if (regions.size() != 1) return;
+    CHECK(regions[0].holes.size() == 1);
+    if (regions[0].holes.size() == 1) {
+        // The band is r in [0.25, 0.35]: area pi (0.35^2 - 0.25^2) = 0.1885; the hole is the disc of r = 0.25.
+        CHECK(std::fabs(area(regions[0].holes[0]) - PI_F * 0.25f * 0.25f) < 0.05f * 0.196f);
+        CHECK(std::fabs(area(regions[0].outer) - PI_F * 0.35f * 0.35f) < 0.05f * 0.385f);
+    }
+}
+
+static void bordersAreClosed() {
+    // High ground at the border: the cut runs along the border and the loop closes there.
+    auto high = [](float, float) { return 0.9f; };
+    auto regions = paperContours(high, 0.5f, 2.0f, 1.0f, 40, 0, 0);
+    CHECK(regions.size() == 1);
+    if (regions.size() == 1) {
+        CHECK(std::fabs(area(regions[0].outer) - 2.0f) < 0.02f);
+        for (Vector2 p : regions[0].outer) CHECK(std::fabs(p.x) <= 1.0001f && std::fabs(p.y) <= 0.5001f);
+    }
+}
+
+static void landscapeStacks() {
+    PaperLandscapeOptions o;
+    o.height = cone;
+    o.width = o.depth = 1.4f;
+    o.layers = 6;
+    auto land = paperLandscape(o);
+    CHECK(land->pieces.size() >= 6);
+    int last = -1;
+    float prevArea = 1e9f;
+    for (const auto& p : land->pieces) {
+        CHECK(p.layer >= last);
+        last = p.layer;
+        try { CHECK(p.sheet->panelCount() >= 1); } catch (const std::exception& e) { std::fprintf(stderr, "layer %d pts %zu holes %zu: %s\n", p.layer, p.sheet->outline.size(), p.sheet->holes.size(), e.what()); failures++; }
+    }
+    for (int layer = 0; layer < o.layers; layer++) {        // one cone: one piece a layer, each smaller than the last
+        float total = 0;
+        int count = 0;
+        for (const auto& p : land->pieces)
+            if (p.layer == layer) { total += area(p.sheet->outline); count++; }
+        CHECK(count == 1);
+        CHECK(total < prevArea);
+        prevArea = total;
+    }
+    // Each layer's outline lies on the layer below.
+    for (const auto& up : land->pieces) {
+        if (up.layer == 0) continue;
+        int covered = 0, total = 0;
+        for (Vector2 q : up.sheet->outline) {
+            total++;
+            for (const auto& lo : land->pieces)
+                if (lo.layer == up.layer - 1 && lo.sheet->panelAt({ q.x, q.y }) >= 0) { covered++; break; }
+        }
+        CHECK(covered == total);
+    }
+    // A prop's height follows the ground.
+    CHECK(land->topAt(0, 0) > land->topAt(0.3f, 0));
+    CHECK(land->topAt(0.3f, 0) > land->topAt(0.69f, 0.69f));
+    CHECK(std::fabs(land->topAt(0.69f, 0.69f) - land->layerTop(0)) < 1e-6f);
+    CHECK(land->layersAt(0, 0) == 6);
+}
+
+static void refusals() {
+    bool threw = false;
+    PaperLandscapeOptions o;
+    o.layers = 1;
+    try { paperLandscape(o); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
+int main() try {
+    contourArea();
+    ringHasHole();
+    bordersAreClosed();
+    landscapeStacks();
+    refusals();
+    if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
+    std::puts("paper world tests passed");
+    return 0;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "exception: %s\n", e.what());
+    return 1;
+}

@@ -17,6 +17,7 @@
 #include "popup_book.hpp"
 #include "papercraft.hpp"
 #include "paper_prefabs.hpp"
+#include "paper_world.hpp"
 #include "media.hpp"
 #include "prefab.hpp"
 #include "diagram.hpp"
