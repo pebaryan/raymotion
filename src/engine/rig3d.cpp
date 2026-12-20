@@ -245,7 +245,7 @@ g3d::Object3D* add(g3d::Object3D& parentNode, CharacterPtr ch, int fps) {
         }
         for (const std::string& slot : slotKeys()) {
             for (const Prim& p : prims(look, slot)) {
-                if (p.paint == Paint::HairLight) continue;      // a painted sheen: 3D has real light
+                // HairLight prims are lit locks: drawn in 3D too
                 g3d::Material m = materialFor(look, p);
                 if (p.paint == Paint::Outfit && outfitTex) { m.dynamicMap = outfitTex; m.color = WHITE; }
                 if (p.paint == Paint::Face && faceTex) { m.dynamicMap = faceTex; m.color = WHITE; }
@@ -380,7 +380,7 @@ std::shared_ptr<g3d::AnimatedMesh> bakeAnimated(const Look& look, const std::vec
     // What to bake: opaque shapes (a visor, a model file, a see-through label are left out).
     std::vector<Prim> shapes;
     for (const Prim& p : prims(look))
-        if (p.paint != Paint::HairLight && p.kind != Prim::Kind::Model && !((p.paint == Paint::Fixed || p.paint == Paint::Label) && p.color.a < 255))
+        if (p.kind != Prim::Kind::Model && !((p.paint == Paint::Fixed || p.paint == Paint::Label) && p.color.a < 255))
             shapes.push_back(p);
     std::vector<MeshData> local(shapes.size());           // rigid shapes in their own space
     for (size_t i = 0; i < shapes.size(); i++) {
