@@ -34,6 +34,8 @@ struct PaperLandscapeOptions {
     int smoothing = 2;                              // Chaikin rounds on each cut: 0 = straight facets
     std::vector<Color> palette;                     // base to summit; empty = a meadow-to-snow set
     float edgeShade = 0.78f;                        // the cut edge, darker than the face
+    int trees = 0;                                  // paper pines scattered on the mid layers (placed from `seed`)
+    float treeHeight = 0.26f;                       // metres
     float minIslandArea = 0.0f;                     // drop cut-outs smaller than this, m^2 (0 = a few cells)
 };
 
@@ -63,6 +65,26 @@ Object3D* addPaperLandscape(Scene& scene, PaperLandscapePtr land);
 struct PaperRegion { std::vector<Vector2> outer; std::vector<std::vector<Vector2>> holes; };
 std::vector<PaperRegion> paperContours(const std::function<float(float, float)>& f, float level,
                                        float width, float depth, int cells, int smoothing, float minArea);
+
+
+// ---------------------------------------------------------------- stand-up cut-outs
+// Props cut from card and stood up: flat shapes (g3d::Sheet) on edge, so they read as paper cut-outs seen from
+// any side. Each returns a group whose origin is at the foot (y = 0 on the ground). All are pure in their numbers.
+struct PaperTreeOptions {
+    float height = 0.26f;                           // metres, trunk to tip
+    int seed = 0;                                   // varies the tiers a little
+    Color leaf{ 74, 138, 84, 255 }, trunk{ 128, 92, 62, 255 };
+    float thickness = 0.0015f;
+};
+// A pine of three zig-zag tiers cut twice and crossed at right angles, so it has no edge-on side.
+Object3D* addPaperTree(Object3D& parent, const PaperTreeOptions& o = {});
+// A puffy cloud, flat underneath, `width` wide, standing in the x-y plane.
+Object3D* addPaperCloud(Object3D& parent, float width, int seed = 0, Color c = { 250, 250, 252, 255 });
+// A sun: a disc with rays, the rays turning with `seconds`; `radius` to the ray tips.
+Object3D* addPaperSun(Object3D& parent, float radius, float seconds, Color c = { 255, 206, 84, 255 });
+// Paper sea: `rows` strips with wavy tops standing across `width` (x), the back row first, each a little nearer
+// (+z) and lower than the last; the waves slide and bob with `seconds`. The group's origin is the back row's foot.
+Object3D* addPaperSea(Object3D& parent, float width, float waveHeight, int rows, float seconds, int seed = 0);
 
 }  // namespace g3d
 }  // namespace rmtn

@@ -560,6 +560,31 @@ you pose it from its numbers each frame, as with the underlying type.
   than the neck's tip, the wings above the body's ridge, no hole in the body. The loop solver is shown by the Miura and
   waterbomb examples, not used here.
 
+## Paper world
+
+`include/rmtn/paper_world.hpp`. Scenery built of paper, for dioramas: a landscape of stacked cut card and stand-up cut-outs.
+
+    auto land = g3d::paperLandscape({});                        // C++
+    g3d::addPaperLandscape(*scene, land);                       // trees too, if options.trees > 0
+    float y = land->topAt(0.3f, -0.2f);                         // where a prop stands
+
+    world.addPaperLandscape(2.0f, 1.4f, 8, 0, 22);              // script: width, depth, layers, seed, trees
+    world.addPaperSun(0.2f, seconds);  world.addPaperCloud(0.4f, seed);  world.addPaperSea(2.6f, 0.06f, 5, seconds);
+
+* **Landscape.** The height function (0..1; default: soft hills placed from `seed`) is sliced at `layers` levels. Each slice is the
+  ground at least that high, cut as marching-squares contours, smoothed (Chaikin rounds) and simplified, with lakes as holes and
+  separate hills as separate sheets. Layer 0 is the whole rectangle. Each card is `thickness` thick (default 18 mm board; thin paper
+  shows no steps at this scale) with `gap` between, coloured along `palette` by height, with a darker cut edge. Cards are not
+  tessellated for light-through-layers (a scene of 11 cards would be two million vertices).
+* **Pines.** `trees` paper pines are scattered on the mid layers (not the base card or the bare summits), each two zig-zag cut-outs
+  crossed at right angles, so no side is edge-on.
+* **Sun, clouds, sea.** Cut-outs stood on edge. The sun's rays turn, the clouds are flat underneath, and the sea is `rows` wavy strips,
+  each nearer and lower than the last, sliding and bobbing with `seconds`. All are pure in their numbers.
+* *Limits.* `topAt` follows the height function, so beside a step's edge it can differ from the cut by one layer. Props come as
+  prefabs only (no custom outline from a script yet).
+* Tests: `paper_world` (CPU): contour areas within 3-5 %, a ring's lake, closed borders, each layer on the one below, `topAt`,
+  a vertex budget. Example: `examples/scripts/paper_landscape.as`.
+
 ## Limits in one place
 
 * A loop pattern needs `drive` and a crease assignment; keep drivers below about 170 degrees; at most 64 driving folds and

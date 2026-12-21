@@ -99,6 +99,20 @@ static void landscapeStacks() {
     CHECK(land->layersAt(0, 0) == 6);
 }
 
+static void meshSize() {
+    PaperLandscapeOptions o;
+    o.trees = 0;
+    auto land = paperLandscape(o);
+    size_t verts = 0;
+    for (const auto& p : land->pieces) {
+        auto m = sheetMesh(*p.sheet);
+        std::printf("  layer %d: front %zu back %zu edge %zu contact %zu\n", p.layer, m.front.position.size() / 3, m.back.position.size() / 3, m.edge.position.size() / 3, m.contact.position.size() / 3);
+        verts += m.front.position.size() / 3 + m.back.position.size() / 3 + m.edge.position.size() / 3 + m.contact.position.size() / 3;
+    }
+    std::printf("landscape: %zu pieces, %zu mesh vertices\n", land->pieces.size(), verts);
+    CHECK(verts < 100000);       // thick board is not tessellated for light-through-layers
+}
+
 static void refusals() {
     bool threw = false;
     PaperLandscapeOptions o;
@@ -112,6 +126,7 @@ int main() try {
     ringHasHole();
     bordersAreClosed();
     landscapeStacks();
+    meshSize();
     refusals();
     if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
     std::puts("paper world tests passed");

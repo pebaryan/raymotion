@@ -10,6 +10,12 @@ namespace rmtn {
 namespace g3d {
 namespace {
 
+float hash01(int seed, int k) {
+    unsigned v = (unsigned)(seed * 7919 + k * 104729 + 977);
+    v ^= v >> 15; v *= 0x2c1b3c6dU; v ^= v >> 12; v *= 0x297a2d39U; v ^= v >> 15;
+    return (v & 0xffff) / 65535.f;
+}
+
 // A few soft hills, placed from `seed` over a width x depth ground; 0..1.
 std::function<float(float, float)> defaultHills(int seed, float width, float depth) {
     auto h01 = [seed](int k) {
@@ -249,6 +255,8 @@ PaperLandscapePtr paperLandscape(const PaperLandscapeOptions& in) {
             s->lift = 0.0004f;
             s->paper(face, under, o.edgeShade);
             s->contactShadow = 0;       // the contact skirt only works on the table
+            s->lightLayers = false;     // thick board: no light through it, and no per-vertex tessellation
+            s->tessellation = 10.f * o.width;
             s->invalidate();
             land->pieces.push_back({ i, s });
         }
@@ -262,7 +270,148 @@ Object3D* addPaperLandscape(Scene& scene, PaperLandscapePtr land) {
         Object3D* sheet = addSheet(*root, piece.sheet);
         sheet->position = { 0, piece.layer * land->pitch(), 0 };
     }
+    const PaperLandscapeOptions& o = land->options;
+    int placed = 0;
+    std::vector<Vector2> spots;
+    for (int attempt = 0; placed < o.trees && attempt < o.trees * 40; attempt++) {
+        const float x = (hash01(o.seed, attempt * 2 + 500) - 0.5f) * 0.9f * o.width, z = (hash01(o.seed, attempt * 2 + 501) - 0.5f) * 0.9f * o.depth;
+        const int n = land->layersAt(x, z);
+        if (n < 2 || n > o.layers - 2) continue;                        // not on the base card or the bare summits
+        bool clear = true;
+        for (Vector2 q : spots) if (std::hypot(q.x - x, q.y - z) < 0.55f * o.treeHeight) { clear = false; break; }
+        if (!clear) continue;
+        spots.push_back({ x, z });
+        PaperTreeOptions t;
+        t.height = o.treeHeight * (0.8f + 0.4f * hash01(o.seed, attempt + 900));
+        t.seed = attempt;
+        Object3D* tree = addPaperTree(*root, t);
+        tree->position = { x, land->topAt(x, z) + 0.0005f, z };
+        tree->rotation = { 0, hash01(o.seed, attempt + 1300) * 90.f, 0 };
+        placed++;
+    }
     return root;
+}
+
+
+// ---------------------------------------------------------------- stand-up cut-outs
+namespace {
+
+SheetPtr cutOut(std::vector<Vector2> outline, Color c, float thickness, float shade = 0.8f, float backShade = 0.85f) {
+    auto s = std::make_shared<Sheet>();
+    s->outline = std::move(outline);
+    s->thickness = thickness;
+    s->gap = thickness;
+    s->lift = 0.0003f;
+    const Color back{ (unsigned char)(c.r * backShade), (unsigned char)(c.g * backShade), (unsigned char)(c.b * backShade), 255 };
+    s->paper(c, back, shade);
+    s->contactShadow = 0;
+    s->lightLayers = false;
+    s->tessellation = 100.f;
+    s->invalidate();
+    return s;
+}
+
+// A sheet stood up on edge (u -> x, v -> y up) in a group turned by `yaw` about y; returns the group.
+Object3D* standUp(Object3D& parent, SheetPtr s, float yaw, Vector3 at) {
+    Object3D* g = parent.add();
+    g->position = at;
+    g->rotation = { 0, yaw, 0 };
+    Object3D* sheet = addSheet(*g, std::move(s));
+    sheet->rotation = { -90, 0, 0 };
+    return g;
+}
+
+}  // namespace
+
+Object3D* addPaperTree(Object3D& parent, const PaperTreeOptions& o) {
+    const float H = o.height, trunkH = 0.16f * H, trunkW = 0.05f * H;
+    const float tw[3] = { 0.30f * H * (0.9f + 0.2f * hash01(o.seed, 1)), 0.23f * H * (0.9f + 0.2f * hash01(o.seed, 2)), 0.16f * H };
+    float y[4];
+    y[0] = trunkH * 0.7f;
+    for (int k = 1; k < 3; k++) y[k] = y[k - 1] + 0.27f * H;
+    y[3] = H;
+    std::vector<Vector2> canopy;
+    canopy.push_back({ -tw[0], y[0] });
+    canopy.push_back({ tw[0], y[0] });
+    for (int k = 0; k < 2; k++) {
+        canopy.push_back({ 0.34f * tw[k], y[k + 1] });
+        canopy.push_back({ tw[k + 1], y[k + 1] });
+    }
+    canopy.push_back({ 0, H });
+    for (int k = 1; k >= 0; k--) {
+        canopy.push_back({ -tw[k + 1], y[k + 1] });
+        canopy.push_back({ -0.34f * tw[k], y[k + 1] });
+    }
+    Object3D* tree = parent.add();
+    const std::vector<Vector2> trunk = { { -trunkW / 2, 0 }, { trunkW / 2, 0 }, { trunkW / 2, y[0] + 0.02f * H }, { -trunkW / 2, y[0] + 0.02f * H } };
+    for (int i = 0; i < 2; i++) {
+        const float yaw = i * 90.f;
+        standUp(*tree, cutOut(trunk, o.trunk, o.thickness), yaw, { 0, 0, 0 });
+        standUp(*tree, cutOut(canopy, o.leaf, o.thickness, 0.7f), yaw, { 0, 0.0004f * (i + 1), 0 });
+    }
+    return tree;
+}
+
+Object3D* addPaperCloud(Object3D& parent, float width, int seed, Color c) {
+    const int N = 30;
+    const float W = width / 2, Hh = width * 0.26f;
+    std::vector<Vector2> o;
+    for (int i = 0; i <= N; i++) {
+        const float a = 3.14159265f * (1.f - (float)i / N);
+        const float bump = 0.62f + 0.22f * std::sin(a * 5.f + hash01(seed, 3) * 6.f) + 0.12f * std::sin(a * 9.f + hash01(seed, 4) * 6.f);
+        o.push_back({ std::cos(a) * W * (0.92f + 0.08f * std::sin(a)), std::sin(a) * Hh * bump * 1.7f });
+    }
+    o.back().y = 0;
+    o.front().y = 0;
+    Object3D* g = parent.add();
+    standUp(*g, cutOut(o, c, 0.004f, 0.9f, 1.0f), 0, { 0, 0, 0 });
+    return g;
+}
+
+Object3D* addPaperSun(Object3D& parent, float radius, float seconds, Color c) {
+    const int N = 36;
+    std::vector<Vector2> rays;
+    const float spin = seconds * 0.35f;
+    for (int i = 0; i < N; i++) {
+        const float a = 6.2831853f * i / N + spin, r = i % 2 == 0 ? radius : radius * 0.74f;
+        rays.push_back({ std::cos(a) * r, std::sin(a) * r });
+    }
+    std::vector<Vector2> disc;
+    for (int i = 0; i < 40; i++) {
+        const float a = 6.2831853f * i / 40;
+        disc.push_back({ std::cos(a) * radius * 0.6f, std::sin(a) * radius * 0.6f });
+    }
+    Object3D* g = parent.add();
+    standUp(*g, cutOut(rays, c, 0.003f), 0, { 0, 0, 0 });
+    const Color core{ (unsigned char)std::min(255, c.r + 0), (unsigned char)(c.g * 0.88f), (unsigned char)(c.b * 0.6f), 255 };
+    standUp(*g, cutOut(disc, core, 0.003f), 0, { 0, 0, 0.0075f });
+    return g;
+}
+
+Object3D* addPaperSea(Object3D& parent, float width, float waveHeight, int rows, float seconds, int seed) {
+    Object3D* g = parent.add();
+    for (int r = 0; r < rows; r++) {
+        const float f = rows > 1 ? (float)r / (rows - 1) : 0.f;           // 0 back .. 1 front
+        const float lam = width / (5.5f + 1.5f * hash01(seed, r));
+        const float amp = waveHeight * (0.30f + 0.25f * f);
+        const float dir = r % 2 ? -1.f : 1.f;
+        const float phase = dir * seconds * (0.9f + 0.25f * hash01(seed, r + 9)) + r * 1.7f;
+        const float base = waveHeight * (1.35f - 0.75f * f);
+        std::vector<Vector2> o;
+        o.push_back({ -width / 2, 0 });
+        o.push_back({ width / 2, 0 });
+        const int N = 64;
+        for (int i = N; i >= 0; i--) {
+            const float u = -width / 2 + width * i / N;
+            const float w = std::sin(6.2831853f * u / lam + phase) + 0.35f * std::sin(12.566f * u / lam + phase * 1.3f);
+            o.push_back({ u, std::max(0.2f * waveHeight, base + amp * w + 0.015f * waveHeight * std::sin(seconds * 2.f + r)) });
+        }
+        const Color back{ 36, 94, 150, 255 }, front{ 98, 176, 214, 255 };
+        auto mix = [&](unsigned char a, unsigned char b2) { return (unsigned char)std::lround(a + (b2 - a) * f); };
+        const Color c{ mix(back.r, front.r), mix(back.g, front.g), mix(back.b, front.b), 255 };
+        standUp(*g, cutOut(o, c, 0.003f, 0.75f), 0, { 0, 0, r * 0.03f });
+    }
+    return g;
 }
 
 }  // namespace g3d
