@@ -113,6 +113,30 @@ static void meshSize() {
     CHECK(verts < 100000);       // thick board is not tessellated for light-through-layers
 }
 
+static void dioramaBuilds() {
+    // Every seed and every stage of opening builds (the cut-outs triangulate: pines never touch each other or the ends).
+    int built = 0;
+    for (int seed = 0; seed < 12; seed++)
+        for (float open : { 0.f, 0.15f, 0.4f, 0.6f, 0.85f, 1.f }) {
+            Scene scene;
+            PaperDioramaOptions o;
+            o.seed = seed;
+            o.open = open;
+            try {
+                Object3D* g = addPaperDiorama(scene, o);
+                CHECK(g != nullptr);
+                built++;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "diorama seed %d open %.2f: %s\n", seed, open, e.what());
+                failures++;
+            }
+        }
+    CHECK(built == 72);
+    bool threw = false;
+    try { Scene scene; PaperDioramaOptions o; o.width = 0; addPaperDiorama(scene, o); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
 static void refusals() {
     bool threw = false;
     PaperLandscapeOptions o;
@@ -127,6 +151,7 @@ int main() try {
     bordersAreClosed();
     landscapeStacks();
     meshSize();
+    dioramaBuilds();
     refusals();
     if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
     std::puts("paper world tests passed");

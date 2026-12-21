@@ -1,5 +1,6 @@
 // paper_world.cpp -- a papercraft world: a landscape of stacked cut paper (rmtn/paper_world.hpp).
 #include "rmtn/paper_world.hpp"
+#include "rmtn/draw.hpp"
 #include <algorithm>
 #include <cmath>
 #include <functional>
@@ -412,6 +413,191 @@ Object3D* addPaperSea(Object3D& parent, float width, float waveHeight, int rows,
         standUp(*g, cutOut(o, c, 0.003f, 0.75f), 0, { 0, 0, r * 0.03f });
     }
     return g;
+}
+
+
+// ---------------------------------------------------------------- the diorama
+namespace {
+
+float ease01(float x) { x = std::clamp(x, 0.f, 1.f); return x * x * (3.f - 2.f * x); }
+
+struct FlatSpec {
+    float z = 0;                                    // the hinge's depth from the rear, metres
+    float b0 = 0, b1 = 0;                           // the panel's base, along u
+    std::vector<Vector2> top;                       // right to left, (u, height above the hinge): everything above the base
+    Color colour;
+};
+
+// A pine's silhouette points left to right, standing on height `base` at u.
+void pineProfile(std::vector<Vector2>& out, float u, float base, float H, int seed) {
+    const float tw0 = 0.30f * H * (0.9f + 0.2f * hash01(seed, 1)), tw1 = 0.23f * H, tw2 = 0.16f * H;
+    const float y0 = base, y1 = base + 0.30f * H, y2 = base + 0.58f * H;
+    const Vector2 pts[] = { { -tw0, y0 }, { -0.34f * tw0, y1 }, { -tw1, y1 }, { -0.34f * tw1, y2 }, { -tw2, y2 }, { 0, base + H },
+                            { tw2, y2 }, { 0.34f * tw1, y2 }, { tw1, y1 }, { 0.34f * tw0, y1 }, { tw0, y0 } };
+    for (const Vector2& q : pts) out.push_back({ u + q.x, q.y });
+}
+
+// A hill silhouette across [b0, b1]: heights from `ridge`, pines standing on it at `treeAt` (one that would touch the
+// last pine, or the ends, is left out).
+std::vector<Vector2> hillTop(float b0, float b1, const std::function<float(float)>& ridge, std::vector<float> treeAt, float treeH, int seed) {
+    std::sort(treeAt.begin(), treeAt.end());
+    std::vector<Vector2> left2right;
+    const int N = 120;
+    size_t k = 0;
+    int idx = 0;
+    float lastEnd = b0;
+    for (int i = 0; i <= N; i++) {
+        float u = b0 + (b1 - b0) * i / N;                 // exact at both ends
+        if (i == N) u = b1;
+        while (i < N && k < treeAt.size() && u >= treeAt[k] - 0.4f * treeH * 1.15f) {
+            const float uk = treeAt[k++], H = treeH * (0.85f + 0.3f * hash01(seed, 40 + idx)), reach = 0.34f * H;
+            idx++;
+            if (uk - reach < lastEnd + 0.004f || uk + reach > b1 - 0.004f || uk - reach < u - 1e-6f) continue;
+            pineProfile(left2right, uk, ridge(uk), H, seed + idx);
+            lastEnd = uk + reach;
+        }
+        if (u <= lastEnd + 1e-4f && lastEnd > b0) continue;                 // inside a pine just placed
+        left2right.push_back({ u, ridge(u) });
+    }
+    std::vector<Vector2> r(left2right.rbegin(), left2right.rend());
+    return r;
+}
+
+SheetPtr flatSheet(const FlatSpec& f, float angle, float tab, float thickness) {
+    auto s = std::make_shared<Sheet>();
+    std::vector<Vector2> o;
+    o.push_back({ f.b0, tab });
+    o.push_back({ f.b1, tab });
+    o.push_back({ f.b1, 0 });
+    for (const Vector2& p : f.top) o.push_back({ p.x, -p.y });
+    o.push_back({ f.b0, 0 });
+    s->outline = std::move(o);
+    s->thickness = thickness;
+    s->gap = thickness * 0.5f;
+    s->lift = 0.0003f;
+    s->addFold({ f.b0 - 0.01f, 0 }, { f.b1 + 0.01f, 0 }, angle);
+    const Color back{ (unsigned char)(f.colour.r * 0.92f), (unsigned char)(f.colour.g * 0.92f), (unsigned char)(f.colour.b * 0.92f), 255 };
+    s->paper(f.colour, back, 0.8f);
+    s->contactShadow = 0;
+    s->lightLayers = false;
+    s->tessellation = 100.f;
+    s->root = s->panelAt({ 0.5f * (f.b0 + f.b1), 0.5f * tab });      // the tab stays on the floor; the flat turns
+    return s;
+}
+
+}  // namespace
+
+Object3D* addPaperDiorama(Scene& scene, const PaperDioramaOptions& o) {
+    if (o.width <= 0 || o.depth <= 0) throw std::invalid_argument("addPaperDiorama: width and depth must be positive");
+    const float W = o.width, D = o.depth, tab = 0.045f * D / 0.8f + 0.012f, th = 0.0015f;
+    const int seed = o.seed;
+    Object3D* root = scene.add();
+    root->position = { -W / 2, 0, -D / 2 };
+
+    // ---- the flats, rear to front
+    std::vector<FlatSpec> flats;
+    auto sine = [&](int k, float u, float f1, float f2) {
+        return std::sin(u * f1 + 6.f * hash01(seed, k)) * 0.6f + std::sin(u * f2 + 6.f * hash01(seed, k + 1)) * 0.4f;
+    };
+    {   // the sky wall
+        FlatSpec f; f.z = 0.0f; f.b0 = 0; f.b1 = W; f.colour = { 164, 206, 232, 255 };
+        f.top = { { W, 0.62f }, { 0, 0.62f } };
+        flats.push_back(f);
+    }
+    {   // the sun on its stem
+        FlatSpec f; f.z = 0.045f; f.colour = { 255, 198, 72, 255 };
+        const float cx = W * (0.62f + 0.12f * (hash01(seed, 70) - 0.5f)), stem = 0.012f, R = 0.085f, cy = 0.42f;
+        f.b0 = cx - stem; f.b1 = cx + stem;
+        const float rin = 0.72f * R, junction = cy - std::sqrt(rin * rin - stem * stem), delta = std::asin(stem / rin) + 0.05f;
+        const int M = 26;
+        f.top.push_back({ cx + stem, junction });
+        for (int i = 0; i < M; i++) {                  // right to left over the top, the rays alternating with the rim
+            const float a = -1.5707963f + delta + (6.2831853f - 2 * delta) * (i + 0.5f) / M, r = i % 2 ? R : rin;
+            f.top.push_back({ cx + std::cos(a) * r, cy + std::sin(a) * r });
+        }
+        f.top.push_back({ cx - stem, junction });
+        flats.push_back(f);
+    }
+    for (int i = 0; i < 2; i++) {   // clouds on stems
+        FlatSpec f; f.z = 0.075f + 0.02f * i; f.colour = { 252, 252, 254, 255 };
+        const float cx = W * (0.22f + 0.3f * i + 0.05f * hash01(seed, 80 + i)), stem = 0.008f, cw = 0.2f - 0.04f * i, cy = 0.40f + 0.06f * i;
+        f.b0 = cx - stem; f.b1 = cx + stem;
+        std::vector<Vector2> pts;
+        pts.push_back({ cx + stem, cy - 0.01f });
+        const int N = 22;
+        for (int k = 0; k <= N; k++) {
+            const float a = 3.14159265f * (float)k / N;
+            const float bump = 0.62f + 0.22f * std::sin(a * 5.f + hash01(seed, 90 + i) * 6.f) + 0.12f * std::sin(a * 9.f + 1.f);
+            pts.push_back({ cx + std::cos(a) * cw * 0.5f, cy + std::sin(a) * cw * 0.26f * bump * 1.7f });
+        }
+        pts.push_back({ cx - stem, cy - 0.01f });
+        f.top.assign(pts.begin(), pts.end());
+        flats.push_back(f);
+    }
+    {   // far mountains
+        FlatSpec f; f.z = 0.16f * D / 0.8f; f.b0 = 0; f.b1 = W; f.colour = { 142, 170, 204, 255 };
+        auto ridge = [&](float u) { return 0.20f + 0.10f * std::fabs(sine(1, u * 3.3f, 1.f, 2.3f)) + 0.13f * std::pow(std::fabs(std::sin(u * 4.1f + 6 * hash01(seed, 3))), 1.5f); };
+        f.top = hillTop(f.b0, f.b1, ridge, {}, 0.f, seed);
+        flats.push_back(f);
+    }
+    {   // mid hills with a few pines
+        FlatSpec f; f.z = 0.34f * D / 0.8f; f.b0 = 0; f.b1 = W; f.colour = { 92, 150, 126, 255 };
+        auto ridge = [&](float u) { return 0.09f + 0.06f * (sine(11, u * 4.f, 1.f, 2.1f) * 0.5f + 0.5f); };
+        std::vector<float> trees;
+        for (int i = 0; i < o.pines / 2; i++) trees.push_back(W * (0.08f + 0.84f * (i + hash01(seed, 120 + i)) / std::max(1, o.pines / 2)));
+        f.top = hillTop(f.b0, f.b1, ridge, trees, 0.2f, seed + 5);
+        flats.push_back(f);
+    }
+    {   // near hills with the most pines
+        FlatSpec f; f.z = 0.56f * D / 0.8f; f.b0 = 0; f.b1 = W; f.colour = { 104, 168, 86, 255 };
+        auto ridge = [&](float u) { return 0.035f + 0.05f * (sine(21, u * 3.4f, 1.f, 1.9f) * 0.5f + 0.5f); };
+        std::vector<float> trees;
+        for (int i = 0; i < o.pines; i++) trees.push_back(W * (0.06f + 0.88f * (i + hash01(seed, 140 + i)) / o.pines));
+        f.top = hillTop(f.b0, f.b1, ridge, trees, 0.24f, seed + 9);
+        flats.push_back(f);
+    }
+    const int n = (int)flats.size();
+
+    // ---- the floor and its two walls
+    {
+        auto floor = std::make_shared<Sheet>();
+        floor->rect(-o.wallHeight, 0, W + o.wallHeight, D);
+        floor->thickness = th;
+        floor->lift = 0.0003f;
+        const float wallAngle = 90.f * ease01(o.open / 0.3f);         // valley folds: the walls swing up to the front
+        floor->addFold({ 0, -0.01f }, { 0, D + 0.01f }, wallAngle);
+        floor->addFold({ W, -0.01f }, { W, D + 0.01f }, wallAngle);
+        floor->paper(o.floorColor, o.wallColor, 0.8f);
+        // One sheet, one face colour: the walls are printed cream over the green floor (inside faces only).
+        floor->front.color = WHITE;                                    // the print carries the colours
+        const Color fc = o.floorColor, wc = o.wallColor;
+        const float wh = o.wallHeight;
+        floor->drawFront = [=](const Ctx& cx, int) {
+            dr::rect(cx, -wh - 0.1f, -0.1f, W + 2 * wh + 0.2f, D + 0.2f, wc);
+            dr::rect(cx, 0, -0.1f, W, D + 0.2f, fc);
+        };
+        floor->printKey = "diorama-floor-" + std::to_string(fc.r) + "-" + std::to_string(fc.g) + "-" + std::to_string(wc.r) + "-" + std::to_string(wc.g)
+                          + "-" + std::to_string((int)(W * 1000)) + "-" + std::to_string((int)(D * 1000)) + "-" + std::to_string((int)(wh * 1000));
+        floor->contactShadow = 0;
+        floor->lightLayers = false;
+        floor->tessellation = 100.f;
+        floor->root = floor->panelAt({ W * 0.5f, D * 0.5f });
+        Object3D* g = addSheet(*root, floor);
+        g->position = { 0, 0, 0 };
+    }
+    // ---- the flats: front first. flat i rises over [start_i, start_i + span]
+    for (int i = 0; i < n; i++) {
+        const FlatSpec& f = flats[i];
+        const float rank = (float)(n - 1 - i) / std::max(1, n - 1);      // 0 for the front flat .. 1 for the rear
+        const float start = 0.25f + 0.5f * rank, span = 0.25f;
+        const float angle = 90.f * ease01((o.open - start) / span);
+        SheetPtr s;
+        try { s = flatSheet(f, angle, tab, th); }
+        catch (const std::exception& e) { throw std::invalid_argument("addPaperDiorama: flat " + std::to_string(i) + ": " + e.what()); }
+        Object3D* g = addSheet(*root, s);
+        g->position = { 0, 0.0022f * (float)i + 0.0004f, f.z };
+    }
+    return root;
 }
 
 }  // namespace g3d

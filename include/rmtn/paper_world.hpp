@@ -86,5 +86,24 @@ Object3D* addPaperSun(Object3D& parent, float radius, float seconds, Color c = {
 // (+z) and lower than the last; the waves slide and bob with `seconds`. The group's origin is the back row's foot.
 Object3D* addPaperSea(Object3D& parent, float width, float waveHeight, int rows, float seconds, int seed = 0);
 
+// ---------------------------------------------------------------- the diorama
+// A paper stage that opens like a pop-up: a floor card whose two side walls fold up, and cut-out flats (sky, far
+// mountains, hills with pines, a sun and clouds each on a stem) hinged on the floor at different depths. Closed
+// (`open` 0) every flat lies on the floor, folded back towards the rear and stacked; the walls come up first, then the
+// flats stand one after another, front to back (a rear flat lies under the ones before it, so it cannot rise before they do).
+// Every pose is solved from the hinge angles, so a glued edge cannot drift, and the angles are pure in `open`.
+// Stage space: x across (centred), z depth (the rear wall at -depth/2, the open front at +depth/2), y up; the floor top is y = 0.
+struct PaperDioramaOptions {
+    float width = 1.2f, depth = 0.8f;               // the floor, metres
+    float wallHeight = 0.62f;                       // the side walls
+    float open = 1;                                 // 0 closed .. 1 open
+    int seed = 0;                                   // changes the hills and where the pines stand
+    int pines = 9;                                  // on the nearer hills
+    Color floorColor{ 126, 172, 96, 255 };
+    Color wallColor{ 250, 236, 206, 255 };
+};
+// Adds the stage to the scene as one group and returns it.
+Object3D* addPaperDiorama(Scene& scene, const PaperDioramaOptions& o = {});
+
 }  // namespace g3d
 }  // namespace rmtn

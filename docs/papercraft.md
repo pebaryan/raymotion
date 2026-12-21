@@ -580,10 +580,17 @@ you pose it from its numbers each frame, as with the underlying type.
   crossed at right angles, so no side is edge-on.
 * **Sun, clouds, sea.** Cut-outs stood on edge. The sun's rays turn, the clouds are flat underneath, and the sea is `rows` wavy strips,
   each nearer and lower than the last, sliding and bobbing with `seconds`. All are pure in their numbers.
+* **Diorama.** `addPaperDiorama(scene, options)` (script: `world.addPaperDiorama(width, depth, open, seed)`) is a paper stage that opens like a
+  pop-up: a floor whose two side walls fold up (valley folds, 90 degrees), and cut-out flats hinged on the floor at different depths: a sky wall,
+  a sun and two clouds each on a stem, far mountains, mid hills and near hills with pines in their silhouette. Closed (`open` 0) every flat lies
+  folded back towards the rear, stacked front-on-top; `open` runs the walls first (0 to 0.3), then the flats rise front to back (each over a quarter
+  of `open`), because a rear flat lies under the ones in front and cannot rise first. Each flat is one `Sheet`: a tab on the floor, a fold, and the
+  silhouette panel, whose angle is the only thing that changes, so a glued edge cannot drift. Pines are cut into the silhouette (never touching one
+  another or the ends); tested for 12 seeds at 6 stages of opening. Stage space: x centred, z from the rear wall (-depth/2) to the open front, y up.
 * *Limits.* `topAt` follows the height function, so beside a step's edge it can differ from the cut by one layer. Props come as
   prefabs only (no custom outline from a script yet).
 * Tests: `paper_world` (CPU): contour areas within 3-5 %, a ring's lake, closed borders, each layer on the one below, `topAt`,
-  a vertex budget. Example: `examples/scripts/paper_landscape.as`.
+  a vertex budget. Examples: `examples/scripts/paper_landscape.as`, `paper_diorama.as`.
 
 ## Limits in one place
 
