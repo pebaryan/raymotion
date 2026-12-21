@@ -125,3 +125,12 @@ Nobody has approved the film. The owner answered "yes" to making it.
 ## 9. Decision
 
 **Revise or approve after the owner watches the MP4.** Not a release.
+
+## 11. Re-review after the owner's note (2026-12-21)
+
+The owner watched the reel and wrote: "there is still polygon drawing overlap on the window". The author's frame review
+(Gate 2c above) had passed those frames: it was done on 800 px copies, too small to show the speckles.
+
+Cause: each paper building's glue tab folded flat against the inside of the front wall, 1.2 mm behind it, and z-fought
+through the windows at that edge. Fix: the tab is gone (`src/engine/paper_world.cpp`); it was never visible on a closed
+house. Checked after the re-render: a 3x crop at frame 450 and the town at frames 375, 420, 480 and 535.

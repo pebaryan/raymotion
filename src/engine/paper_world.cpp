@@ -641,7 +641,7 @@ std::string colourKey(Color c) { return std::to_string(c.r) + "." + std::to_stri
 Object3D* addPaperBuilding(Object3D& parent, const PaperBuildingOptions& o) {
     if (!(o.width > 0.03f && o.depth > 0.03f && o.height > 0.05f)) throw std::invalid_argument("addPaperBuilding: width and depth must exceed 3 cm and the height 5 cm");
     if (o.roof != 0 && o.roof != 1) throw std::invalid_argument("addPaperBuilding: roof is 0 (flat) or 1 (gable)");
-    const float w = o.width, d = o.depth, h = o.height, U = 2 * w + 2 * d, tab = std::min(0.03f, 0.25f * d);
+    const float w = o.width, d = o.depth, h = o.height, U = 2 * w + 2 * d;
     const bool gable = o.roof == 1;
     const float rise = gable ? std::clamp(o.roofRise, 0.1f, 0.9f) * d : 0.f;
     const float sl = gable ? std::hypot(d * 0.5f, rise) : 0.f, L = gable ? 2 * sl : d;
@@ -653,7 +653,7 @@ Object3D* addPaperBuilding(Object3D& parent, const PaperBuildingOptions& o) {
     const Color roofC = o.roofColor.a ? o.roofColor : roofs[(int)(hash01(seed, 2) * 4.999f)];
 
     auto s = std::make_shared<Sheet>();
-    std::vector<Vector2> out = { { 0, 0 }, { U, 0 }, { U + tab, 0.015f }, { U + tab, h - 0.015f }, { U, h } };
+    std::vector<Vector2> out = { { 0, 0 }, { U, 0 }, { U, h } };
     if (gable) out.push_back({ 2 * w + d + d / 2, h + rise });
     out.push_back({ 2 * w + d, h });
     out.push_back({ w + d, h });
@@ -692,12 +692,12 @@ Object3D* addPaperBuilding(Object3D& parent, const PaperBuildingOptions& o) {
         }
     }
 
-    // ---- folds: the corners, the glue tab and the roof (all mountain: the printed face is the outside)
+    // ---- folds: the corners and the roof (all mountain: the printed face is the outside). No glue tab: folded flat
+    // inside the front wall it z-fights through it at town distances, and nobody sees it.
     const float p = std::atan2(rise, d * 0.5f) * 180.f / PI_F;
     s->addFold({ w, -0.01f }, { w, h }, -90);
     s->addFold({ w + d, -0.01f }, { w + d, h }, -90);
     s->addFold({ 2 * w + d, -0.01f }, { 2 * w + d, h }, -90);
-    s->addFold({ U, -0.01f }, { U, h }, -90);
     s->addFold({ -0.01f, h }, { w, h }, gable ? -(90 - p) : -90.f);
     if (gable) s->addFold({ -0.01f, h + sl }, { w + 0.01f, h + sl }, -2 * p);
 
@@ -714,8 +714,8 @@ Object3D* addPaperBuilding(Object3D& parent, const PaperBuildingOptions& o) {
     const Color base = shaded(wallC, 0.9f);
     const float glassPad = 0.004f;
     s->drawFront = [=](const Ctx& cx, int) {
-        dr::rect(cx, -0.1f, -0.1f, U + tab + 0.2f, h + L + 0.2f, wallC2);
-        dr::rect(cx, 0, 0, U + tab, 0.012f, base);                                      // plinth
+        dr::rect(cx, -0.1f, -0.1f, U + 0.2f, h + L + 0.2f, wallC2);
+        dr::rect(cx, 0, 0, U, 0.012f, base);                                      // plinth
         dr::rect(cx, 0, h - 0.011f, U, 0.011f, trim);                                   // cornice
         dr::rect(cx, -0.01f, h, w + 0.01f, L + 0.02f, roofC);
         for (float v = h + 0.012f; v < h + L - 0.004f; v += 0.012f) dr::rect(cx, 0, v, w, 0.0016f, roofDark);   // shingle rows

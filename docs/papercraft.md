@@ -618,7 +618,7 @@ materials cannot: grass, leaves, the planet, clouds and sky.
 `addPaperBuilding`, `addPaperPerson` and `addPaperCity` (same header). Script: `world.addPaperCity(width, depth, seed, seconds, people)`,
 `world.addPaperBuilding(width, depth, height, roof, seed)`, `world.addPaperPerson(height, seed, seconds, stride, wave)`.
 
-* **Building.** One sheet: a strip of four walls and a glue tab, with a roof panel hinged on the top of the front wall (flat, or a gable
+* **Building.** One sheet: a strip of four walls, with a roof panel hinged on the top of the front wall (flat, or a gable
   whose triangular ends are cut into the side walls). All folds are fixed mountain folds, so the print is the outside. Windows are a
   drawn print (lit or dark panes), the arched door and the round attic windows are cut holes, and the sheet's back colour is the glow
   inside. Windows are printed, not cut, because the sheet triangulator fails on many holes in one outline (a tall wall with six windows).

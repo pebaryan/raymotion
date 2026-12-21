@@ -106,7 +106,7 @@ struct PaperDioramaOptions {
 Object3D* addPaperDiorama(Scene& scene, const PaperDioramaOptions& o = {});
 
 // ---------------------------------------------------------------- the city
-// A building folded from ONE sheet: a strip of four walls and a glue tab, with a roof panel hinged on the top of the
+// A building folded from ONE sheet: a strip of four walls, with a roof panel hinged on the top of the
 // front wall (a flat roof, or a gable whose end triangles are cut into the side walls). Windows are printed (lit or dark panes); the door
 // and the gable ends carry a cut hole, so the warm inside (the sheet's back colour) shows. Every angle is fixed, so a glued edge cannot
 // drift. The group's origin is the centre of the footprint on the ground (y = 0); the front wall faces -z.
