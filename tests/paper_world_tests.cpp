@@ -184,6 +184,41 @@ static void cityBuilds() {
     CHECK(threw);
 }
 
+static void paperLookWholeScene() {
+    Scene scene;
+    g3d::Material shiny;
+    shiny.roughness = 0.1f;
+    shiny.metalness = 1.f;
+    Object3D* a = scene.add(Geometry::box(1, 1, 1), shiny);
+    Object3D* group = scene.add();
+    Object3D* b = group->add(Geometry::box(1, 1, 1), shiny);
+    g3d::Material lamp = shiny;
+    lamp.unlit = true;
+    Object3D* c = scene.add(Geometry::box(1, 1, 1), lamp);
+    g3d::Material glass = shiny;
+    glass.opacity = 0.5f;
+    Object3D* d = scene.add(Geometry::box(1, 1, 1), glass);
+    g3d::Material toon = shiny;
+    toon.shading = Shading::Toon;
+    toon.toon.bands = 5;
+    Object3D* e = scene.add(Geometry::box(1, 1, 1), toon);
+    ScenePaperLook look;
+    look.bands = 3;
+    CHECK(applyScenePaperLook(scene, look) == 2);                 // the plain mesh and the one in the group
+    CHECK(a->material.shading == Shading::Toon && a->material.toon.bands == 3);
+    CHECK(b->material.shading == Shading::Toon);              // children are reached
+    CHECK(a->material.roughness >= 0.9f && a->material.metalness < 0.2f);
+    CHECK(a->material.dynamicNormalMap != nullptr);
+    CHECK(scene.lines.enabled);
+    CHECK(c->material.shading == Shading::Standard && c->material.roughness < 0.2f);   // unlit left alone
+    CHECK(d->material.shading == Shading::Standard);                                   // see-through left alone
+    CHECK(e->material.toon.bands == 5);                                                // its own shading kept
+    CHECK(applyScenePaperLook(scene, look) == 0);                 // idempotent: nothing left to change
+    bool threw = false;
+    try { ScenePaperLook bad; bad.matte = 2; applyScenePaperLook(scene, bad); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
 static void refusals() {
     bool threw = false;
     PaperLandscapeOptions o;
@@ -200,6 +235,7 @@ int main() try {
     meshSize();
     dioramaBuilds();
     cityBuilds();
+    paperLookWholeScene();
     refusals();
     if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
     std::puts("paper world tests passed");

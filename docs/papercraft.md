@@ -592,6 +592,21 @@ you pose it from its numbers each frame, as with the underlying type.
 * Tests: `paper_world` (CPU): contour areas within 3-5 %, a ring's lake, closed borders, each layer on the one below, `topAt`,
   a vertex budget. Examples: `examples/scripts/paper_landscape.as`, `paper_diorama.as`.
 
+### Paper look for any scene
+
+`g3d::applyScenePaperLook(scene, look)` (`paper.hpp`); script `int world.paperLook(bands, fibre, lines)` (call it after building
+the scene, every frame); JSON scene spec `"paperLook": {"bands":3,"softness":0.12,"fibre":0.25,"matte":0.9,"lines":true,"lineWidth":1.6,"wobble":0.8}`
+(an empty object takes the defaults).
+
+It walks every object and, for each ordinary lit opaque mesh material, raises the roughness and takes away metal and reflection, switches to
+flat lighting steps (Toon, `bands` soft steps, no hard highlight), adds the paper tooth normal map, and turns on ink outlines with a hand-cut
+wobble. Left alone: unlit and see-through materials, the planet's `earth` surface, model files, grass fields and instanced trees (their
+own shaders), Sheets (already paper) and materials with their own shading. Idempotent (a second call changes nothing).
+* A scene with grass or instanced trees gets **no outlines**: an ink line round every blade covers the ground. Such vegetation keeps its
+  own look (trying toon bands on it only darkened the trees); for paper vegetation use `addPaperTree` and the paper landscape.
+* Checked on the Vienna OSM city scene (flat bands and ink outlines on the buildings; sky and ground unchanged). Not yet on the planet scenes:
+  their surface is `earth`, which it skips, so only meshes around it change.
+
 ### Paper city and people
 
 `addPaperBuilding`, `addPaperPerson` and `addPaperCity` (same header). Script: `world.addPaperCity(width, depth, seed, seconds, people)`,

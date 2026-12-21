@@ -1688,6 +1688,9 @@ auto* o=new ScriptObject3D(); o->owner=value; try{g3d::prefab::GreetingCardOptio
     ScriptObject3D* addPaperLandscape(float width,float depth,int layers,int seed,int trees){
 if(!std::isfinite(width)||!std::isfinite(depth)||width<0.1f||depth<0.1f||width>200||depth>200||layers<2||layers>40||trees<0||trees>2000)throw std::runtime_error("addPaperLandscape needs width and depth within 0.1..200, layers within 2..40 and trees within 0..2000");
 auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperLandscapeOptions opt;opt.width=width;opt.depth=depth;opt.layers=layers;opt.seed=seed;opt.trees=trees;o->value=g3d::addPaperLandscape(*value,g3d::paperLandscape(opt));}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    int paperLook(int bands,float fibre,bool lines){
+if(bands<0||bands>8||!std::isfinite(fibre)||fibre<0||fibre>2)throw std::runtime_error("paperLook needs bands within 0..8 and fibre within 0..2");
+g3d::ScenePaperLook l;l.bands=bands;l.fibre=fibre;l.lines=lines;try{return g3d::applyScenePaperLook(*value,l);}catch(const std::exception& e){throw std::runtime_error(e.what());} }
     ScriptObject3D* addPaperCity(float width,float depth,int seed,float seconds,int people){
 if(!std::isfinite(width)||!std::isfinite(depth)||!std::isfinite(seconds)||width<0.4f||depth<0.4f||width>50||depth>50||people<0||people>200)throw std::runtime_error("addPaperCity needs width and depth within 0.4..50 and people within 0..200");
 auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperCityOptions opt;opt.width=width;opt.depth=depth;opt.seed=seed;opt.seconds=seconds;opt.people=people;o->value=g3d::addPaperCity(*value,opt);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
@@ -6282,6 +6285,7 @@ jsonV3(o["at"]),(float)o.num("radius",1),(float)o.num("height",1e9)}
         const int fps=std::clamp(j.integer("fps",30),1,240); for(const auto& group:crowdDesc["groups"].asArray()) {
             const auto name=group.str("name",""); auto found=cached->second->characters.find(name); if(found!=cached->second->characters.end()) crowd::addAll(*scene,cached->second->simulation,name,found->second,fps); }
     }
+    { const auto& pl=j["paperLook"]; if(pl.isObject()) { g3d::ScenePaperLook look; look.bands=std::clamp(pl.integer("bands",look.bands),0,8); look.softness=(float)pl.num("softness",look.softness); look.fibre=(float)pl.num("fibre",look.fibre); look.matte=(float)pl.num("matte",look.matte); look.lines=pl.flag("lines",look.lines); look.lineWidth=(float)pl.num("lineWidth",look.lineWidth); look.wobble=(float)pl.num("wobble",look.wobble); g3d::applyScenePaperLook(*scene,look); } }
     return scene; }
 std::vector<Vector3> jsonPoints3(const Json& value, size_t limit=4096) {
     if(!value.isArray() || value.size()>limit) throw std::runtime_error("space point list must be an array of at most 4096 vectors"); std::vector<Vector3> out; out.reserve(value.size()); for(const auto& point:value.asArray()) out.push_back(jsonV3(point)); return out; }
@@ -7698,6 +7702,7 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addGreetingCard(float width, float depth, const string &in title, const string &in message, int popup, float open)",asMETHOD(ScriptScene3D,addGreetingCard),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperHouse(float scale, float assemble)",asMETHOD(ScriptScene3D,addPaperHouse),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperLandscape(float width, float depth, int layers, int seed, int trees)",asMETHOD(ScriptScene3D,addPaperLandscape),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","int paperLook(int bands, float fibre, bool lines)",asMETHOD(ScriptScene3D,paperLook),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperCity(float width, float depth, int seed, float seconds, int people)",asMETHOD(ScriptScene3D,addPaperCity),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperBuilding(float width, float depth, float height, int roof, int seed)",asMETHOD(ScriptScene3D,addPaperBuilding),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperPerson(float height, int seed, float seconds, float stride, float wave)",asMETHOD(ScriptScene3D,addPaperPerson),asCALL_THISCALL));
