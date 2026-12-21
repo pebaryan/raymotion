@@ -210,6 +210,8 @@ static void paperLookWholeScene() {
     CHECK(a->material.roughness >= 0.9f && a->material.metalness < 0.2f);
     CHECK(a->material.dynamicNormalMap != nullptr);
     CHECK(scene.lines.enabled);
+    CHECK(scene.cutPaper.enabled);                             // the picture filter, for what materials cannot reach
+    { Scene plain; ScenePaperLook off; off.cut = false; applyScenePaperLook(plain, off); CHECK(!plain.cutPaper.enabled); }
     CHECK(c->material.shading == Shading::Standard && c->material.roughness < 0.2f);   // unlit left alone
     CHECK(d->material.shading == Shading::Standard);                                   // see-through left alone
     CHECK(e->material.toon.bands == 5);                                                // its own shading kept

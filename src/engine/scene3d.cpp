@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 
@@ -1124,6 +1125,7 @@ out vec4 finalColor;
 uniform int earthOn; uniform sampler2D earthMap; uniform sampler2D earthLights; uniform sampler2D cloudTex;
 uniform vec3 earthCentre; uniform vec3 axE; uniform vec3 axU; uniform vec3 axS; uniform vec3 earthSun;
 uniform int earthSunLight; uniform vec3 earthTau; uniform float earthRadius; uniform float earthShin; uniform float earthNight;
+uniform float earthPaperStep;          // Scene::cutPaper: metres between contour layers, 0 = off
 uniform float cloudK; uniform float cloudCover; uniform float cloudH; uniform float earthTexel; uniform float earthGlint; uniform float earthAmb; uniform int earthCompare;
 uniform sampler2D earthColour; uniform float earthColourOn;          // the global colour picture (tools/fetch_geo.py earth), when it is there
 //@EARTH_SHARED@
@@ -1480,6 +1482,15 @@ vec3 airmassT(float mu) {                                          // the sun's 
     float m = mu <= 0.0 ? 40.0 : 1.0 / (mu + 0.50572 * pow(max(96.07995 - degrees(acos(clamp(mu, 0.0, 1.0))), 0.01), -1.6364));
     return exp(-earthTau * min(m, 40.0));
 }
+// One octave of contour sheets `step_` metres thick at height h: x = the shadow under the next sheet up, y = the lit edge of this one.
+vec2 paperContour(float h, float step_, float foot_) {
+    float k = h / step_, f = fract(k);
+    float px = max(foot_, 1e-3) / step_;                              // a pixel, in sheets (on level ground much less than this)
+    float aa = clamp(fwidth(k), 0.015, 0.4);
+    float under = smoothstep(0.7 - aa, 1.0, f);
+    float edge = (1.0 - smoothstep(0.05, 0.14 + aa, f)) * step(0.5, floor(k));
+    return vec2(under, edge) * (1.0 - smoothstep(0.3, 0.6, aa));
+}
 void earthSurface(inout vec4 base) {
     earthUp = normalize(fragPos - earthCentre);
     vec3 e = axE * earthUp.x + axU * earthUp.y + axS * earthUp.z;
@@ -1500,6 +1511,22 @@ void earthSurface(inout vec4 base) {
     earthSea = m.a;
     earthN = earthUp;
     if (earthTile > 0) tileSurface(base, m, e, foot);
+)" R"(
+    if (earthPaperStep > 0.0) {                                       // cut-paper contour layers: flat tones, a shadow under each higher sheet, a pale cut edge
+        float h = max(length(fragPos - earthCentre) - earthRadius, 0.0);
+        float foot_ = max(length(posDx), length(posDy));
+        // Thicker sheets further off, two octaves cross-faded so nothing pops: a sheet is never thinner than a few pixels.
+        float oct = max(log2(max(foot_ * 3.0 / earthPaperStep, 1e-6)), 0.0);
+        float lo = floor(oct), w = oct - lo;
+        float land = 1.0 - earthSea;
+        vec2 ce = mix(paperContour(h, earthPaperStep * exp2(lo), foot_), paperContour(h, earthPaperStep * exp2(lo + 1.0), foot_), w);
+        base.rgb = floor(base.rgb * 14.0 + 0.5) / 14.0;                // a few flat printed tones
+        float layer = floor(h / (earthPaperStep * exp2(lo)));
+        base.rgb *= 1.0 + land * 0.14 * (mod(layer, 3.0) - 1.0) * (1.0 - w);   // neighbouring sheets told apart
+        base.rgb *= 1.0 - 0.45 * ce.x * land;
+        base.rgb = mix(base.rgb, base.rgb * 1.35 + 0.04, ce.y * land);
+        earthN = normalize(mix(earthN, earthUp, 0.6));                 // flatter shading: the layers carry the relief
+    }
     earthMu = dot(earthUp, earthSun);
     // Cloud shadow: the ray to the sun through the cloud layer, found where it crosses the layer's height.
     if (cloudK > 0.0 && earthMu > 0.02) {
@@ -1741,6 +1768,81 @@ void main() {
         ang += 2.39996323;
     }
     finalColor = sum / tot * fragColor;
+}
+)";
+
+// Scene::cutPaper: the finished picture re-cut as layered paper. In and out are premultiplied by alpha.
+const char* PAPER_FS = R"(#version 330
+in vec2 fragTexCoord; in vec4 fragColor;
+uniform sampler2D texture0; uniform sampler2D depthTex;
+uniform vec2 texel; uniform float zNear; uniform float zFar; uniform float logFar; uniform int ortho;
+uniform float radius; uniform float levels; uniform float shadow; uniform float reach; uniform float grain; uniform float pxScale; uniform float lift;
+out vec4 finalColor;
+float depthAt(vec2 uv) {
+    float d = texture(depthTex, uv).r;
+    if (logFar > 0.0) return exp2(d * log2(1.0 + logFar)) - 1.0;
+    if (ortho == 1) return zNear + d * (zFar - zNear);
+    float z = d * 2.0 - 1.0;
+    return 2.0 * zNear * zFar / (zFar + zNear - z * (zFar - zNear));
+}
+float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+void main() {
+    vec4 c = texture(texture0, fragTexCoord);
+    if (radius >= 1.0) {                                   // Kuwahara: the calmest of the four quarters round the pixel
+        float step_ = max(1.0, radius / 3.0);
+        int n = int(radius / step_ + 0.5);
+        float best = 1e9;
+        vec4 pick = c;
+        for (int q = 0; q < 4; q++) {
+            vec2 s = vec2((q & 1) == 0 ? -1.0 : 1.0, q < 2 ? -1.0 : 1.0);
+            vec4 sum = vec4(0.0);
+            float l1 = 0.0, l2 = 0.0, k = 0.0;
+            for (int i = 0; i <= n; i++)
+                for (int j = 0; j <= n; j++) {
+                    vec4 t = texture(texture0, fragTexCoord + s * vec2(float(i), float(j)) * step_ * texel);
+                    float l = dot(t.rgb, vec3(0.299, 0.587, 0.114));
+                    sum += t; l1 += l; l2 += l * l; k += 1.0;
+                }
+            float v = l2 / k - (l1 / k) * (l1 / k);
+            if (v < best) { best = v; pick = sum / k; }
+        }
+        c = pick;
+    }
+    float a = c.a;
+    if (a <= 0.002) { finalColor = vec4(0.0); return; }
+    vec3 rgb = c.rgb / a;
+    if (lift > 0.0) {                                      // lift the darks, the hue kept
+        float l = max(dot(rgb, vec3(0.299, 0.587, 0.114)), 1e-4);
+        rgb = min(rgb * min((lift + (1.0 - lift) * l) / l, 4.0), vec3(1.0));
+    }
+    if (levels > 1.0) {                                    // flat lightness steps, soft edged, the hue kept
+        float l = max(dot(rgb, vec3(0.299, 0.587, 0.114)), 1e-4);
+        float k = l * levels;
+        float q = (floor(k) + 0.5 + 0.5 * (smoothstep(0.82, 1.0, fract(k)) - (1.0 - smoothstep(0.0, 0.18, fract(k))))) / levels;
+        rgb = clamp(rgb * clamp(q / l, 0.7, 1.45), 0.0, 1.0);
+    }
+    if (shadow > 0.0) {                                    // a layer in front throws a shadow down and to the right
+        float z0 = depthAt(fragTexCoord), occ = 0.0;
+        for (int i = 1; i <= 3; i++) {
+            float r = reach * float(i) / 3.0;
+            float z1 = depthAt(fragTexCoord + vec2(-r, r) * texel);
+            occ += smoothstep(0.03, 0.10, (z0 - z1) / max(z1, 1e-4));
+        }
+        rgb *= 1.0 - shadow * occ / 3.0;
+        float z2 = depthAt(fragTexCoord + vec2(1.5 * pxScale, -1.5 * pxScale) * texel);   // the lit cut edge of the front sheet
+        rgb = mix(rgb, rgb * 1.18 + 0.02, smoothstep(0.03, 0.10, (z2 - z0) / max(z0, 1e-4)) * min(shadow * 2.0, 1.0));
+    }
+    if (grain > 0.0) {
+        vec2 p = gl_FragCoord.xy / pxScale;
+        float g = vnoise(p * vec2(0.42, 0.3)) * 0.5 + vnoise(p * vec2(0.19, 0.27) + 31.0) * 0.3 + vnoise(p * 0.07 + 7.0) * 0.2;   // under half a cycle a pixel: no moire
+        rgb *= 1.0 + grain * (g - 0.5) * 2.0;
+    }
+    finalColor = vec4(clamp(rgb, 0.0, 1.0) * a, a);
 }
 )";
 
@@ -2006,7 +2108,7 @@ struct Gpu {
     int earthOn = -1;                    // the lit program's earthOn: whether this material is the planet's surface
     int earthTile = -1;                  // and its earthTile: 0 the global maps, 1, 2 and 3 a planet::tiles tile
     CloudLitLocs cll;
-    Shader lit{}, depth{}, dof{}, gbuf{}, line{}, particle{}, sky{}, bolt{}, rainbow{};
+    Shader lit{}, depth{}, dof{}, gbuf{}, line{}, particle{}, sky{}, bolt{}, rainbow{}, paper{};
     LitLocs L{};
     WaterLocs W{};
     ClipLocs C{};
@@ -2092,6 +2194,7 @@ void releaseGpu() {
     if (gpu.dof.id) UnloadShader(gpu.dof);
     if (gpu.gbuf.id) UnloadShader(gpu.gbuf);
     if (gpu.line.id) UnloadShader(gpu.line);
+    if (gpu.paper.id) UnloadShader(gpu.paper);
     if (gpu.particle.id) UnloadShader(gpu.particle);
     if (gpu.sky.id) UnloadShader(gpu.sky);
     if (gpu.bolt.id) UnloadShader(gpu.bolt);
@@ -2248,10 +2351,11 @@ void ensureGpu() {
     gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
     gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
     gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
+    gpu.paper = LoadShaderFromMemory(nullptr, PAPER_FS);
     gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
     gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
     gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.particle) ||
+    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
         !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
         throw std::runtime_error("g3d: shader compilation failed");
     gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
@@ -2283,6 +2387,7 @@ void ensureGpu() {
     int depthUnit = DEPTH_SLOT;
     SetShaderValue(gpu.dof, gpu.D.depthTex, &depthUnit, SHADER_UNIFORM_INT);
     SetShaderValue(gpu.line, gpu.N.depthTex, &depthUnit, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.paper, GetShaderLocation(gpu.paper, "depthTex"), &depthUnit, SHADER_UNIFORM_INT);
     gpu.material = LoadMaterialDefault();
     gpu.ready = true;
     onGraphicsShutdown(releaseGpu);
@@ -4079,6 +4184,7 @@ struct LineStyles {
     float maxWidth = 0;
     int of(const Scene& s, const g3d::Material& m, float scale) {
         if (m.lineWidth <= 0 || s.lines.width <= 0) return 0;
+        if (s.cutPaper.enabled && m.earth) return 0;                   // planet tiles are added during render: an outline round each would draw the tile grid
         const Color c = m.lineColor.a ? m.lineColor : s.lines.color;
         const Vector4 v{ c.r / 255.f, c.g / 255.f, c.b / 255.f, s.lines.width * m.lineWidth * scale };
         for (size_t i = 1; i < table.size(); i++)
@@ -4152,6 +4258,41 @@ void compositeLines(const Scene& s, const Camera& cam, const DepthTarget& lt, co
     const Texture2D gb{ lt.color, lt.w, lt.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
     DrawTexturePro(gb, { 0, 0, (float)lt.w, -(float)lt.h }, { 0, 0, (float)lt.w, (float)lt.h }, { 0, 0 }, 0, WHITE);
     EndShaderMode();
+    rlDrawRenderBatchActive();
+    bindUnit(DEPTH_SLOT, 0);
+}
+
+// Scene::cutPaper, over the depth target in place: from a copy of it (colour and depth) back into it.
+DepthTarget& copyScene(const DepthTarget& src);
+void applyCutPaper(const Scene& s, const Camera& cam, const DepthTarget& dst, float scale) {
+    const DepthTarget& src = copyScene(dst);
+    const Scene::CutPaper& p = s.cutPaper;
+    const Shader& sh = gpu.paper;
+    auto f = [&](const char* name, float v) { SetShaderValue(sh, GetShaderLocation(sh, name), &v, SHADER_UNIFORM_FLOAT); };
+    const Vector2 texel{ 1.f / src.w, 1.f / src.h };
+    const int ortho = cam.orthographic ? 1 : 0;
+    SetShaderValue(sh, GetShaderLocation(sh, "texel"), &texel, SHADER_UNIFORM_VEC2);
+    SetShaderValue(sh, GetShaderLocation(sh, "ortho"), &ortho, SHADER_UNIFORM_INT);
+    f("zNear", cam.nearPlane);
+    f("zFar", cam.farPlane);
+    f("logFar", gpu.logDepth && !cam.orthographic ? cam.farPlane : 0.f);
+    f("radius", std::clamp(p.flatten, 0.f, 24.f) * scale);
+    f("levels", (float)std::max(p.levels, 0));
+    f("shadow", std::clamp(p.shadow, 0.f, 1.f));
+    f("reach", std::clamp(p.reach, 0.f, 64.f) * scale);
+    f("grain", std::clamp(p.grain, 0.f, 1.f));
+    f("lift", std::clamp(p.lift, 0.f, 0.5f));
+    f("pxScale", std::max(scale, 0.01f));
+    rlDrawRenderBatchActive();
+    rlEnableFramebuffer(dst.fbo);
+    bindUnit(DEPTH_SLOT, src.depth);
+    rlSetBlendFactorsSeparate(RL_ONE, RL_ZERO, RL_ONE, RL_ZERO, RL_FUNC_ADD, RL_FUNC_ADD);
+    BeginBlendMode(BLEND_CUSTOM_SEPARATE);
+    BeginShaderMode(sh);
+    const Texture2D color{ src.color, src.w, src.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    DrawTexturePro(color, { 0, 0, (float)src.w, -(float)src.h }, { 0, 0, (float)src.w, (float)src.h }, { 0, 0 }, 0, WHITE);
+    EndShaderMode();
+    EndBlendMode();
     rlDrawRenderBatchActive();
     bindUnit(DEPTH_SLOT, 0);
 }
@@ -5628,6 +5769,7 @@ void setEarthUniforms(const Scene& s) {
     const AtmoSun sun = atmoSun(s);
     const planet::air::Optics o = planet::air::Optics::of(a);
     const planet::air::Rgb tau = o.rayleigh * planet::air::kRayleighHeight + o.mieExtinction * planet::air::kMieHeight + o.ozone * 15000.0;
+    { const float step = s.cutPaper.enabled ? std::max(s.cutPaper.layerStep, 0.f) : 0.f; SetShaderValue(sh, GetShaderLocation(sh, "earthPaperStep"), &step, SHADER_UNIFORM_FLOAT); }
     const float wind = a.seaWind >= 0 ? a.seaWind : (s.weather.enabled ? s.weather.wind.speed : 6.f);
     const float m2 = 0.003f + 0.00512f * wind;                       // Cox and Munk's mean square slope
     shI(sh, "earthMap", EARTH_MAP_SLOT); shI(sh, "earthLights", EARTH_LIGHTS_SLOT); shI(sh, "cloudTex", CLOUD_COVER_SLOT);
@@ -6427,7 +6569,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         if (off > std::atan(std::sqrt(tx * tx + ty * ty)) * RAD2DEG + 56.f) bow.strength = 0;     // the bow's whole ring lies behind the view
     }
     const bool volOn = volumetricActive(s, cam), aerialOn = aerialActive(s, cam);       // light in the air: both read the opaque depth
-    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn || s.depthPicture.want) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
+    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn || s.depthPicture.want || s.cutPaper.enabled) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
         dofTarget = &sceneTarget(fbW, fbH);
         rlEnableFramebuffer(dofTarget->fbo);
         rlViewport(0, 0, fbW, fbH);
@@ -6585,6 +6727,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     if (cloudsOn) drawClouds(s, cloudNow, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && bow.strength > 0.002f) drawRainbow(s, bow, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && !bolts.empty()) drawBolts(s, cam, bolts, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
+    if (dofTarget && s.cutPaper.enabled) applyCutPaper(s, cam, *dofTarget, scale);
     if (lt && styles.table.size() > 1) {
         rlEnableFramebuffer(dofTarget ? dofTarget->fbo : target.id);
         compositeLines(s, cam, *lt, styles, vh, scale, t);

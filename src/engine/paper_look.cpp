@@ -183,6 +183,7 @@ int applyScenePaperLook(Scene& scene, const ScenePaperLook& look) {
     ScenePaperLook eff = look;
     if (foliage) eff.lines = false;
     for (auto& o : scene.objects) paperify(*o, eff, count);
+    if (look.cut) scene.cutPaper.enabled = true;
     if (eff.lines) {
         scene.lines.enabled = true;
         scene.lines.color = look.lineColor;

@@ -299,6 +299,7 @@ struct ScenePaperLook {
     Color lineColor{ 58, 46, 48, 255 };
     float lineWidth = 1.6f;         // composition px
     float wobble = 0.8f;            // composition px of hand-cut waver
+    bool cut = true;                // Scene::cutPaper: the picture re-cut as layers (flat patches, tones, shadows, grain; planet contours)
 };
 int applyScenePaperLook(Scene& scene, const ScenePaperLook& look = {});
 

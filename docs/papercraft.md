@@ -595,17 +595,23 @@ you pose it from its numbers each frame, as with the underlying type.
 ### Paper look for any scene
 
 `g3d::applyScenePaperLook(scene, look)` (`paper.hpp`); script `int world.paperLook(bands, fibre, lines)` (call it after building
-the scene, every frame); JSON scene spec `"paperLook": {"bands":3,"softness":0.12,"fibre":0.25,"matte":0.9,"lines":true,"lineWidth":1.6,"wobble":0.8}`
-(an empty object takes the defaults).
+the scene, every frame); JSON scene spec `"paperLook": {}` (keys `bands softness fibre matte lines lineWidth wobble` for the
+materials, `cut flatten levels shadow reach grain lift layerStep` for the picture). It works in two layers.
 
-It walks every object and, for each ordinary lit opaque mesh material, raises the roughness and takes away metal and reflection, switches to
-flat lighting steps (Toon, `bands` soft steps, no hard highlight), adds the paper tooth normal map, and turns on ink outlines with a hand-cut
-wobble. Left alone: unlit and see-through materials, the planet's `earth` surface, model files, grass fields and instanced trees (their
-own shaders), Sheets (already paper) and materials with their own shading. Idempotent (a second call changes nothing).
-* A scene with grass or instanced trees gets **no outlines**: an ink line round every blade covers the ground. Such vegetation keeps its
-  own look (trying toon bands on it only darkened the trees); for paper vegetation use `addPaperTree` and the paper landscape.
-* Checked on the Vienna OSM city scene (flat bands and ink outlines on the buildings; sky and ground unchanged). Not yet on the planet scenes:
-  their surface is `earth`, which it skips, so only meshes around it change.
+**Materials.** Every ordinary lit opaque mesh gets rough, unmetallic, flat lighting steps (Toon), the paper tooth and hand-cut ink
+outlines. Left alone: unlit and see-through materials, model files, grass fields and instanced trees (their own shaders), Sheets
+(already paper) and materials with their own shading. A scene with grass or instanced trees gets no outlines (they would cover every
+blade); the planet's surface never gets them (its tiles are added during the render and each would be traced).
+
+**The cut-paper filter** (`Scene::cutPaper`, on by default with the look) re-cuts the finished 3D picture, so it reaches what the
+materials cannot: grass, leaves, the planet, clouds and sky.
+* Each patch is flattened to one colour (Kuwahara, `flatten` px), the darks are lifted (`lift`), lightness is stepped (`levels`),
+  nearer layers throw a small shadow and show a lit edge (`shadow`, `reach`), and a still grain is laid over (`grain`).
+* On the planet's ground the terrain is also cut into contour sheets, `layerStep` (80) metres thick close up and thicker further
+  off (octaves cross-faded, so nothing pops as the camera moves).
+* It reads only the frame's own colour and depth. 2D drawn after the scene is not touched.
+* *Limits.* The grain is fixed to the screen, so it does not travel with the surfaces. The flattening can shimmer on fine moving
+  detail (grass, leaves): check the video, not just a still. It softens small text or thin lines that are part of the 3D picture.
 
 ### Paper city and people
 

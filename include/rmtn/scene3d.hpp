@@ -1628,6 +1628,22 @@ struct Scene {
         float wobbleScale = 60;     // composition px per wobble wave
         int boilEvery = 2;          // frames per wobble pattern ("on twos"); 0 = never changes
     } lines;
+    // The cut-paper filter: the finished 3D picture re-cut as layered paper, whatever drew it (grass, leaves, the planet,
+    // clouds, meshes). Each patch of the picture is flattened to one colour (a Kuwahara filter, `flatten` px), its
+    // lightness stepped into `levels` flat tones, nearer layers throw a small shadow on those behind (`shadow`, reaching
+    // `reach` px), and a still paper grain is laid over it. On the planet's ground it also cuts the terrain into contour
+    // layers `layerStep` metres apart. A function of the frame's own pixels and depth: nothing accumulates. The grain is
+    // fixed to the screen. 2D drawn after the scene is not touched.
+    struct CutPaper {
+        bool enabled = false;
+        float flatten = 4;          // composition px (0 = no flattening)
+        int levels = 7;             // lightness steps (0 = none)
+        float shadow = 0.35f;       // how dark a layer's shadow is, 0..1
+        float reach = 5;            // composition px the shadow falls
+        float grain = 0.05f;        // paper grain, 0..1
+        float lift = 0.12f;         // raises the darks: paper in shade is never black, 0..0.5
+        float layerStep = 80;       // metres between the planet's contour layers close up (thicker further off; 0 = none)
+    } cutPaper;
     std::function<void(int t, Scene& self)> up;
 
     Object3D* add(GeometryPtr g, Material m = {});
