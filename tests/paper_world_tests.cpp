@@ -137,6 +137,53 @@ static void dioramaBuilds() {
     CHECK(threw);
 }
 
+static void cityBuilds() {
+    int built = 0;
+    for (int seed = 0; seed < 16; seed++)
+        for (int roof = 0; roof < 2; roof++) {
+            Scene scene;
+            PaperBuildingOptions o;
+            o.seed = seed;
+            o.roof = roof;
+            o.width = 0.08f + 0.01f * (seed % 7);
+            o.depth = 0.07f + 0.01f * (seed % 5);
+            o.height = 0.12f + 0.03f * (seed % 9);
+            try {
+                Object3D* g = addPaperBuilding(*scene.add(), o);
+                CHECK(g != nullptr);
+                built++;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "building seed %d roof %d: %s\n", seed, roof, e.what());
+                failures++;
+            }
+        }
+    CHECK(built == 32);
+    for (int seed = 0; seed < 6; seed++)
+        for (float t : { 0.f, 1.3f, 9.f }) {
+            Scene scene;
+            PaperPersonOptions o;
+            o.seed = seed;
+            o.seconds = t;
+            o.wave = seed % 2;
+            try { addPaperPerson(*scene.add(), o); }
+            catch (const std::exception& e) { std::fprintf(stderr, "person seed %d: %s\n", seed, e.what()); failures++; }
+        }
+    for (int seed = 0; seed < 4; seed++) {
+        Scene scene;
+        PaperCityOptions o;
+        o.seed = seed;
+        o.seconds = 3.f * seed;
+        try { CHECK(addPaperCity(scene, o) != nullptr); }
+        catch (const std::exception& e) { std::fprintf(stderr, "city seed %d: %s\n", seed, e.what()); failures++; }
+    }
+    bool threw = false;
+    try { Scene scene; PaperBuildingOptions b; b.width = 0; addPaperBuilding(*scene.add(), b); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+    threw = false;
+    try { Scene scene; PaperCityOptions c; c.street = 0.6f; addPaperCity(scene, c); } catch (const std::invalid_argument&) { threw = true; }
+    CHECK(threw);
+}
+
 static void refusals() {
     bool threw = false;
     PaperLandscapeOptions o;
@@ -152,6 +199,7 @@ int main() try {
     landscapeStacks();
     meshSize();
     dioramaBuilds();
+    cityBuilds();
     refusals();
     if (failures) { std::fprintf(stderr, "%d failures\n", failures); return 1; }
     std::puts("paper world tests passed");

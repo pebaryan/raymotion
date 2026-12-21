@@ -1688,6 +1688,15 @@ auto* o=new ScriptObject3D(); o->owner=value; try{g3d::prefab::GreetingCardOptio
     ScriptObject3D* addPaperLandscape(float width,float depth,int layers,int seed,int trees){
 if(!std::isfinite(width)||!std::isfinite(depth)||width<0.1f||depth<0.1f||width>200||depth>200||layers<2||layers>40||trees<0||trees>2000)throw std::runtime_error("addPaperLandscape needs width and depth within 0.1..200, layers within 2..40 and trees within 0..2000");
 auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperLandscapeOptions opt;opt.width=width;opt.depth=depth;opt.layers=layers;opt.seed=seed;opt.trees=trees;o->value=g3d::addPaperLandscape(*value,g3d::paperLandscape(opt));}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    ScriptObject3D* addPaperCity(float width,float depth,int seed,float seconds,int people){
+if(!std::isfinite(width)||!std::isfinite(depth)||!std::isfinite(seconds)||width<0.4f||depth<0.4f||width>50||depth>50||people<0||people>200)throw std::runtime_error("addPaperCity needs width and depth within 0.4..50 and people within 0..200");
+auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperCityOptions opt;opt.width=width;opt.depth=depth;opt.seed=seed;opt.seconds=seconds;opt.people=people;o->value=g3d::addPaperCity(*value,opt);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    ScriptObject3D* addPaperBuilding(float width,float depth,float height,int roof,int seed){
+if(!std::isfinite(width)||!std::isfinite(depth)||!std::isfinite(height)||width>20||depth>20||height>50)throw std::runtime_error("addPaperBuilding needs finite sizes under 20 m (height under 50 m)");
+auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperBuildingOptions opt;opt.width=width;opt.depth=depth;opt.height=height;opt.roof=roof;opt.seed=seed;o->value=g3d::addPaperBuilding(*value->add(),opt);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
+    ScriptObject3D* addPaperPerson(float height,int seed,float seconds,float stride,float wave){
+if(!std::isfinite(height)||!std::isfinite(seconds)||!std::isfinite(stride)||!std::isfinite(wave)||height>20)throw std::runtime_error("addPaperPerson needs finite numbers and a height under 20 m");
+auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperPersonOptions opt;opt.height=height;opt.seed=seed;opt.seconds=seconds;opt.stride=stride;opt.wave=wave;o->value=g3d::addPaperPerson(*value->add(),opt);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
     ScriptObject3D* addPaperDiorama(float width,float depth,float open,int seed){
 if(!std::isfinite(width)||!std::isfinite(depth)||width<0.2f||depth<0.2f||width>50||depth>50||!std::isfinite(open)||open<0||open>1)throw std::runtime_error("addPaperDiorama needs width and depth within 0.2..50 and open within 0..1");
 auto* o=new ScriptObject3D(); o->owner=value; try{g3d::PaperDioramaOptions opt;opt.width=width;opt.depth=depth;opt.open=open;opt.seed=seed;o->value=g3d::addPaperDiorama(*value,opt);}catch(const std::exception& e){delete o;throw std::runtime_error(e.what());} return o; }
@@ -7689,6 +7698,9 @@ struct EngineDeleter {
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addGreetingCard(float width, float depth, const string &in title, const string &in message, int popup, float open)",asMETHOD(ScriptScene3D,addGreetingCard),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperHouse(float scale, float assemble)",asMETHOD(ScriptScene3D,addPaperHouse),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperLandscape(float width, float depth, int layers, int seed, int trees)",asMETHOD(ScriptScene3D,addPaperLandscape),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperCity(float width, float depth, int seed, float seconds, int people)",asMETHOD(ScriptScene3D,addPaperCity),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperBuilding(float width, float depth, float height, int roof, int seed)",asMETHOD(ScriptScene3D,addPaperBuilding),asCALL_THISCALL));
+        check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperPerson(float height, int seed, float seconds, float stride, float wave)",asMETHOD(ScriptScene3D,addPaperPerson),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperDiorama(float width, float depth, float open, int seed)",asMETHOD(ScriptScene3D,addPaperDiorama),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperCloud(float width, int seed)",asMETHOD(ScriptScene3D,addPaperCloud),asCALL_THISCALL));
         check(e->RegisterObjectMethod("Scene3D","Object3D@ addPaperSun(float radius, float seconds)",asMETHOD(ScriptScene3D,addPaperSun),asCALL_THISCALL));

@@ -105,5 +105,49 @@ struct PaperDioramaOptions {
 // Adds the stage to the scene as one group and returns it.
 Object3D* addPaperDiorama(Scene& scene, const PaperDioramaOptions& o = {});
 
+// ---------------------------------------------------------------- the city
+// A building folded from ONE sheet: a strip of four walls and a glue tab, with a roof panel hinged on the top of the
+// front wall (a flat roof, or a gable whose end triangles are cut into the side walls). Windows are printed (lit or dark panes); the door
+// and the gable ends carry a cut hole, so the warm inside (the sheet's back colour) shows. Every angle is fixed, so a glued edge cannot
+// drift. The group's origin is the centre of the footprint on the ground (y = 0); the front wall faces -z.
+struct PaperBuildingOptions {
+    float width = 0.14f, depth = 0.11f, height = 0.28f;     // metres (walls; the roof is on top)
+    int roof = 1;                                   // 0 flat, 1 gable (ridge along x)
+    float roofRise = 0.4f;                          // gable height as a share of the depth
+    int seed = 0;                                   // picks the colours and the window rhythm
+    Color wall{ 0, 0, 0, 0 };                       // alpha 0 = chosen from `seed`
+    Color roofColor{ 0, 0, 0, 0 };
+    Color trim{ 250, 246, 236, 255 };               // window frames, cornice and plinth
+    Color glow{ 255, 214, 130, 255 };               // the inside, seen through the windows
+    float thickness = 0.0012f;
+};
+Object3D* addPaperBuilding(Object3D& parent, const PaperBuildingOptions& o = {});
+
+// A paper doll in profile (facing +x): a head with hair, a torso, two arms and two legs, each a cut-out joined at the
+// shoulder and hip. `seconds` times the stride (`stride` 0 = standing, 1 = walking); `wave` 0..1 raises the near arm.
+// The group's origin is between the feet on the ground; turn the group by 180 about y to face -x.
+struct PaperPersonOptions {
+    float height = 0.12f;                           // metres, head to foot
+    int seed = 0;                                   // clothes, hair, skirt or trousers
+    float seconds = 0;
+    float stride = 1;
+    float wave = 0;
+    float thickness = 0.0008f;
+};
+Object3D* addPaperPerson(Object3D& parent, const PaperPersonOptions& o = {});
+
+// A town on a board: streets between blocks, paper buildings (taller towards the middle), pines in the empty lots and
+// paper people walking the pavements (their places follow `seconds`). Ground at y = 0 (the board's top), centred on the origin.
+struct PaperCityOptions {
+    float width = 1.6f, depth = 1.2f;               // the board, metres
+    int blocksX = 3, blocksZ = 2;
+    float street = 0.15f;                           // street width, metres
+    int seed = 0;
+    int people = 6;
+    float seconds = 0;                              // moves the people
+    float buildingHeight = 1;                       // scales the heights
+};
+Object3D* addPaperCity(Scene& scene, const PaperCityOptions& o = {});
+
 }  // namespace g3d
 }  // namespace rmtn

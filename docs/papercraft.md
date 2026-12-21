@@ -592,6 +592,26 @@ you pose it from its numbers each frame, as with the underlying type.
 * Tests: `paper_world` (CPU): contour areas within 3-5 %, a ring's lake, closed borders, each layer on the one below, `topAt`,
   a vertex budget. Examples: `examples/scripts/paper_landscape.as`, `paper_diorama.as`.
 
+### Paper city and people
+
+`addPaperBuilding`, `addPaperPerson` and `addPaperCity` (same header). Script: `world.addPaperCity(width, depth, seed, seconds, people)`,
+`world.addPaperBuilding(width, depth, height, roof, seed)`, `world.addPaperPerson(height, seed, seconds, stride, wave)`.
+
+* **Building.** One sheet: a strip of four walls and a glue tab, with a roof panel hinged on the top of the front wall (flat, or a gable
+  whose triangular ends are cut into the side walls). All folds are fixed mountain folds, so the print is the outside. Windows are a
+  drawn print (lit or dark panes), the arched door and the round attic windows are cut holes, and the sheet's back colour is the glow
+  inside. Windows are printed, not cut, because the sheet triangulator fails on many holes in one outline (a tall wall with six windows).
+  Origin: the footprint centre on the ground; the front wall faces -z.
+* **Person.** A paper doll in profile (faces +x): head with eyes and hair (short, long or bun), torso, skirt or trousers, two arms and two
+  legs with shoes, each a cut-out hinged on a pivot group at the shoulder or hip. `seconds` times the stride (1.3 steps a second), `stride`
+  0..1 blends from standing to walking, `wave` raises the near arm. The body drops as the legs spread so the feet stay on the ground.
+  It is a flat doll: seen end-on from the front it is a thin edge, as a cut-out would be. Turn the group 180 about y to face -x.
+* **City.** A board (grey streets with dashed middles, tan kerbs, lawns), a 2 x 2 lot grid in every block, buildings taller towards
+  the middle (tall ones get flat roofs), pines in empty lots, and people pacing the pavements: each walks to the end of a street, turns
+  smoothly and walks back; place and yaw are pure functions of `seconds`. Needs blocks of at least 16 cm.
+* Test `paper_world`: 32 buildings (flat and gable, varied sizes), 18 dolls at three times, 4 cities, plus refusals.
+  Examples: `examples/scripts/paper_city.as`.
+
 ## Limits in one place
 
 * A loop pattern needs `drive` and a crease assignment; keep drivers below about 170 degrees; at most 64 driving folds and

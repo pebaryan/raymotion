@@ -3,6 +3,7 @@
 #include "rmtn/draw.hpp"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <stdexcept>
@@ -596,6 +597,366 @@ Object3D* addPaperDiorama(Scene& scene, const PaperDioramaOptions& o) {
         catch (const std::exception& e) { throw std::invalid_argument("addPaperDiorama: flat " + std::to_string(i) + ": " + e.what()); }
         Object3D* g = addSheet(*root, s);
         g->position = { 0, 0.0022f * (float)i + 0.0004f, f.z };
+    }
+    return root;
+}
+
+
+// ---------------------------------------------------------------- the city
+namespace {
+
+const float PI_F = 3.14159265358979f;
+
+SheetPtr card(std::vector<Vector2> outline, Color front, Color back, float th, float shade = 0.8f) {
+    auto s = std::make_shared<Sheet>();
+    s->outline = std::move(outline);
+    s->thickness = th;
+    s->gap = th;
+    s->lift = 0.0003f;
+    s->paper(front, back, shade);
+    s->contactShadow = 0;
+    s->lightLayers = false;
+    s->tessellation = 100.f;
+    s->invalidate();
+    return s;
+}
+
+std::vector<Vector2> rectPts(float u0, float v0, float u1, float v1) { return { { u0, v0 }, { u1, v0 }, { u1, v1 }, { u0, v1 } }; }
+
+// A door: straight sides, round top.
+std::vector<Vector2> archPts(float u0, float v0, float u1, float v1) {
+    const float r = (u1 - u0) / 2, cx = (u0 + u1) / 2, ym = v1 - r;
+    std::vector<Vector2> p = { { u0, v0 }, { u1, v0 }, { u1, ym } };
+    for (int i = 1; i < 6; i++) { const float a = PI_F * i / 6; p.push_back({ cx + std::cos(a) * r, ym + std::sin(a) * r }); }
+    p.push_back({ u0, ym });
+    return p;
+}
+
+Color shaded(Color c, float k) { return { (unsigned char)std::clamp(c.r * k, 0.f, 255.f), (unsigned char)std::clamp(c.g * k, 0.f, 255.f), (unsigned char)std::clamp(c.b * k, 0.f, 255.f), 255 }; }
+
+std::string colourKey(Color c) { return std::to_string(c.r) + "." + std::to_string(c.g) + "." + std::to_string(c.b); }
+
+}  // namespace
+
+Object3D* addPaperBuilding(Object3D& parent, const PaperBuildingOptions& o) {
+    if (!(o.width > 0.03f && o.depth > 0.03f && o.height > 0.05f)) throw std::invalid_argument("addPaperBuilding: width and depth must exceed 3 cm and the height 5 cm");
+    if (o.roof != 0 && o.roof != 1) throw std::invalid_argument("addPaperBuilding: roof is 0 (flat) or 1 (gable)");
+    const float w = o.width, d = o.depth, h = o.height, U = 2 * w + 2 * d, tab = std::min(0.03f, 0.25f * d);
+    const bool gable = o.roof == 1;
+    const float rise = gable ? std::clamp(o.roofRise, 0.1f, 0.9f) * d : 0.f;
+    const float sl = gable ? std::hypot(d * 0.5f, rise) : 0.f, L = gable ? 2 * sl : d;
+    const int seed = o.seed;
+    static const Color walls[] = { { 238, 214, 170, 255 }, { 226, 156, 126, 255 }, { 190, 208, 226, 255 }, { 240, 228, 192, 255 },
+                                   { 214, 192, 214, 255 }, { 170, 206, 184, 255 }, { 244, 198, 152, 255 } };
+    static const Color roofs[] = { { 176, 76, 60, 255 }, { 74, 92, 130, 255 }, { 104, 76, 64, 255 }, { 60, 110, 100, 255 }, { 140, 90, 150, 255 } };
+    const Color wallC = o.wall.a ? o.wall : walls[(int)(hash01(seed, 1) * 6.999f)];
+    const Color roofC = o.roofColor.a ? o.roofColor : roofs[(int)(hash01(seed, 2) * 4.999f)];
+
+    auto s = std::make_shared<Sheet>();
+    std::vector<Vector2> out = { { 0, 0 }, { U, 0 }, { U + tab, 0.015f }, { U + tab, h - 0.015f }, { U, h } };
+    if (gable) out.push_back({ 2 * w + d + d / 2, h + rise });
+    out.push_back({ 2 * w + d, h });
+    out.push_back({ w + d, h });
+    if (gable) out.push_back({ w + d / 2, h + rise });
+    out.push_back({ w, h });
+    out.push_back({ w, h + L });
+    out.push_back({ 0, h + L });
+    s->outline = std::move(out);
+
+    // ---- windows: rows of rectangles on every wall, a door on the front
+    const int nf = std::max(1, (int)std::floor((h - 0.05f) / 0.075f));
+    const float rp = (h - 0.05f) / nf;
+    const float wallU0[4] = { 0, w, w + d, 2 * w + d }, wallW[4] = { w, d, w, d };
+    struct Frame { float u0, v0, u1, v1; };
+    std::vector<Frame> frames;
+    for (int k = 0; k < 4; k++) {
+        const int cols = std::max(1, (int)std::floor(wallW[k] / 0.06f));
+        const float cp = wallW[k] / cols, ww = std::min(0.034f, 0.5f * cp);
+        for (int r = 0; r < nf; r++)
+            for (int c = 0; c < cols; c++) {
+                if (k == 0 && r == 0 && (cols == 1 || std::fabs((c + 0.5f) * cp - w / 2) < 0.6f * cp)) continue;   // the door's place
+                if (hash01(seed, 100 + k * 50 + r * 7 + c) < 0.08f) continue;                                       // a blank bay now and then
+                const float uc = wallU0[k] + (c + 0.5f) * cp, v0 = 0.03f + r * rp + 0.2f * rp;
+                const float wr = ww * (1.f + 0.035f * (float)((r * 5 + k) % 3 - 1));      // stacked windows never share an edge line
+                frames.push_back({ uc - wr / 2, v0, uc + wr / 2, v0 + 0.55f * rp });
+            }
+    }
+    const float dw = 0.03f, dh = std::min(0.065f, std::max(0.04f, rp * 0.85f));
+    const Frame door{ w / 2 - dw / 2, 0.004f, w / 2 + dw / 2, 0.004f + dh };
+    s->addHole(archPts(door.u0, door.v0, door.u1, door.v1));
+    if (gable && rise > 0.04f) {                                   // a round attic window in each gable end
+        for (float uc : { w + d / 2, 2 * w + d + d / 2 }) {
+            std::vector<Vector2> c;
+            for (int i = 0; i < 10; i++) c.push_back({ uc + std::cos(2 * PI_F * i / 10) * 0.011f, h + 0.35f * rise + std::sin(2 * PI_F * i / 10) * 0.011f });
+                        s->addHole(c);
+        }
+    }
+
+    // ---- folds: the corners, the glue tab and the roof (all mountain: the printed face is the outside)
+    const float p = std::atan2(rise, d * 0.5f) * 180.f / PI_F;
+    s->addFold({ w, -0.01f }, { w, h }, -90);
+    s->addFold({ w + d, -0.01f }, { w + d, h }, -90);
+    s->addFold({ 2 * w + d, -0.01f }, { 2 * w + d, h }, -90);
+    s->addFold({ U, -0.01f }, { U, h }, -90);
+    s->addFold({ -0.01f, h }, { w, h }, gable ? -(90 - p) : -90.f);
+    if (gable) s->addFold({ -0.01f, h + sl }, { w + 0.01f, h + sl }, -2 * p);
+
+    s->thickness = o.thickness;
+    s->gap = o.thickness;
+    s->lift = 0.0003f;
+    s->paper(WHITE, o.glow, 0.82f);                                // the front is printed; the inside is the glow colour
+    s->contactShadow = 0;
+    s->lightLayers = false;
+    s->tessellation = 100.f;
+
+    // ---- the print
+    const Color trim = o.trim, roofDark = shaded(roofC, 0.82f), wallC2 = wallC;
+    const Color base = shaded(wallC, 0.9f);
+    const float glassPad = 0.004f;
+    s->drawFront = [=](const Ctx& cx, int) {
+        dr::rect(cx, -0.1f, -0.1f, U + tab + 0.2f, h + L + 0.2f, wallC2);
+        dr::rect(cx, 0, 0, U + tab, 0.012f, base);                                      // plinth
+        dr::rect(cx, 0, h - 0.011f, U, 0.011f, trim);                                   // cornice
+        dr::rect(cx, -0.01f, h, w + 0.01f, L + 0.02f, roofC);
+        for (float v = h + 0.012f; v < h + L - 0.004f; v += 0.012f) dr::rect(cx, 0, v, w, 0.0016f, roofDark);   // shingle rows
+        if (gable) dr::rect(cx, 0, h + sl - 0.003f, w, 0.006f, roofDark);               // the ridge
+        const Color glowC = o.glow, dark{ 70, 88, 118, 255 };
+        int fi = 0;
+        for (const Frame& f : frames) {
+            dr::rect(cx, f.u0 - glassPad, f.v0 - glassPad, f.u1 - f.u0 + 2 * glassPad, f.v1 - f.v0 + 2 * glassPad, trim);
+            dr::rect(cx, f.u0, f.v0, f.u1 - f.u0, f.v1 - f.v0, hash01(seed, 7000 + fi++) < 0.7f ? glowC : dark);                // a lit or an unlit pane
+            dr::rect(cx, (f.u0 + f.u1) / 2 - 0.0007f, f.v0, 0.0014f, f.v1 - f.v0, trim);                                          // the mullions
+            dr::rect(cx, f.u0, (f.v0 + f.v1) / 2 - 0.0007f, f.u1 - f.u0, 0.0014f, trim);
+        }
+        dr::rect(cx, door.u0 - glassPad, 0, door.u1 - door.u0 + 2 * glassPad, door.v1 - door.v0 + glassPad + 0.004f, trim);
+    };
+    s->printPixelsPerMetre = 1100;
+    s->printKey = "bld-" + colourKey(o.glow) + "-" + colourKey(wallC) + "-" + colourKey(roofC) + "-" + colourKey(trim) + "-" + std::to_string(o.roof) + "-" + std::to_string((int)(w * 1000)) + "-"
+                  + std::to_string((int)(d * 1000)) + "-" + std::to_string((int)(h * 1000)) + "-" + std::to_string((int)(rise * 1000)) + "-" + std::to_string(seed);
+    s->root = s->panelAt({ w / 2, h / 2 });
+
+    Object3D* g = parent.add();
+    Object3D* inner = g->add();
+    inner->position = { -w / 2, 0, -d / 2 };
+    Object3D* sheet = addSheet(*inner, s);
+    sheet->rotation = { -90, 0, 0 };
+    return g;
+}
+
+Object3D* addPaperPerson(Object3D& parent, const PaperPersonOptions& o) {
+    if (!(o.height > 0.01f) || !(o.thickness > 0)) throw std::invalid_argument("addPaperPerson: height and thickness must be positive");
+    const float H = o.height, th = o.thickness, dz = th * 1.6f;
+    const int seed = o.seed;
+    static const Color skins[] = { { 244, 208, 176, 255 }, { 222, 168, 128, 255 }, { 170, 118, 84, 255 }, { 120, 80, 58, 255 } };
+    static const Color shirts[] = { { 214, 84, 74, 255 }, { 70, 130, 196, 255 }, { 240, 196, 70, 255 }, { 96, 164, 108, 255 }, { 238, 238, 232, 255 }, { 178, 112, 190, 255 } };
+    static const Color pants[] = { { 58, 66, 98, 255 }, { 92, 76, 64, 255 }, { 70, 86, 78, 255 }, { 120, 120, 128, 255 } };
+    static const Color hairs[] = { { 52, 38, 32, 255 }, { 120, 78, 44, 255 }, { 220, 184, 104, 255 }, { 30, 30, 36, 255 }, { 170, 70, 48, 255 } };
+    const Color skin = skins[(int)(hash01(seed, 1) * 3.999f)], shirt = shirts[(int)(hash01(seed, 2) * 5.999f)], pantsC = pants[(int)(hash01(seed, 3) * 3.999f)];
+    const Color hairC = hairs[(int)(hash01(seed, 4) * 4.999f)];
+    const bool skirt = hash01(seed, 5) < 0.4f;
+    const int hairStyle = (int)(hash01(seed, 6) * 2.999f);          // 0 short, 1 long, 2 bun
+
+    auto limb = [](float wt, float wb, float len) {
+        std::vector<Vector2> p;
+        for (int i = 0; i <= 6; i++) { const float a = PI_F * i / 6; p.push_back({ std::cos(a) * wt / 2, std::sin(a) * wt / 2 }); }
+        for (int i = 0; i <= 6; i++) { const float a = PI_F + PI_F * i / 6; p.push_back({ std::cos(a) * wb / 2, -len + std::sin(a) * wb / 2 }); }
+        return p;
+    };
+    // A piece at a joint, turned about z by `angle` degrees (+ swings the hanging end towards +x), z behind the doll's front.
+    auto piece = [&](Object3D& at, SheetPtr sh, Vector3 pos, float angle) {
+        Object3D* g = at.add();
+        g->position = pos;
+        g->rotation = { 0, 0, angle };
+        Object3D* inner = g->add();
+        Object3D* sheet = addSheet(*inner, std::move(sh));
+        sheet->rotation = { -90, 0, 0 };
+        return g;
+    };
+
+    const float ph = 2 * PI_F * 1.3f * o.seconds, amp = 32.f * std::clamp(o.stride, 0.f, 1.f);
+    const float aLeg = amp * std::sin(ph), aArm = -0.75f * aLeg;
+    const float hipY = 0.40f * H, legLen = 0.365f * H, shoulderY = 0.70f * H, armLen = 0.29f * H, torsoH = 0.34f * H;
+    const float wave = std::clamp(o.wave, 0.f, 1.f);
+    const float nearArm = aArm * (1 - wave) + wave * (150.f + 14.f * std::sin(2 * PI_F * 2.f * o.seconds));
+
+    Object3D* g = parent.add();
+    Object3D* body = g->add();
+    body->position = { 0, -legLen * (1 - std::cos(aLeg * PI_F / 180.f)), 0 };
+
+    auto armPiece = [&](float angle, float z, float shade) {
+        Object3D* grp = piece(*body, card(limb(0.055f * H, 0.046f * H, armLen), shaded(shirt, shade), shaded(shirt, shade * 0.95f), th), { 0, shoulderY, z }, angle);
+        std::vector<Vector2> hand;
+        for (int i = 0; i < 10; i++) hand.push_back({ std::cos(2 * PI_F * i / 10) * 0.028f * H, std::sin(2 * PI_F * i / 10) * 0.028f * H });
+        piece(*grp, card(hand, shaded(skin, shade), shaded(skin, shade * 0.95f), th), { 0, -armLen - 0.006f * H, -dz * 0.4f }, 0);
+    };
+    auto legPiece = [&](float angle, float z, float shade) {
+        Object3D* grp = piece(*body, card(limb(0.078f * H, 0.062f * H, legLen), shaded(pantsC, shade), shaded(pantsC, shade * 0.95f), th), { 0, hipY, z }, angle);
+        const std::vector<Vector2> shoe = { { -0.035f * H, -0.001f * H }, { 0.05f * H, -0.001f * H }, { 0.085f * H, -0.02f * H }, { 0.085f * H, -0.038f * H }, { -0.035f * H, -0.038f * H } };
+        piece(*grp, card(shoe, shaded({ 60, 44, 40, 255 }, shade), shaded({ 60, 44, 40, 255 }, shade), th), { 0, -legLen, -dz * 0.4f }, 0);
+    };
+    const float r = 0.115f * H, neckY = hipY + torsoH + 0.005f * H;
+    // front to back: near arm, hair, head, skirt, near leg, torso, far leg, far arm, hair tail
+    armPiece(nearArm, 0, 1.0f);
+    {   // hair
+        std::vector<Vector2> hp;
+        const float a0 = 228.f * PI_F / 180.f, a1 = 38.f * PI_F / 180.f;
+        const int N = 14;
+        for (int i = 0; i <= N; i++) { const float a = a0 - (a0 - a1) * i / N; hp.push_back({ std::cos(a) * r * 1.1f, r + std::sin(a) * r * 1.1f }); }
+        for (int i = N; i >= 0; i--) {
+            const float a = a0 - (a0 - a1) * i / N, k = (i == 0 || i == N) ? 0.97f : 0.78f;
+            hp.push_back({ std::cos(a) * r * k, r + std::sin(a) * r * k });
+        }
+        const std::vector<Vector2>& band = hp;     // outer arc, then the inner arc back: a band over the top and back of the head
+        piece(*body, card(band, hairC, shaded(hairC, 0.9f), th), { 0, neckY, dz * 1 }, 0);
+        if (hairStyle == 2) piece(*body, card([&] { std::vector<Vector2> c; for (int i = 0; i < 12; i++) c.push_back({ -r * 0.95f + std::cos(2 * PI_F * i / 12) * r * 0.34f, r * 1.9f + std::sin(2 * PI_F * i / 12) * r * 0.34f }); return c; }(), hairC, hairC, th),
+                                              { 0, neckY, dz * 1.5f }, 0);
+    }
+    {   // head
+        std::vector<Vector2> hp;
+        const int N = 22;
+        for (int i = 0; i < N; i++) {
+            const float a = 2 * PI_F * i / N;
+            float rr = r;
+            if (i == 0) rr = r * 1.2f;                                 // the nose
+            hp.push_back({ std::cos(a) * rr, r + std::sin(a) * rr });
+        }
+        auto sh = card(hp, skin, skin, th);
+        const float eyeU = 0.45f * r, eyeV = r * 1.1f, eyeR = 0.1f * r, right = 1.2f * r;
+        sh->drawFront = [=](const Ctx& cx, int) {
+            dr::rect(cx, -2 * r, -0.1f, 4 * r, 0.1f + 3 * r, skin);
+            dr::circle(cx, { eyeU, eyeV }, eyeR, { 40, 32, 36, 255 });
+            dr::circle(cx, { 0.62f * r, r * 0.62f }, 0.07f * r, { 214, 120, 110, 255 });   // a rosy cheek
+        };
+        sh->drawBack = [=](const Ctx& cx, int) {
+            dr::rect(cx, -2 * r, -0.1f, 4 * r, 0.1f + 3 * r, skin);
+            dr::circle(cx, { right - eyeU, eyeV }, eyeR, { 40, 32, 36, 255 });
+            dr::circle(cx, { right - 0.62f * r, r * 0.62f }, 0.07f * r, { 214, 120, 110, 255 });
+        };
+        sh->front.color = WHITE;
+        sh->back.color = WHITE;
+        sh->printKey = "doll-head-" + colourKey(skin) + "-" + std::to_string((int)(H * 10000));
+        piece(*body, sh, { 0, neckY, dz * 2 }, 0);
+    }
+    if (skirt) {
+        const std::vector<Vector2> sk = { { -0.085f * H, hipY + 0.03f * H }, { 0.085f * H, hipY + 0.03f * H }, { 0.15f * H, hipY - 0.14f * H }, { -0.15f * H, hipY - 0.14f * H } };
+        piece(*body, card(sk, shaded(shirt, 0.9f), shaded(shirt, 0.85f), th), { 0, 0, dz * 2.5f }, 0);
+    }
+    legPiece(aLeg, dz * 3, 1.0f);
+    {   // torso
+        const float tw = 0.085f * H, ts = 0.105f * H;
+        const std::vector<Vector2> t = { { -tw, hipY }, { tw, hipY }, { ts, hipY + torsoH - 0.03f * H }, { ts * 0.75f, hipY + torsoH }, { -ts * 0.75f, hipY + torsoH }, { -ts, hipY + torsoH - 0.03f * H } };
+        piece(*body, card(t, shirt, shaded(shirt, 0.92f), th), { 0, 0, dz * 4 }, 0);
+    }
+    legPiece(-aLeg, dz * 5, 0.78f);
+    armPiece(-aArm, dz * 6, 0.78f);
+    if (hairStyle == 1) {
+        const std::vector<Vector2> tail = { { -1.0f * r, 1.6f * r }, { -0.2f * r, 0.5f * r }, { -0.45f * r, -0.9f * r }, { -1.35f * r, -0.6f * r } };
+        piece(*body, card(tail, hairC, shaded(hairC, 0.9f), th), { 0, neckY, dz * 4.5f }, 0);
+    }
+    return g;
+}
+
+Object3D* addPaperCity(Scene& scene, const PaperCityOptions& o) {
+    if (!(o.width > 0.4f && o.depth > 0.4f) || o.blocksX < 1 || o.blocksZ < 1 || o.blocksX > 12 || o.blocksZ > 12 || !(o.street > 0.04f))
+        throw std::invalid_argument("addPaperCity: need a board over 0.4 m, 1..12 blocks each way and a street over 4 cm");
+    const float W = o.width, D = o.depth, st = o.street;
+    const int bx = o.blocksX, bz = o.blocksZ, seed = o.seed;
+    const float bw = (W - (bx + 1) * st) / bx, bd = (D - (bz + 1) * st) / bz;
+    if (bw < 0.16f || bd < 0.16f) throw std::invalid_argument("addPaperCity: the blocks come out under 16 cm; make the board bigger or the streets narrower");
+    Object3D* root = scene.add();
+
+    // ---- the board: grass in the blocks, tan kerbs, grey streets with dashed middles
+    const float boardTh = 0.008f;
+    {
+        auto b = std::make_shared<Sheet>();
+        b->rect(-W / 2, -D / 2, W / 2, D / 2);
+        b->thickness = boardTh;
+        b->lift = 0.0003f;
+        b->paper({ 120, 120, 126, 255 }, { 110, 110, 116, 255 }, 0.8f);
+        b->front.color = WHITE;
+        b->drawFront = [=](const Ctx& cx, int) {
+            dr::rect(cx, -W / 2 - 0.1f, -D / 2 - 0.1f, W + 0.2f, D + 0.2f, { 112, 114, 122, 255 });
+            for (int i = 0; i < bx; i++)
+                for (int j = 0; j < bz; j++) {
+                    const float x0 = -W / 2 + st + i * (bw + st), z0 = -D / 2 + st + j * (bd + st);
+                    dr::rect(cx, x0 - 0.012f, z0 - 0.012f, bw + 0.024f, bd + 0.024f, { 210, 196, 164, 255 });
+                    dr::rect(cx, x0, z0, bw, bd, { 146, 190, 112, 255 });
+                }
+            for (int j = 0; j <= bz; j++) {
+                const float zc = -D / 2 + st / 2 + j * (bd + st);
+                for (float x = -W / 2 + 0.03f; x < W / 2 - 0.05f; x += 0.08f) dr::rect(cx, x, zc - 0.003f, 0.04f, 0.006f, { 244, 238, 214, 255 });
+            }
+            for (int i = 0; i <= bx; i++) {
+                const float xc = -W / 2 + st / 2 + i * (bw + st);
+                for (float z = -D / 2 + 0.03f; z < D / 2 - 0.05f; z += 0.08f) dr::rect(cx, xc - 0.003f, z, 0.006f, 0.04f, { 244, 238, 214, 255 });
+            }
+        };
+        b->printKey = "city-board-" + std::to_string((int)(W * 1000)) + "-" + std::to_string((int)(D * 1000)) + "-" + std::to_string(bx) + "-" + std::to_string(bz) + "-" + std::to_string((int)(st * 1000));
+        b->contactShadow = 0;
+        b->lightLayers = false;
+        b->tessellation = 100.f;
+        b->root = b->panelAt({ 0, 0 });
+        Object3D* g = addSheet(*root, b);
+        g->position = { 0, -(boardTh + 0.0003f), 0 };
+    }
+
+    // ---- the lots: a 2 x 2 grid in each block
+    int idx = 0;
+    for (int i = 0; i < bx; i++)
+        for (int j = 0; j < bz; j++) {
+            const float x0 = -W / 2 + st + i * (bw + st), z0 = -D / 2 + st + j * (bd + st);
+            for (int k = 0; k < 4; k++, idx++) {
+                const int kx = k % 2, kz = k / 2;
+                const float lw = bw / 2, ld = bd / 2;
+                const float cx = x0 + (kx + 0.5f) * lw, cz = z0 + (kz + 0.5f) * ld;
+                const float r = hash01(seed, 300 + idx);
+                if (r < 0.16f) {                                      // an empty lot: a couple of pines
+                    PaperTreeOptions to;
+                    to.seed = seed + idx;
+                    to.height = 0.13f + 0.05f * hash01(seed, 400 + idx);
+                    const int n = 1 + (int)(hash01(seed, 500 + idx) * 1.99f);
+                    for (int t = 0; t < n; t++) {
+                        Object3D* tr = addPaperTree(*root, to);
+                        tr->position = { cx + (n == 1 ? 0.f : (t - 0.5f) * 0.6f * lw), 0, cz + (hash01(seed, 600 + idx * 3 + t) - 0.5f) * 0.3f * ld };
+                        to.seed += 3;
+                    }
+                    continue;
+                }
+                const float dist = std::hypot(cx, cz) / (0.32f * std::max(W, D));
+                const float scale = (1.f + 1.1f * std::exp(-dist * dist)) * o.buildingHeight;
+                PaperBuildingOptions bo;
+                bo.seed = seed * 31 + idx;
+                bo.width = lw * (0.74f + 0.16f * hash01(seed, 700 + idx));
+                bo.depth = ld * (0.56f + 0.2f * hash01(seed, 800 + idx));
+                bo.height = std::max(0.1f, (0.11f + 0.12f * hash01(seed, 900 + idx)) * scale);
+                bo.roof = bo.height > 0.3f && hash01(seed, 1000 + idx) < 0.65f ? 0 : 1;
+                Object3D* b = addPaperBuilding(*root, bo);
+                b->position = { cx, 0, cz };
+                b->rotation = { 0, kz == 1 ? 180.f : 0.f, 0 };      // fronts towards the nearer street
+            }
+        }
+
+    // ---- people on the pavements, each pacing the length of a street
+    for (int p = 0; p < o.people; p++) {
+        const int lane = (int)(hash01(seed, 2000 + p) * (bz + 0.999f));
+        const float zc = -D / 2 + st / 2 + lane * (bd + st);
+        const float side = hash01(seed, 2100 + p) < 0.5f ? -1.f : 1.f;
+        const float len = W - 0.2f, speed = 0.1f + 0.05f * hash01(seed, 2200 + p);
+        float uu = std::fmod(hash01(seed, 2300 + p) * 2 * len + o.seconds * speed, 2 * len);
+        if (uu < 0) uu += 2 * len;
+        const float phi = uu / len, tw = 0.04f;
+        const float x = -W / 2 + 0.1f + (phi < 1 ? phi : 2 - phi) * len;
+        auto ease = [](float v) { v = std::clamp(v, 0.f, 1.f); return v * v * (3 - 2 * v); };
+        float yaw;
+        if (phi < 1) yaw = phi < tw / 2 ? 180.f * (1 - ease((phi + tw / 2) / tw)) : phi > 1 - tw / 2 ? 180.f * ease((phi - 1 + tw / 2) / tw) : 0.f;
+        else yaw = phi < 1 + tw / 2 ? 180.f * ease((phi - 1 + tw / 2) / tw) : phi > 2 - tw / 2 ? 180.f * (1 - ease((phi - 2 + tw / 2) / tw)) : 180.f;
+        PaperPersonOptions po;
+        po.seed = seed * 17 + p;
+        po.height = 0.09f + 0.012f * hash01(seed, 2400 + p);
+        po.seconds = o.seconds + hash01(seed, 2500 + p);
+        Object3D* pg = addPaperPerson(*root, po);
+        pg->position = { x, 0, zc + side * 0.3f * st };
+        pg->rotation = { 0, yaw, 0 };
     }
     return root;
 }
