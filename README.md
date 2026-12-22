@@ -336,6 +336,29 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   canopy of Gaussian splats; one object a tree, at most 256, and casting no shadow), with
   `TreeBuild::shading` for Toon, Gooch or Hatch; `flora::toonGrass()` draws blades in flat
   colour bands (`g3d::Field::colorBands`).
+* Planet scale (`planet::World`, `Scene::logDepth`, `docs/planet.md`, 0.16 S1): a whole Earth (6 371 km, from 40 000 km up)
+  and a 1 m cube seen from 3 m in one scene. Positions are double (`planet::Geo` lon/lat/altitude, ECEF, an optional
+  WGS84 ellipsoid), the camera is subtracted in double each frame and the GPU gets small floats (anchors put any object
+  at a place with its local east-up-north axes), depth is logarithmic, and the sun's shadow map follows the camera.
+  `Scene3D.planetCamera/planetPlace/planetDepth` and `examples/scripts/planet_scale.as` (a fall from orbit to a street).
+  With `Scene3D.planetAtmosphere` the same scene gets a single-scattering sky, night lights, stars, sun and
+  far clouds (`examples/scripts/planet_orbit.as`, `docs/planet.md` S2). `Scene3D.planetTiles` swaps the ground for a
+  cube-sphere tile quadtree with terrain (procedural, Terrarium/Mapbox-RGB XYZ PNG or ESRI ASCII DEMs), skirts,
+  geomorphing and procedural or XYZ raster imagery (`examples/scripts/planet_terrain.as`, `docs/planet.md` S3).
+  S4 (data at every scale): Natural Earth 50m ships beside 110m (10m via `tools/fetch_geo.py`), the coast on the planet is rasterised per tile at the
+  scale the tile needs, and PMTiles/MBTiles readers with an MVT decoder drape OpenStreetMap over the DEM (bundled Vienna sample;
+  `examples/scripts/planet_data.as`, `docs/planet.md` S4).
+  S5 (the street): `Scene3D.planetCity` builds the same vector tiles into a 3D city (extruded buildings with lit windows, road
+  ribbons, canal water with reflections, park lawns and trees, street lamps, a soft edge where the data ends; wet streets and snow
+  come from the weather; "(c) OpenStreetMap contributors" is drawn automatically) in `examples/scripts/osm_city.as`,
+  `docs/planet.md` S5.
+  S6 (labels): `Scene3D.planetLabels` names countries, cities, seas, districts, rivers and streets over the picture, in the
+  data's own language where it has one: collision by priority, fades by scale, nothing drawn behind the limb or a building, street names
+  that follow the road, and every opacity a function of the camera alone (`examples/scripts/planet_labels.as`, `docs/planet.md` S6).
+  S7 (the flight): `Scene3D.planetSpaceToStreet("Vienna", u)` is one camera move from orbit over Europe to a street, on a van Wijk and
+  Nuij path (the same picture speed from 16 000 km to 2 m), kept above the real terrain and the buildings, with bank, shake in the cloud, speed
+  lines and a synthesised wind track (`examples/scripts/planet_descent.as`, `docs/planet.md` S7).
+  S7b: `python tools/fetch_geo.py earth` adds a global colour and height grid; rivers and borders at region scale, no data hole (`docs/planet.md` S7b).
 * Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show
@@ -351,6 +374,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   closing on top of the fixed one, with glued parts whose poses are solved in closed form from the open angle: a v-fold,
   a parallel-fold box, a floating layer, a pull tab (slider-crank), and a v-fold on a box. Every page and piece is a
   paper `Sheet`; impossible pieces are refused with a reason. `examples/scripts/popup_card.as` opens and closes one.
+* Pop-up books (`g3d::PopupBook`, `docs/papercraft.md`): several spreads on one spine, a pop-up card per spread, sharing leaves.
+  One number, `turn`, closes the spread on one side while opening the next; the two covers are thicker and coloured; pages are
+  printed by meaning (left and right page of each spread, front and back cover), each leaf is drawn once and nothing of a spread
+  can go through a neighbouring leaf. `examples/scripts/popup_book.as` opens a 3-spread book and turns its leaves.
 * Papercraft models (`g3d::unfold`, `g3d::PaperNet`, `docs/papercraft.md`): a low-poly mesh unfolds into a printed net with one
   glue tab per cut edge (planar faces merged, overlaps split into more pieces, pieces packed), lies on a desk and folds up into the
   solid from one number, `assemble`, within 0.1 mm of the mesh; plus a papercraft look (flat facets, inked seams, imperfection from
@@ -359,6 +386,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   (Miura-ori, waterbomb base, a sheet folded in quarters) folds from the driving folds you set, the other angles solved so every
   vertex closes (pure in `t`, closure error reported); plus `g3d::prefab::greetingCard`, `paperHouse`, `paperBox` and
   `origamiCrane`, each one call from C++ or a script. `examples/scripts/origami.as` and `paper_prefabs.as`.
+* Paper world (`rmtn/paper_world.hpp`, `docs/papercraft.md`, 0.16): landscapes cut as stacked contour sheets, paper
+  trees, clouds, sun and sea, a diorama that opens like a pop-up, and a paper city with folded buildings and dolls
+  that walk. A scene-wide paper look (flat bands, matte, paper grain, ink outlines) and a cut-paper filter carry
+  it to vegetation and planet terrain. `examples/scripts/paper_landscape.as`, `paper_diorama.as`, `paper_city.as`.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,
@@ -605,6 +636,9 @@ addRoot(c.roots, 0, 300)->fn = [pip, v](const Ctx& c, int t) { rig::draw(c, *pip
   const rig::Build& hb = horse->looks()[0].build;
   horse->motion.play(rig::clips::stand(hb), 0).play(rig::clips::gait(hb, rig::Gait::Canter), 2);
   ```
+* **Hair and talking gestures** (0.16): `hair.curtain`, `hair.chunk`, `hair.mane`, `hair.braid`, `hair.ringlets`,
+  `hair.crown`, `hair.swoosh` and `hair.loops` are solid locks swept along curves that trail the head, in 2D and 3D.
+  `rig::clips::talking` (script clip `"talk"`) picks hand and head gestures from a voice-over's word timings.
 * **Acting with props and furniture**: two-bone IK (`reach`, `plant`) and `hand`, which
   places a palm, points the fingers and turns the palm. Held props and rides are parts:
   `holdL`/`holdR` (`prop.phone`, `prop.tablet`, `prop.sign`, `prop.shield`, `prop.baton`)

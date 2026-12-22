@@ -423,6 +423,7 @@ int runMain(int argc, const char** argv, const RegisterFn& registerAll) {
         auto parent=std::filesystem::path(path).parent_path();
         if (!parent.empty()) std::filesystem::create_directories(parent,ec);
         if (ec){ fprintf(stderr,"cannot create PNG directory: %s\n",ec.message().c_str()); return 2; }
+        SetConfigFlags(FLAG_WINDOW_HIDDEN);   // an offscreen job: no window to take the foreground from whoever is working
         InitWindow(W, H, "raymotion-still");
         Canvas canvas;
         if (!canvas.load(comp->w,comp->h,canvasScale(*comp,ssArg,draft))){ CloseWindow(); return 2; }
@@ -693,7 +694,7 @@ int runMain(int argc, const char** argv, const RegisterFn& registerAll) {
             return 0;
         }
 
-        if (child) SetConfigFlags(FLAG_WINDOW_HIDDEN);   // one window for a --jobs render, not one per chunk
+        SetConfigFlags(FLAG_WINDOW_HIDDEN);   // a render draws offscreen: a visible window only steals the foreground (and one per --jobs chunk)
         InitWindow(W, H, ("raymotion render - " + comp->name).c_str());
         Canvas canvas;
         if (!canvas.load(comp->w,comp->h,canvasScale(*comp,ssArg,draft))){ CloseWindow(); return 2; }

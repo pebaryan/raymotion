@@ -2,6 +2,7 @@
 #include "rig_internal.hpp"
 #include <raymath.h>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <map>
 #include <mutex>
@@ -96,12 +97,24 @@ void heads() {
 Prim behind(Prim p) { p.depth2d = -0.2f; return p; }
 Prim capOf(Prim p, float brow) { p.depth2d = 0.05f; p.from2d = brow; return p; }
 Prim inFront(Prim p) { p.depth2d = 0.2f; return p; }
+// A fringe that lies on the forehead: swept tufts, each tilted and overlapping the next, the
+// front one lit. They sit flush against the skull (a lozenge floating over the crown reads as
+// a hat), and sideburns soften the cut where the hairline meets the ear.
+std::vector<Prim> fringe(float h, float sweep) {
+    auto tuft = [&](float x, float y, float w, float tilt, Paint paint) {
+        return rotated(super("tuft", Joint::Head, { sweep * x * h, y * h, h * 0.255f }, { w * h, h * 0.2f, h * 0.24f }, 1, 1, paint), { 16, 0, sweep * tilt });
+    };
+    (void)tuft;
+    return { super("burn-L", Joint::Head, { h * 0.43f, h * 0.62f, -h * 0.04f }, { h * 0.08f, h * 0.24f, h * 0.15f }, 1, 1, Paint::Hair),
+             super("burn-R", Joint::Head, { -h * 0.43f, h * 0.62f, -h * 0.04f }, { h * 0.08f, h * 0.24f, h * 0.15f }, 1, 1, Paint::Hair) };
+}
 void hair() {
     def("hair.short", Slot::Hair, [](const Build& b, Side, float) {
         const float h = b.head;
-        return std::vector<Prim>{
-            capOf(dome("cap", Joint::Head, { 0, h * 0.56f, -h * 0.05f }, { h * 1.0f, h * 0.92f, h * 0.98f }, -0.05f, Paint::Hair), 0.42f),
-            rotated(super("fringe", Joint::Head, { -h * 0.1f, h * 0.9f, h * 0.3f }, { h * 0.55f, h * 0.16f, h * 0.3f }, 1, 1, Paint::Hair), { 18, 0, -10 }) };
+        std::vector<Prim> v{
+            capOf(dome("cap", Joint::Head, { 0, h * 0.56f, -h * 0.05f }, { h * 1.0f, h * 0.92f, h * 0.98f }, -0.05f, Paint::Hair), 0.36f) };
+        for (Prim& p : fringe(h, 1)) v.push_back(p);
+        return v;
     });
     def("hair.bob", Slot::Hair, [](const Build& b, Side, float) {
         const float h = b.head;
@@ -109,12 +122,12 @@ void hair() {
             capOf(dome("cap", Joint::Head, { 0, h * 0.56f, -h * 0.04f }, { h * 1.04f, h * 0.94f, h * 1.0f }, -0.05f, Paint::Hair), 0.42f),
             behind(super("back", Joint::Head, { 0, h * 0.4f, -h * 0.2f }, { h * 1.02f, h * 0.85f, h * 0.62f }, 0.8f, 1, Paint::Hair)),
             super("lock-L", Joint::Head, { h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair),
-            super("lock-R", Joint::Head, { -h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair),
-            super("fringe", Joint::Head, { 0, h * 0.86f, h * 0.32f }, { h * 0.8f, h * 0.18f, h * 0.3f }, 0.7f, 1, Paint::Hair) };
+            super("lock-R", Joint::Head, { -h * 0.42f, h * 0.36f, 0 }, { h * 0.2f, h * 0.62f, h * 0.5f }, 0.8f, 1, Paint::Hair) };
     });
     def("hair.bun", Slot::Hair, [](const Build& b, Side s, float k) {
         auto v = parts::get("hair.short").make(b, s, k);
-        v.push_back(super("bun", Joint::Head, { 0, b.head * 1.02f, -b.head * 0.2f }, Vector3Scale({ 1, 1, 1 }, b.head * 0.38f), 1, 1, Paint::Hair));
+        v.push_back(super("tie", Joint::Head, { 0, b.head * 0.97f, -b.head * 0.22f }, { b.head * 0.3f, b.head * 0.08f, b.head * 0.3f }, 1, 1, Paint::Accent));
+        v.push_back(super("bun", Joint::Head, { 0, b.head * 1.06f, -b.head * 0.22f }, Vector3Scale({ 1, 0.9f, 1 }, b.head * 0.32f), 1, 1, Paint::Hair));
         return v;
     });
     def("hair.ponytail", Slot::Hair, [](const Build& b, Side s, float k) {
@@ -130,11 +143,143 @@ void hair() {
         const float spikes[][3] = { { 0, 1.0f, 0.1f }, { -0.25f, 0.95f, 0.05f }, { 0.25f, 0.95f, 0.05f },
                                     { -0.12f, 0.9f, -0.25f }, { 0.12f, 0.9f, -0.25f }, { 0, 0.85f, 0.3f } };
         for (int i = 0; i < 6; i++) {
-            Prim c = super("spike", Joint::Head, { spikes[i][0] * h, spikes[i][1] * h, spikes[i][2] * h }, { h * 0.26f, h * 0.36f, h * 0.26f }, 1, 1, Paint::Hair);
+            Prim c = super("spike", Joint::Head, { spikes[i][0] * h, spikes[i][1] * h, spikes[i][2] * h }, { h * 0.15f, h * 0.22f, h * 0.15f }, 1, 1, Paint::Hair);
             c.kind = Prim::Kind::Cone;
             c.rot = { spikes[i][2] * 90, 0, -spikes[i][0] * 110 };
             v.push_back(c);
         }
+        return v;
+    });
+    // Hair built of locks (Prim::Kind::Lock): closed volumes swept from the scalp. Points are
+    // given in head heights as (x to the character's left, y up from the neck, z forward).
+    auto lock = [](const Build& b, const char* name, std::array<Vector3, 4> path, float width, float thick,
+                   float sway = 0, Paint paint = Paint::Hair) {
+        const float h = b.head;
+        Prim p = super(name, Joint::Head, Vector3Scale(path[0], h), { width * h, 0, thick * h }, 1, 1, paint);
+        p.kind = Prim::Kind::Lock;
+        p.p1 = Vector3Scale(path[1], h); p.p2 = Vector3Scale(path[2], h); p.p3 = Vector3Scale(path[3], h);
+        p.core = { 0, h * 0.5f, 0 }; p.size.y = std::max(0.02f * h, Vector3Distance(p.at, p.p3));
+        p.sway = sway;
+        return p;
+    };
+    auto scalp = [](const Build& b, float brow) {
+        const float h = b.head;
+        // The cap over the crown, and the volume that covers the back of the head below it.
+        return std::vector<Prim>{
+            capOf(dome("scalp", Joint::Head, { 0, h * 0.56f, -h * 0.05f }, { h * 1.0f, h * 0.92f, h * 0.98f }, -0.05f, Paint::Hair), brow),
+            super("nape-shell", Joint::Head, { 0, h * 0.45f, -h * 0.14f }, { h * 0.92f, h * 0.72f, h * 0.72f }, 1, 1, Paint::Hair) };
+    };
+    // The same lock on the other side of the head.
+    auto mirror = [](Prim p) {
+        p.at.x = -p.at.x; p.p1.x = -p.p1.x; p.p2.x = -p.p2.x; p.p3.x = -p.p3.x;
+        return p;
+    };
+    def("hair.curtain", Slot::Hair, [lock, scalp, mirror](const Build& b, Side, float) {
+        std::vector<Prim> v = scalp(b, 0.62f);
+        auto both = [&](const Prim& p) { v.push_back(p); v.push_back(mirror(p)); };
+        // the two curtains: from a centre parting, out over the temples, down past the cheeks
+        both(lock(b, "curtain", { { { 0.03f, 1.02f, 0.2f }, { 0.34f, 1.08f, 0.56f }, { 0.56f, 0.74f, 0.42f }, { 0.52f, 0.2f, 0.24f } } }, 0.3f, 0.16f, 0.6f));
+        both(lock(b, "curtain-in", { { { 0.02f, 1.0f, 0.28f }, { 0.16f, 0.99f, 0.54f }, { 0.34f, 0.9f, 0.52f }, { 0.44f, 0.58f, 0.42f } } }, 0.2f, 0.1f, 0.4f, Paint::HairLight));
+        both(lock(b, "side", { { { 0.2f, 1.02f, -0.05f }, { 0.64f, 0.98f, -0.02f }, { 0.6f, 0.55f, -0.04f }, { 0.48f, 0.14f, -0.02f } } }, 0.34f, 0.15f, 0.8f));
+        both(lock(b, "back", { { { 0.12f, 1.04f, -0.2f }, { 0.44f, 0.94f, -0.6f }, { 0.46f, 0.5f, -0.6f }, { 0.34f, 0.06f, -0.4f } } }, 0.4f, 0.16f, 0.8f));
+        v.push_back(lock(b, "nape", { { { 0, 1.04f, -0.24f }, { 0, 0.92f, -0.68f }, { 0, 0.5f, -0.66f }, { 0, 0.08f, -0.48f } } }, 0.46f, 0.16f, 0.8f));
+        return v;
+    });
+    def("hair.chunk", Slot::Hair, [lock, scalp](const Build& b, Side, float) {
+        std::vector<Prim> v = scalp(b, 0.5f);
+        auto cut = [&](Prim p) { p.facet = true; p.sides = 5; p.belly = 0.1f; v.push_back(p); };
+        // big cut spikes swept back and out, three bangs hanging over the brow
+        cut(lock(b, "spike", { { { 0, 0.96f, 0.14f }, { 0.02f, 1.3f, 0.14f }, { 0.08f, 1.45f, -0.1f }, { 0.1f, 1.38f, -0.46f } } }, 0.46f, 0.3f, 0.25f));
+        cut(lock(b, "spike", { { { 0.18f, 0.95f, 0.06f }, { 0.48f, 1.2f, 0.02f }, { 0.7f, 1.2f, -0.12f }, { 0.86f, 0.98f, -0.3f } } }, 0.4f, 0.28f, 0.3f));
+        cut(lock(b, "spike", { { { -0.18f, 0.95f, 0.06f }, { -0.46f, 1.24f, 0.0f }, { -0.68f, 1.28f, -0.14f }, { -0.9f, 1.12f, -0.28f } } }, 0.4f, 0.28f, 0.3f));
+        cut(lock(b, "spike", { { { 0.14f, 0.9f, -0.24f }, { 0.34f, 1.08f, -0.56f }, { 0.44f, 0.94f, -0.76f }, { 0.52f, 0.62f, -0.84f } } }, 0.42f, 0.26f, 0.4f));
+        cut(lock(b, "spike", { { { -0.14f, 0.9f, -0.24f }, { -0.32f, 1.04f, -0.6f }, { -0.36f, 0.82f, -0.8f }, { -0.4f, 0.48f, -0.82f } } }, 0.42f, 0.26f, 0.4f));
+        cut(lock(b, "spike", { { { 0, 0.78f, -0.38f }, { 0, 0.7f, -0.68f }, { 0.02f, 0.46f, -0.74f }, { 0.04f, 0.16f, -0.66f } } }, 0.5f, 0.24f, 0.5f));
+        cut(lock(b, "bang", { { { -0.04f, 1.02f, 0.22f }, { 0.02f, 1.1f, 0.5f }, { 0.12f, 0.94f, 0.58f }, { 0.22f, 0.66f, 0.5f } } }, 0.3f, 0.16f, 0.35f, Paint::HairLight));
+        cut(lock(b, "bang", { { { -0.1f, 1.0f, 0.2f }, { -0.3f, 1.06f, 0.48f }, { -0.42f, 0.88f, 0.5f }, { -0.44f, 0.58f, 0.4f } } }, 0.28f, 0.15f, 0.35f));
+        cut(lock(b, "bang", { { { 0.08f, 1.0f, 0.2f }, { 0.34f, 1.02f, 0.42f }, { 0.52f, 0.8f, 0.34f }, { 0.52f, 0.44f, 0.2f } } }, 0.26f, 0.15f, 0.35f));
+        return v;
+    });
+    def("hair.swoosh", Slot::Hair, [lock, scalp, mirror](const Build& b, Side, float) {
+        std::vector<Prim> v = scalp(b, 0.56f);
+        // one big wave rising off the brow and trailing back over the right side
+        v.push_back(lock(b, "wave", { { { 0.28f, 0.82f, 0.34f }, { 0.26f, 1.2f, 0.56f }, { -0.42f, 1.24f, 0.2f }, { -0.74f, 0.9f, -0.3f } } }, 0.5f, 0.3f, 0.35f));
+        v.push_back(lock(b, "wave-under", { { { 0.34f, 0.84f, 0.18f }, { 0.22f, 1.14f, 0.1f }, { -0.28f, 1.12f, -0.36f }, { -0.54f, 0.66f, -0.6f } } }, 0.48f, 0.24f, 0.35f));
+        v.push_back(lock(b, "wave-lit", { { { 0.18f, 0.9f, 0.42f }, { 0.08f, 1.19f, 0.56f }, { -0.36f, 1.17f, 0.34f }, { -0.62f, 0.94f, 0.02f } } }, 0.2f, 0.14f, 0.35f, Paint::HairLight));
+        const Prim side = lock(b, "side", { { { 0.3f, 0.96f, 0 }, { 0.6f, 0.86f, 0.02f }, { 0.56f, 0.56f, 0.08f }, { 0.46f, 0.3f, 0.14f } } }, 0.22f, 0.12f, 0.3f);
+        v.push_back(side); v.push_back(mirror(side));
+        v.push_back(lock(b, "nape", { { { 0, 0.9f, -0.34f }, { 0, 0.72f, -0.66f }, { 0, 0.4f, -0.58f }, { 0, 0.16f, -0.44f } } }, 0.6f, 0.18f, 0.5f));
+        return v;
+    });
+    def("hair.crown", Slot::Hair, [lock, scalp](const Build& b, Side, float) {
+        std::vector<Prim> v = scalp(b, 0.56f);
+        for (int i = 0; i < 9; i++) {          // a ring of curved wedges flaring outward, uneven in length
+            const float a = 2 * PI * (i + 0.5f) / 9, len = i % 2 ? 0.8f : 1.0f, s = std::sin(a), c = std::cos(a);
+            auto at = [&](float r, float y) { return Vector3{ s * r, y, c * r - 0.04f }; };
+            v.push_back(lock(b, "wedge", { at(0.24f, 0.84f), at(0.46f, 0.9f + 0.26f * len), at(0.62f * len, 0.92f + 0.24f * len), at(0.8f * len, 0.86f + 0.12f * len) },
+                             0.36f, 0.22f, 0.3f));
+        }
+        v.push_back(lock(b, "lit", { { { 0, 0.9f, 0 }, { 0, 1.22f, 0.04f }, { 0.04f, 1.3f, 0.26f }, { 0.1f, 1.12f, 0.52f } } }, 0.32f, 0.22f, 0.3f, Paint::HairLight));
+        return v;
+    });
+    def("hair.mane", Slot::Hair, [lock, scalp, mirror](const Build& b, Side, float) {
+        std::vector<Prim> v = scalp(b, 0.56f);
+        auto both = [&](const Prim& p) { v.push_back(p); v.push_back(mirror(p)); };
+        // long layers down the back, two locks over the shoulders' fronts, a side-swept fringe
+        v.push_back(lock(b, "mid", { { { 0, 0.94f, -0.18f }, { 0, 0.86f, -0.8f }, { 0, 0.1f, -0.62f }, { 0, -0.66f, -0.66f } } }, 0.5f, 0.2f, 1));
+        both(lock(b, "layer", { { { 0.14f, 0.94f, -0.16f }, { 0.64f, 0.86f, -0.6f }, { 0.5f, 0.16f, -0.52f }, { 0.4f, -0.48f, -0.6f } } }, 0.44f, 0.18f, 1));
+        both(lock(b, "outer", { { { 0.24f, 1.0f, -0.08f }, { 0.76f, 0.92f, -0.24f }, { 0.66f, 0.3f, -0.34f }, { 0.64f, -0.28f, -0.4f } } }, 0.34f, 0.16f, 1));
+        both(lock(b, "front", { { { 0.24f, 0.98f, 0.14f }, { 0.64f, 0.82f, 0.3f }, { 0.5f, 0.24f, 0.24f }, { 0.52f, -0.24f, 0.26f } } }, 0.2f, 0.12f, 0.9f));
+        v.push_back(lock(b, "fringe", { { { 0.2f, 1.02f, 0.22f }, { 0.06f, 1.1f, 0.54f }, { -0.3f, 0.96f, 0.54f }, { -0.5f, 0.6f, 0.34f } } }, 0.34f, 0.15f, 0.4f, Paint::HairLight));
+        v.push_back(lock(b, "fringe", { { { 0.22f, 1.0f, 0.22f }, { 0.34f, 1.04f, 0.46f }, { 0.52f, 0.86f, 0.4f }, { 0.54f, 0.48f, 0.26f } } }, 0.24f, 0.13f, 0.4f));
+        return v;
+    });
+    def("hair.braid", Slot::Hair, [lock, scalp, mirror](const Build& b, Side, float) {
+        const float h = b.head;
+        std::vector<Prim> v = scalp(b, 0.6f);
+        const Prim bang = lock(b, "bang", { { { 0.02f, 1.02f, 0.2f }, { 0.3f, 1.06f, 0.5f }, { 0.5f, 0.86f, 0.44f }, { 0.52f, 0.46f, 0.26f } } }, 0.26f, 0.13f, 0.3f);
+        v.push_back(bang); v.push_back(mirror(bang));
+        // plaited links, each crossing the middle from the other side, getting smaller downwards
+        for (int i = 0; i < 8; i++) {
+            const float sx = i % 2 ? -1.f : 1.f, y = 0.6f - 0.14f * i, z = -0.52f - 0.04f * std::min(i, 2), w = 1 - 0.06f * i;
+            v.push_back(lock(b, "link", { { { sx * 0.14f * w, y + 0.18f, z }, { sx * 0.2f * w, y + 0.06f, z - 0.14f },
+                                             { -sx * 0.02f, y - 0.04f, z - 0.12f }, { -sx * 0.1f * w, y - 0.1f, z } } },
+                             0.27f * w, 0.2f * w, 0.25f + 0.08f * i, i % 2 ? Paint::Hair : Paint::HairLight));
+        }
+        v.push_back(super("tie", Joint::Head, { 0, -h * 0.5f, -h * 0.6f }, { h * 0.16f, h * 0.1f, h * 0.16f }, 1, 1, Paint::Accent));
+        v.push_back(lock(b, "brush", { { { 0, -0.52f, -0.6f }, { 0, -0.62f, -0.62f }, { 0, -0.7f, -0.6f }, { 0, -0.84f, -0.56f } } }, 0.2f, 0.16f, 1));
+        return v;
+    });
+    def("hair.ringlets", Slot::Hair, [lock, scalp](const Build& b, Side, float) {
+        const float h = b.head;
+        std::vector<Prim> v = scalp(b, 0.56f);
+        for (int i = 0; i < 9; i++) {          // coils round the sides and back, open over the face
+            const float a = PI * 0.36f + PI * 1.28f * i / 8, s = std::sin(a), c = std::cos(a);
+            auto at = [&](float r, float y) { return Vector3{ s * r, y, c * r - 0.02f }; };
+            Prim p = lock(b, "ringlet", { at(0.3f, 0.98f), at(0.68f, 0.86f), at(0.62f, 0.4f), at(0.6f, 0.02f - 0.08f * (i % 2)) },
+                          0.22f, 0.2f, 0.8f, i % 3 == 1 ? Paint::HairLight : Paint::Hair);
+            p.coil = 0.05f * h; p.turns = 2.0f; p.tip = 0.45f; p.belly = 0;
+            v.push_back(p);
+        }
+        for (int i = 0; i < 3; i++) {          // short curls on the brow
+            const float x = 0.24f * (i - 1);
+            Prim p = lock(b, "curl", { { { x * 0.6f, 1.02f, 0.2f }, { x, 1.06f, 0.46f }, { x * 1.3f, 0.92f, 0.52f }, { x * 1.5f, 0.74f, 0.46f } } }, 0.15f, 0.12f, 0.3f);
+            p.coil = 0.035f * h; p.turns = 1.3f; p.tip = 0.4f;
+            v.push_back(p);
+        }
+        return v;
+    });
+    def("hair.loops", Slot::Hair, [lock, scalp, mirror](const Build& b, Side, float) {
+        const float h = b.head;
+        std::vector<Prim> v = scalp(b, 0.56f);
+        auto both = [&](const Prim& p) { v.push_back(p); v.push_back(mirror(p)); };
+        v.push_back(super("tie", Joint::Head, { 0, h * 0.94f, -h * 0.36f }, { h * 0.2f, h * 0.2f, h * 0.2f }, 1, 1, Paint::Accent));
+        // a high tail whose two tresses loop out past the head and hang
+        both(lock(b, "loop", { { { 0.06f, 0.96f, -0.4f }, { 0.82f, 1.34f, -0.5f }, { 0.96f, 0.3f, -0.42f }, { 0.58f, -0.34f, -0.4f } } }, 0.36f, 0.22f, 1));
+        both(lock(b, "loop-in", { { { 0.04f, 0.94f, -0.42f }, { 0.48f, 1.06f, -0.82f }, { 0.52f, 0.2f, -0.72f }, { 0.28f, -0.44f, -0.56f } } }, 0.28f, 0.18f, 1));
+        both(lock(b, "lit", { { { 0.14f, 1.0f, -0.32f }, { 0.76f, 1.3f, -0.32f }, { 0.88f, 0.54f, -0.28f }, { 0.74f, 0.08f, -0.28f } } }, 0.14f, 0.1f, 0.9f, Paint::HairLight));
+        both(lock(b, "side", { { { 0.24f, 0.98f, 0.12f }, { 0.64f, 0.86f, 0.22f }, { 0.52f, 0.42f, 0.2f }, { 0.5f, -0.02f, 0.2f } } }, 0.2f, 0.11f, 0.7f));
+        both(lock(b, "bang", { { { 0.02f, 1.02f, 0.2f }, { 0.14f, 1.08f, 0.5f }, { 0.26f, 0.92f, 0.56f }, { 0.2f, 0.66f, 0.5f } } }, 0.22f, 0.12f, 0.3f));
         return v;
     });
     def("hair.mohawk", Slot::Hair, [](const Build& b, Side, float) {
@@ -212,7 +357,10 @@ void hair() {
 
 // ---- torsos and hips (the chest joint is the waist; the pelvis joint the hip line)
 Prim neck(const Build& b, float r = 0.3f) {
-    return super("neck", Joint::Chest, { 0, b.torso.y + b.neck * 0.5f, 0 }, { b.torso.x * r, b.neck + b.head * 0.18f, b.torso.x * r }, 0.4f, 1, Paint::Skin);
+    // Sorts behind the head, whose chin it reaches into, and behind the torso's collar.
+    Prim n = super("neck", Joint::Chest, { 0, b.torso.y + b.neck * 0.5f, 0 }, { b.torso.x * r, b.neck + b.head * 0.18f, b.torso.x * r }, 0.4f, 1, Paint::Skin);
+    n.depth2d = -0.05f;
+    return n;
 }
 void torsos() {
     def("torso.round", Slot::Torso, [](const Build& b, Side, float) {

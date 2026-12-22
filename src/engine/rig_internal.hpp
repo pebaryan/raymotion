@@ -63,6 +63,76 @@ inline std::vector<Vector3> tubeCurve(const Frames& f, const Prim& p, int n) {
     return pts;
 }
 
+// ---- locks of hair. A point of the path, `sway` the displacement of its end (joint frame).
+inline Vector3 lockPoint(const Prim& p, float t, Vector3 sway) {
+    const float m = 1 - t;
+    Vector3 q = Vector3Add(Vector3Add(Vector3Scale(p.at, m * m * m), Vector3Scale(p.p1, 3 * m * m * t)),
+                           Vector3Add(Vector3Scale(p.p2, 3 * m * t * t), Vector3Scale(p.p3, t * t * t)));
+    q = Vector3Add(q, Vector3Scale(sway, t * t));
+    if (p.coil > 0) {
+        const float a = 2 * PI * p.turns * t, r = p.coil * std::min(1.f, t * 4);
+        q.x += r * std::cos(a); q.z += r * std::sin(a);
+    }
+    return q;
+}
+// The lock as `rings` + 1 cross-sections of `sides` points, root to tip.
+// A coil needs enough sections per turn to stay round.
+inline int lockRings(const Prim& p, int plain) { return p.coil > 0 ? plain + (int)std::ceil(p.turns * 12) : plain; }
+struct LockShape { std::vector<Vector3> centre, ring; int rings = 0, sides = 0; };
+inline LockShape lockShape(const Prim& p, float pop, Vector3 sway, int rings, int sides) {
+    LockShape s;
+    s.rings = rings; s.sides = std::max(3, sides);
+    Vector3 side{ 1, 0, 0 };
+    for (int i = 0; i <= rings; i++) {
+        const float t = (float)i / rings;
+        const Vector3 q = lockPoint(p, t, sway);
+        Vector3 d = Vector3Subtract(lockPoint(p, std::min(1.f, t + 0.02f), sway), lockPoint(p, std::max(0.f, t - 0.02f), sway));
+        d = Vector3Length(d) > 1e-7f ? Vector3Normalize(d) : Vector3{ 0, -1, 0 };
+        Vector3 out = Vector3Subtract(q, p.core);
+        out = Vector3Subtract(out, Vector3Scale(d, Vector3DotProduct(out, d)));
+        if (Vector3Length(out) < 1e-5f) out = Vector3Perpendicular(d);
+        out = Vector3Normalize(out);
+        Vector3 across = Vector3CrossProduct(d, out);
+        if (i > 0 && Vector3DotProduct(across, side) < 0) { across = Vector3Negate(across); out = Vector3Negate(out); }
+        side = across;
+        const float width = (1 + (p.tip - 1) * t * t) * (1 + p.belly * std::sin(PI * t)) * (0.25f + 0.75f * std::min(1.f, t * 5));
+        const float a = p.size.x / 2 * width * pop, b = p.size.z / 2 * width * pop;
+        const Vector3 c = Vector3Scale(q, pop);
+        s.centre.push_back(c);
+        for (int k = 0; k < s.sides; k++) {
+            const float phi = 2 * PI * (k + 0.5f) / s.sides, sn = std::sin(phi);
+            // Flatter against the head than on top.
+            s.ring.push_back(Vector3Add(c, Vector3Add(Vector3Scale(across, a * std::cos(phi)), Vector3Scale(out, b * sn * (sn < 0 ? 0.55f : 1.f)))));
+        }
+    }
+    return s;
+}
+// How far a lock's end is from where it would sit rigidly, at `seconds`: it trails the
+// head's recent motion, hangs towards the ground when the head tips and stirs a little.
+// In the joint's frame; a pure function of the time.
+inline Vector3 lockSway(const Character& ch, double seconds, const Prim& p) {
+    if (p.sway <= 0) return { 0, 0, 0 };
+    const Build& b = ch.lookAt(seconds).build;
+    const Matrix now = solve(b, ch.poseAt(seconds))[(size_t)p.joint];
+    const Vector3 tipNow = Vector3Transform(p.p3, now);
+    Vector3 d{ 0, 0, 0 };
+    for (const double lag : { 0.09, 0.18 }) {
+        const Matrix then = solve(b, ch.poseAt(std::max(0.0, seconds - lag)))[(size_t)p.joint];
+        d = Vector3Add(d, Vector3Scale(Vector3Subtract(Vector3Transform(p.p3, then), tipNow), 0.5f));
+    }
+    const float length = Vector3Distance(p.at, p.p3);
+    const Vector3 o = Vector3Transform({ 0, 0, 0 }, now);
+    const Vector3 up = Vector3Subtract(Vector3Transform({ 0, 1, 0 }, now), o);
+    d = Vector3Add(d, Vector3Scale(Vector3Subtract(up, { 0, 1, 0 }), length * 0.45f));   // hang
+    const float phase = p.p3.x * 40 + p.p3.z * 23;
+    d.x += length * 0.03f * std::sin((float)seconds * 1.9f + phase);
+    d = Vector3Scale(d, std::min(1.5f, p.sway));
+    const float limit = length * 0.45f, len = Vector3Length(d);
+    if (len > limit) d = Vector3Scale(d, limit / len);
+    // Character space to the joint's frame: the rotation's transpose.
+    return Vector3Transform(d, MatrixTranspose(MatrixMultiply(now, MatrixTranslate(-o.x, -o.y, -o.z))));
+}
+
 // An outfit's dominant colour over a part's strip (v0..v1 of its region): what a flat fill
 // shows when it cannot carry the texture. Cached by outfit id.
 Color outfitColor(const Outfit& o, Region r, float v0, float v1);
@@ -73,10 +143,20 @@ void drawLabel(const Ctx& c, Rectangle box, const std::string& text, Color bg, b
 // survive, a small motif does not. Cached by outfit id.
 std::vector<Color> outfitRows(const Outfit& o, Region r, float v0, float v1, int n);
 
+// The lit strands of a head of hair: the same hue, brighter (a lift toward white would grey it).
+inline Color sheen(Color c) {
+    const float lum = (0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b) / 255.f;
+    const float k = 1.f + 0.55f - 0.3f * lum - 0.2f * lum * lum;
+    const float add = 22.f * (1.f - lum);
+    auto up = [&](unsigned char v) { return (unsigned char)std::min(246.f, v * k + add); };
+    return Color{ up(c.r), up(c.g), up(c.b), c.a };
+}
+
 inline Color paintColor(const Look& l, const Prim& p) {
     switch (p.paint) {
     case Paint::Skin: case Paint::Face: return l.skin;
     case Paint::Hair: return l.hairColor;
+    case Paint::HairLight: return sheen(l.hairColor);
     case Paint::Shoes: return l.shoes;
     case Paint::Accent: return l.accent;
     case Paint::Metal: return l.metal;

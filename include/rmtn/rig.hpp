@@ -278,6 +278,9 @@ FacePtr simpleFace(FaceStyle style = {});
 FacePtr svgFace(const std::string& file);
 FacePtr svgFaceFromText(const std::string& svgText);
 
+// A spoken word and when it is said (seconds, from a forced alignment of the voice-over).
+struct TimedWord { std::string text; double start = 0, end = 0; };
+
 // What the face does over time. Blinks come by themselves (seeded, every 2-5 s).
 class FaceTrack {
 public:
@@ -288,6 +291,8 @@ public:
     FaceTrack& blink(double at);
     // Mouth shapes for `text` spread over [from, to] (letters to shapes, a rough guess).
     FaceTrack& say(double from, double to, const std::string& text);
+    // The mouth for aligned words (see rig::visemes(words)), the clip starting at `offset`.
+    FaceTrack& say(const std::vector<TimedWord>& words, double offset = 0);
     // Exact mouth cues: (seconds, shape letter), e.g. from Rhubarb Lip Sync.
     FaceTrack& mouths(std::vector<std::pair<double, char>> cues);
     // Rhubarb Lip Sync's TSV output ("0.00\tX" per line), shifted by `offset` seconds.
@@ -303,6 +308,43 @@ private:
 };
 // Letters of `text` as mouth cues over [from, to].
 std::vector<std::pair<double, char>> visemes(const std::string& text, double from, double to);
+
+// The words of one clip from a words file: {"clip.wav": [["word", start, end], ...]}, the
+// layout tools/vo_batch.py's align_words.py writes. Throws if the file or the clip is missing.
+std::vector<TimedWord> loadWords(const std::string& file, const std::string& clip);
+// Mouth cues for aligned words: each word's letters are spread over its own span, a short
+// gap between words keeps the mouth moving, a longer one closes it (X), and shapes shorter
+// than `minShape` seconds are merged into their stronger neighbour so the mouth does not
+// flicker. `offset` shifts the clip to where it starts in the film.
+std::vector<std::pair<double, char>> visemes(const std::vector<TimedWord>& words, double offset = 0, double minShape = 0.06);
+
+// ------------------------------------------------------------------ gestures
+// A talking gesture: from `at` the hand(s) move into place (a little past it, then settle),
+// stay `hold` seconds and fall back to idle. `beats` are the moments the hand and head give
+// a small stroke, for stressed words.
+//   open (both palms up), explain (one hand forward), chest (hand to the heart), raise
+//   (hand up beside the head), wide (both arms out), point, chin (thinking), shrug,
+//   nod, shake, tilt (head only)
+struct Gesture {
+    double at = 0;
+    std::string name = "open";
+    double hold = 1.0;
+    Side side = Side::Right;                 // for the one-handed ones
+    std::vector<double> beats;
+};
+std::vector<std::string> gestureNames();
+// Gestures for a spoken line: one for most phrases (split at pauses and punctuation),
+// chosen from the words where they suggest one ("I", "you", "all", numbers, a question) and
+// otherwise by `seed`, never the same twice running, with beats on the longer words. The same words and seed always give
+// the same gestures. `offset` is where the clip starts in the film.
+std::vector<Gesture> gesturesFor(const std::vector<TimedWord>& words, double offset = 0, unsigned seed = 1);
+namespace clips {
+// idle() with these gestures on top; throws for an unknown gesture name. Times are the
+// clip's own seconds. `energy` scales the idle motion and the beats.
+Clip gestures(const Build& b, std::vector<Gesture> list, float energy = 1);
+// gestures() over gesturesFor(words, offset, seed).
+Clip talking(const Build& b, const std::vector<TimedWord>& words, double offset = 0, unsigned seed = 1, float energy = 1);
+}
 
 // ------------------------------------------------------------------ outfits
 // One texture wraps the torso, hips, arms and legs. Each region is a strip: across is
@@ -342,15 +384,16 @@ const char* name(Slot s);
 
 // Where a primitive takes its colour from. Label: `color`, with the look's `sign` text
 // (or the prim's own `label`) across its front, readable from the back too.
-enum class Paint { Skin, Hair, Shoes, Accent, Metal, Dark, Outfit, Face, Fixed, Label };
+enum class Paint { Skin, Hair, Shoes, Accent, Metal, Dark, Outfit, Face, Fixed, Label, HairLight };
 
 // A shape attached to a joint. Super: a superellipsoid (squareV/squareH 1 = round, small
 // = boxy; cylinder = squareV small, squareH 1) tapered to `taper` times its width at the
 // top, optionally cut to latitudes from..to (-1 bottom, 1 top) for domes and caps. Cone:
-// apex up. Tube: a limb from joint a through b to c, bent smoothly by `softness`
+// apex up. Lock: a lock of hair as a closed volume swept along the cubic at, p1, p2, p3,
+// size.x wide and size.z thick, its flat side facing away from `core`. Tube: a limb from joint a through b to c, bent smoothly by `softness`
 // (0 = a sharp elbow, 1 = rubber hose). Model: a mesh file (3D only; `svg` draws in 2D).
 struct Prim {
-    enum class Kind { Super, Cone, Tube, Model };
+    enum class Kind { Super, Cone, Tube, Model, Lock };
     Kind kind = Kind::Super;
     std::string name;
     Joint joint = Joint::Pelvis;
@@ -369,6 +412,14 @@ struct Prim {
     std::string label;                       // Paint::Label text ("" = the look's `sign`)
     float from2d = -2;                       // 2D: where `from` rises to as the part's +z faces
                                              //   the viewer (a cap of hair's hairline; < -1: off)
+    // Lock only (all in the joint's frame).
+    Vector3 p1{ 0, 0, 0 }, p2{ 0, 0, 0 }, p3{ 0, 0, 0 };
+    Vector3 core{ 0, 0, 0 };                 // the middle of the skull: "outward" is away from it
+    float tip = 0, belly = 0.25f;            // width at the end (x size.x); how much it swells midway
+    float coil = 0, turns = 0;               // a ringlet: radius and turns of a helix round the path
+    float sway = 0;                          // how far the end trails the head's motion (0 = rigid)
+    int sides = 10;                          // round the cross-section; few + facet = cut chunks
+    bool facet = false;                      // flat faces
 };
 
 // A swappable part: the primitives it adds for a build and side.

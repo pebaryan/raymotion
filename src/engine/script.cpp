@@ -147,7 +147,7 @@ void apply(Comp& c, const Description& d, const std::shared_ptr<Program>& progra
     if(d.defaultProps.isObject()) c.defaultProps=d.defaultProps;
     c.motionBlur={d.motionBlurSamples,d.motionBlurShutter};
     c.render={}; if(!d.renderFunction.empty()) { const auto renderFunction=d.renderFunction; const int statementBudget=d.statementBudget; c.render=[program,renderFunction,props,statementBudget](Comp&,int frame,RenderTexture) { program->draw(renderFunction,Ctx{},frame,props,statementBudget); }; }
-    c.music=d.music; c.song=d.song;
+    c.music=d.music; c.song=d.song; c.songGain=d.songGain;
     c.assets={};
     const bool scriptAssets=program->hasAssetHook(), voiceAssets=!d.voiceovers.empty();
     if(scriptAssets||voiceAssets) c.assets=[program,scriptAssets,voiceAssets](const Comp&,const Json& props) {

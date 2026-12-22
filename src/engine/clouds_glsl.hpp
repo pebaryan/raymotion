@@ -426,7 +426,7 @@ const char* CLOUD_MARCH_FS = R"(#version 330
 out vec4 finalColor;
 uniform vec2 lowSize;
 uniform vec3 camPos; uniform vec3 camFwd; uniform vec3 camRight; uniform vec3 camUp; uniform vec2 tanHalf;
-uniform sampler2D depthTex; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF;
+uniform sampler2D depthTex; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform float logFar;     // logFar > 0: the depth is logarithmic (Scene::logDepth), far plane = logFar
 uniform vec3 sunDir; uniform vec3 sunE; uniform vec3 ambTop; uniform vec3 ambBot; uniform vec3 horizonCol;
 uniform vec3 hazeCol; uniform float hazeAmount; uniform float airK;
 uniform int steps; uniform int lightSteps; uniform float jitterOn; uniform float denoiseOn; uniform sampler2D blueTex;
@@ -510,18 +510,25 @@ void march(vec3 o, vec3 d, vec2 seg, float jit, float cosT, inout vec3 L, inout 
         float hf = clamp((alt - cloudBase) / thick, 0.0, 1.0);
         float sigT = rho * SIGMA;
         float tauL = lightDepth(p, sunDir);
-        float sunSum = 0.0, a = 1.0, b = 1.0, c = 1.0;
+        float sunSum = 0.0, sunMulti = 0.0, a = 1.0, b = 1.0, c = 1.0;
         for (int k = 0; k < 3; k++) {                                                   // octaves of multiple scattering
             float phk = k == 0 ? ph : mix(hg(cosT, -0.25 * c), hg(cosT, 0.85 * c), 0.35);
-            sunSum += a * exp(-tauL * b) * phk;
+            float term = a * exp(-tauL * b) * phk;
+            sunSum += term; if (k > 0) sunMulti += term;
             a *= 0.5; b *= 0.5; c *= 0.5;
         }
         float powder = 1.0 - exp(-rho * 7.0);
         sunSum *= mix(1.0, powder, 0.55 * (1.0 - max(cosT, 0.0)));
+        sunMulti *= mix(1.0, powder, 0.55 * (1.0 - max(cosT, 0.0)));
         float tauU = upDepth(p, alt);
         vec3 amb = mix(ambBot, ambTop, smoothstep(0.0, 1.0, pow(hf, 0.7))) * (0.07 + 0.83 * exp(-tauU * 0.9) + 0.14 * exp(-tauU * 0.14));   // dark under the thick middle (much cloud above), light where it thins: two rates, so a base is not one grey
         amb *= 1.0 + 0.9 * exp(-rho * 3.0);                                              // thin spots let the sky light through: a lumpy base is lighter where it thins
-        vec3 S = sunE * sunSum + amb;
+        // The light that has scattered more than once inside the cloud has lost the sun's colour to the cloud: a low sun is orange only
+        // at the edges (single scattering), and the body is lit grey-blue, not brown.
+        float sunL = dot(sunE, vec3(0.3, 0.59, 0.11));
+        float lowSun = 1.0 - smoothstep(0.2, 0.5, sunDir.y);
+        vec3 sunBody = mix(sunE, vec3(sunL) * vec3(0.7, 0.86, 1.15), 0.85 * lowSun), sunEdge = sunE * mix(vec3(1.0), vec3(1.18, 0.96, 0.76), lowSun);
+        vec3 S = (mix(sunBody, sunEdge, exp(-tauL * 1.2)) * (sunSum - sunMulti) + sunBody * sunMulti) + amb;
         if (cloudType == 0) S *= baseShade(vec3(p.x - windOffset.x, 0.0, p.z - windOffset.y), alt - cloudBase);
         if (flashCol.r + flashCol.g + flashCol.b > 0.0) {
             vec3 dp = p - flashPos;
@@ -559,7 +566,7 @@ void main() {
     float dep = texelFetch(depthTex, ivec2(vpOrigin + uv * vpSize), 0).r;
     float tMax = 1e9;
     if (dep < 0.99999) {
-        float z = 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (dep * 2.0 - 1.0) * (zNF.y - zNF.x));
+        float z = logFar > 0.0 ? pow(1.0 + logFar, dep) - 1.0 : 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (dep * 2.0 - 1.0) * (zNF.y - zNF.x));
         tMax = z / dot(d, camFwd);
     }
     if (waterOn == 1 && camPos.y > waterLevel && d.y < 0.0) tMax = min(tMax, (waterLevel - camPos.y) / d.y);
@@ -579,6 +586,8 @@ void main() {
         vec3 side = normalize(vec3(d.x, 0.0, d.z) + 1e-5);
         float sideAmt = pow(max(dot(side, normalize(vec3(sunDir.x, 0.0, sunDir.z) + 1e-5)), 0.0), 3.0);
         vec3 fogCol = mix(horizonCol, hazeCol, hazeAmount * sideAmt * 0.6);
+        float fogL = dot(fogCol, vec3(0.3, 0.59, 0.11));
+        fogCol = mix(fogCol, vec3(fogL) * vec3(0.78, 0.9, 1.1), 0.6 * (1.0 - smoothstep(0.2, 0.5, sunDir.y)));   // a low sun: the haze on a cloud is the cool sky between, not the orange rim
         L = L * (1.0 - f) + fogCol * f * (1.0 - T);
     }
     finalColor = vec4(L, 1.0 - T);
@@ -619,9 +628,10 @@ void main() {
 const char* CLOUD_UP_FS = R"(#version 330
 out vec4 finalColor;
 uniform sampler2D lowTex; uniform sampler2D depthTex;
-uniform vec2 lowSize; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF;
+uniform vec2 lowSize; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform float logFar;
 float linz(float d) {
     if (d >= 0.99999) return 1e7;
+    if (logFar > 0.0) return pow(1.0 + logFar, d) - 1.0;
     return 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (d * 2.0 - 1.0) * (zNF.y - zNF.x));
 }
 uniform float denoiseOn;

@@ -33,3 +33,9 @@ assets/vo/malaria-norm/
 assets/vo/malaria-sentences/
 # Scripts made in Raymotion Studio
 studio-projects/
+# S4 data fetched by tools/fetch_geo.py (the 50m data and the Vienna sample ship)
+assets/data/geo/*-10m.geojson
+assets/data/geo/downloads/
+assets/data/geo/dem/
+assets/data/geo/earth/
+assets/data/geo/osm/

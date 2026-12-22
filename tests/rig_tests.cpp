@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <string>
 
 using namespace rmtn;
@@ -54,6 +55,73 @@ static void skeleton() {
     // Pure: the same input gives the same frames.
     const auto g2 = rig::solve(b, p);
     CHECK(std::memcmp(&g, &g2, sizeof(g)) == 0);
+}
+
+static void locks() {
+    const rig::Build b = rig::Build::toon();
+    for (const char* style : { "hair.curtain", "hair.chunk", "hair.swoosh", "hair.crown", "hair.mane", "hair.braid",
+                               "hair.ringlets", "hair.loops" }) {
+        rig::Look look;
+        look.hair = style;
+        int n = 0;
+        bool sways = false;
+        for (const rig::Prim& p : rig::prims(look, "hair")) {
+            if (p.kind != rig::Prim::Kind::Lock) continue;
+            n++;
+            sways = sways || p.sway > 0;
+            const auto s = rig::detail::lockShape(p, 1, { 0, 0, 0 }, 16, p.sides);
+            CHECK((int)s.centre.size() == 17 && (int)s.ring.size() == 17 * std::max(3, p.sides));
+            for (const Vector3& v : s.ring) CHECK(std::isfinite(v.x + v.y + v.z) && std::fabs(v.x) < 1.5f * b.head * 2);
+        }
+        CHECK(n >= 4 && sways);
+    }
+    // Sway is a function of the time alone, stays within the lock's length, and answers a
+    // turning head more than a still one.
+    rig::Look look;
+    look.hair = "hair.mane";
+    rig::Character still(look), turning(look);
+    rig::Pose to;
+    to[rig::Joint::Head].y = 70;
+    turning.motion.play(rig::clips::keys({ { 0.5, rig::Pose{} }, { 0.75, to } }), 0);
+    for (const rig::Prim& p : rig::prims(look, "hair")) {
+        if (p.kind != rig::Prim::Kind::Lock || p.sway < 1) continue;
+        const Vector3 a = rig::detail::lockSway(turning, 0.7, p), again = rig::detail::lockSway(turning, 0.7, p);
+        CHECK(near3(a, again));
+        CHECK(Vector3Length(a) <= Vector3Distance(p.at, p.p3) * 0.45f + 1e-4f);
+        CHECK(Vector3Distance(a, rig::detail::lockSway(still, 0.7, p)) > 0.005f);
+    }
+}
+
+static void gestures() {
+    const rig::Build b = rig::Build::toon();
+    auto words = [](std::initializer_list<const char*> list) {
+        std::vector<rig::TimedWord> out;
+        double t = 1;
+        for (const char* w : list) { out.push_back({ w, t, t + 0.4 }); t += 0.45; }
+        return out;
+    };
+    CHECK(rig::gesturesFor(words({ "I", "built", "this." }))[0].name == "chest");
+    CHECK(rig::gesturesFor(words({ "It", "has", "sixteen", "cores." }))[0].name == "raise");
+    CHECK(rig::gesturesFor(words({ "All", "of", "it." }))[0].name == "wide");
+    CHECK(rig::gesturesFor(words({ "Really?" }))[0].name == "shrug");
+    const auto line = words({ "The", "board", "runs", "quietly.", "Nobody", "noticed", "anything." });
+    const auto a = rig::gesturesFor(line, 2, 9), c = rig::gesturesFor(line, 2, 9);
+    CHECK(a.size() == 2 && a.size() == c.size());
+    for (size_t i = 0; i < a.size() && i < c.size(); i++) CHECK(a[i].name == c[i].name && a[i].at == c[i].at && a[i].side == c[i].side);
+    CHECK(near((float)a[0].at, 2 + 1 - 0.35f) && !a[0].beats.empty());
+    CHECK(throws([&] { rig::clips::gestures(b, { { 0, "moonwalk" } }); }));
+    // Every gesture leaves idle, holds, comes back, and the hands never jump between frames.
+    const rig::Clip idle = rig::clips::idle();
+    for (const std::string& name : rig::gestureNames())
+        for (const rig::Side side : { rig::Side::Left, rig::Side::Right }) {
+            const rig::Clip clip = rig::clips::gestures(b, { { 0.5, name, 1.0, side } });
+            auto wrist = [&](double s, rig::Joint j) { return rig::position(rig::solve(b, clip(s)), j); };
+            for (const rig::Joint j : { rig::Joint::WristL, rig::Joint::WristR }) {
+                CHECK(near3(wrist(0.2, j), rig::position(rig::solve(b, idle(0.2)), j)));
+                CHECK(near3(wrist(3.0, j), rig::position(rig::solve(b, idle(3.0)), j)));
+                for (int i = 1; i < 90; i++) CHECK(Vector3Distance(wrist(i / 30.0, j), wrist((i - 1) / 30.0, j)) < 0.16f);
+            }
+        }
 }
 
 static void motion() {
@@ -174,6 +242,41 @@ static void faces() {
     bool sawD = false, sawE = false;
     for (auto& [t, m] : cues) { sawD |= m == 'D'; sawE |= m == 'E'; }
     CHECK(sawD && sawE);
+
+    // Aligned words: each word's shapes stay inside the word, a pause closes the mouth, a
+    // short gap does not, and no two cues are closer than the minimum shape length.
+    {
+        const std::vector<rig::TimedWord> words = { { "Mama", 1.0, 1.4 }, { "oh,", 1.45, 1.8 }, { "ninety-nine", 2.5, 3.1 }, { "2012", 3.1, 3.4 } };
+        const auto c = rig::visemes(words, 10.0);
+        CHECK(!c.empty() && c.front().first == 11.0 && c.front().second == 'A');
+        CHECK(std::is_sorted(c.begin(), c.end(), [](auto& a, auto& b) { return a.first < b.first; }));
+        CHECK(c.back().first >= 13.4 && c.back().second == 'X');
+        bool restAfterOh = false, restBetweenMamaAndOh = false;
+        for (auto& [t, m] : c) {
+            if (m == 'X' && near((float)t, 11.8f, 0.07f)) restAfterOh = true;
+            if (m == 'X' && t > 11.4 && t < 11.45) restBetweenMamaAndOh = true;
+        }
+        CHECK(restAfterOh && !restBetweenMamaAndOh);
+        bool tight = true, voiced = false;
+        for (size_t k = 1; k < c.size(); k++) tight &= c[k].first - c[k - 1].first >= 0.06 - 1e-9;
+        for (auto& [t, m] : c) voiced |= t > 13.1 && t < 13.4 && m != 'X';   // "2012" is a number but still speaks
+        CHECK(tight && voiced);
+        rig::FaceTrack spoken;
+        spoken.say(words, 10.0);
+        CHECK(spoken.at(11.05).mouth == 'A' && spoken.at(12.2).mouth == 'X');
+    }
+    {
+        namespace fs = std::filesystem;
+        const fs::path p = fs::temp_directory_path() / "rm_words_test.json";
+        { std::ofstream(p) << R"({"a/one.wav": [["Hi", 0.0, 0.3], ["there", 0.35, 0.8]], "two.wav": [["no", 0.1, 0.4]]})"; }
+        const auto w = rig::loadWords(p.string(), "one.wav");
+        CHECK(w.size() == 2 && w[1].text == "there" && near((float)w[1].end, 0.8f));
+        CHECK(rig::loadWords(p.string(), "two.wav").size() == 1);
+        bool threw = false;
+        try { rig::loadWords(p.string(), "three.wav"); } catch (const std::exception&) { threw = true; }
+        CHECK(threw);
+        fs::remove(p);
+    }
 
     rig::FaceTrack ft;
     ft.expression(1, "happy", 0.5).look(2, { 1, 0 }, 0).say(3, 4, "hello");
@@ -1380,6 +1483,8 @@ static void skins() {
 
 static void logic() {
     skeleton();
+    locks();
+    gestures();
     motion();
     partsAndLocks();
     limbs();

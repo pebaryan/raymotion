@@ -5,7 +5,7 @@ that unfold to a net and fold back up, rigid origami with loops, and four ready-
 the whole page; the design notes are `docs/papercraft-plan.md`.
 
 **Contents.** [Which one do I use](#which-one-do-i-use) | [Concepts](#concepts) |
-[Folding sheets](#folding-sheets) | [Paper look](#paper-look) | [Pop-up cards](#pop-up-cards) |
+[Folding sheets](#folding-sheets) | [Paper look](#paper-look) | [Pop-up cards](#pop-up-cards) | [Pop-up books](#pop-up-books) |
 [Papercraft models](#papercraft-models) | [Loops: rigid origami](#loops-rigid-origami) |
 [Prefabs](#prefabs) | [Limits](#limits-in-one-place) | [Tests](#tests-and-examples)
 
@@ -278,6 +278,67 @@ built and as wanted, with the surface), `pageFrame(which)`, `surfacesOf(part)`, 
 pull tab. Tests: `tests/paper_tests.cpp` (glue edges within 0.1 mm over 1596 samples at 0..180; panels rigid to 1e-5 m;
 nothing through pages; pull tab against the closed form; refusals; a render at 90 and tab speckle).
 
+## Pop-up books
+
+`g3d::PopupBook` (`include/rmtn/popup_book.hpp`, `src/engine/popup_book.cpp`) is several spreads on one spine. It is built **on top of
+`PopupCard`**: one card per spread, the solver untouched. N spreads are N + 1 leaves: leaf 0 is the front cover, leaf N the back cover,
+and spread i lies between leaf i (its left page when open) and leaf i + 1 (its right page). Card i's fixed page is leaf i + 1 and its
+turning page is leaf i, so a leaf is the turning page of one card and the fixed page of the next.
+
+```cpp
+auto book = std::make_shared<g3d::PopupBook>();
+auto s0 = book->addSpread();                  // a PopupCard sized to the book: addVFold / addStep / addLayer / addPull as usual
+book->addSpread();
+book->frontCover = [](const Ctx& c, int) { /* dr:: drawing in the page frame */ };
+book->up = [](int t, g3d::PopupBook& b) { b.turn = 2.0f * smooth(t / 240.0f); };
+g3d::addPopupBook(*scene, book);
+```
+
+**The model.** Book space is the card space: the spine is the x axis (0..`width`), the right side is +z (towards the reader), the left side
+is -z, up is +y. A leaf's angle theta turns about the spine: 0 lies towards +z (on the right), 180 towards -z (on the left). The whole
+book is one number, `turn` (0..N): 0 is a closed book, cover up, every leaf on the right; turn = k has k leaves on the left and spread
+k - 1 open; a fractional value turns leaf floor(turn). For leaf j, s = clamp(turn - j, 0, 1), rightRest = (N - j) * fan,
+leftRest = 180 - j * fan, and theta_j = rightRest + s * (leftRest - rightRest): linear in s (easing is yours: set `turn` from `t`).
+Leaf N never turns; the back cover lies on the desk. `fan` (degrees, default 2, at most 10) is the small angle between neighbouring
+leaves of a pile; it makes room for the flattened pop-ups, as a real book is thicker at its free edge. Spread i is card i posed with
+`open = theta_i - theta_(i+1)` in a frame rotated about the spine by theta_(i+1), so its fixed page IS leaf i + 1 and its turning
+page IS leaf i. Everything turns about the one spine line and nothing is placed by hand. `closedAngle` of every card is set to `fan`
+(so a closed spread flattens within the gap between its leaves). `leafAngle(j)`, `spreadOpen(i)`, `spreadFrame(i)` and `pose()` are
+pure in `turn`.
+
+**Each leaf is drawn once.** Two cards share a leaf, and the two pages coincide in the plane through the spine. Card j - 1's fixed
+page is drawn for leaf j (j = 1..N) and card 0's turning page for leaf 0; the other card's turning page is hidden (`visible = false`).
+The two card pages have their bodies on opposite sides of that plane (each page's thickness is behind its own inside face), so a
+middle leaf is drawn with its **mid-plane through the spine** (shifted half a page thickness); the glued tabs of both spreads then sit
+half a page thickness inside the leaf, hidden by it, which is also what a thick page does to a glued tab. The covers keep their inside
+face on that plane and grow outwards (`coverThickness`, default 1.5 mm; `coverColor` on the outside). Tests prove that the hidden
+page lies in the drawn leaf's plane (to 1e-5 mm) and offset by exactly half a page thickness.
+
+**Which way pages read.** The reader sits on the +z side and looks down at the book. A page is painted in its **page frame**: x to the
+reader's right, y down the page as the reader sees it, in metres (0..`width` by 0..`depth`), and the page's **top is the edge farthest
+from the reader** (-z). So a right page has its top at the spine, a left page has its top at its free edge (the pages of a notepad
+bound at the top; a spread reads like an open laptop); the front cover is read from above with the spine at its top; the back cover is
+read by turning the book over about its vertical axis (spine still at the top, x mirrored). The hooks, drawn lazily into each leaf's
+texture and set before `addPopupBook`: `frontCover`, `backCover`, `leftPage[i]`, `rightPage[i]`, each `void(const Ctx&, int t)`
+(use `dr::`, or the script's `drawFront...`). The book maps them to the right face and turns the ones on a sheet's back through half a
+circle. `tests/paper_tests.cpp` paints an F on all eight faces and reads each from above (the back cover from below): all upright.
+
+**Limits.** A leaf is a slab, so within about `pageThickness / sin(fan)` of the spine (17 mm at the defaults) neighbouring leaves
+overlap, as the leaves of a real book meet at its spine. The open angle of a spread is at most 180 - (N - 1) * fan. Every spread must
+be a card that lies flat at `fan` degrees (the existing rule: a v-fold with `alphaA != alphaB` sticks out of a closed card and so out
+of a closed book). Two card limits matter more in a book, because a closed spread sits under another leaf. A **v-fold glued on a
+step** (`onPart`) lies flat when closed but reaches past the pages' free edge (the test measures 157.7 mm from the spine on 140 mm
+pages), so leave it out of books. A **pull tab's flap and link** stack 7.75 piece thicknesses high (1.9 mm at 0.25 mm); a leaf
+`fan` degrees above them leaves r * tan(fan) of room at r from the spine, so the flap's nearest point to the spine, plus half a page
+thickness, must stay under that (a flap reaching 45 mm from the spine needs about 3 degrees; at the default 2 its tips show through
+the covering leaf; the example uses 4). Spreads are added before
+`addPopupBook`; setters on the book come before the first `addSpread`. `examples/scripts/popup_book.as` opens a 3-spread book
+and turns both leaves. Tests (`tests/paper_tests.cpp`, `[book]` lines): leaf angles at half-turns against the formulas; glue edges
+within 0.1 mm of wanted over turn 0..N in 0.05 steps; every piece point of spread i between leaf i + 1 and leaf i, within half a page
+thickness of the planes (and the same check failing when a card is posed about the wrong leaf), and none past the free edge;
+duplicate leaves; a render at turn 1.5 and 2 (smooth page regions) and the
+eight-face reading test.
+
 
 ## Papercraft models
 
@@ -499,6 +560,79 @@ you pose it from its numbers each frame, as with the underlying type.
   than the neck's tip, the wings above the body's ridge, no hole in the body. The loop solver is shown by the Miura and
   waterbomb examples, not used here.
 
+## Paper world
+
+`include/rmtn/paper_world.hpp`. Scenery built of paper, for dioramas: a landscape of stacked cut card and stand-up cut-outs.
+
+    auto land = g3d::paperLandscape({});                        // C++
+    g3d::addPaperLandscape(*scene, land);                       // trees too, if options.trees > 0
+    float y = land->topAt(0.3f, -0.2f);                         // where a prop stands
+
+    world.addPaperLandscape(2.0f, 1.4f, 8, 0, 22);              // script: width, depth, layers, seed, trees
+    world.addPaperSun(0.2f, seconds);  world.addPaperCloud(0.4f, seed);  world.addPaperSea(2.6f, 0.06f, 5, seconds);
+
+* **Landscape.** The height function (0..1; default: soft hills placed from `seed`) is sliced at `layers` levels. Each slice is the
+  ground at least that high, cut as marching-squares contours, smoothed (Chaikin rounds) and simplified, with lakes as holes and
+  separate hills as separate sheets. Layer 0 is the whole rectangle. Each card is `thickness` thick (default 18 mm board; thin paper
+  shows no steps at this scale) with `gap` between, coloured along `palette` by height, with a darker cut edge. Cards are not
+  tessellated for light-through-layers (a scene of 11 cards would be two million vertices).
+* **Pines.** `trees` paper pines are scattered on the mid layers (not the base card or the bare summits), each two zig-zag cut-outs
+  crossed at right angles, so no side is edge-on.
+* **Sun, clouds, sea.** Cut-outs stood on edge. The sun's rays turn, the clouds are flat underneath, and the sea is `rows` wavy strips,
+  each nearer and lower than the last, sliding and bobbing with `seconds`. All are pure in their numbers.
+* **Diorama.** `addPaperDiorama(scene, options)` (script: `world.addPaperDiorama(width, depth, open, seed)`) is a paper stage that opens like a
+  pop-up: a floor whose two side walls fold up (valley folds, 90 degrees), and cut-out flats hinged on the floor at different depths: a sky wall,
+  a sun and two clouds each on a stem, far mountains, mid hills and near hills with pines in their silhouette. Closed (`open` 0) every flat lies
+  folded back towards the rear, stacked front-on-top; `open` runs the walls first (0 to 0.3), then the flats rise front to back (each over a quarter
+  of `open`), because a rear flat lies under the ones in front and cannot rise first. Each flat is one `Sheet`: a tab on the floor, a fold, and the
+  silhouette panel, whose angle is the only thing that changes, so a glued edge cannot drift. Pines are cut into the silhouette (never touching one
+  another or the ends); tested for 12 seeds at 6 stages of opening. Stage space: x centred, z from the rear wall (-depth/2) to the open front, y up.
+* *Limits.* `topAt` follows the height function, so beside a step's edge it can differ from the cut by one layer. Props come as
+  prefabs only (no custom outline from a script yet).
+* Tests: `paper_world` (CPU): contour areas within 3-5 %, a ring's lake, closed borders, each layer on the one below, `topAt`,
+  a vertex budget. Examples: `examples/scripts/paper_landscape.as`, `paper_diorama.as`.
+
+### Paper look for any scene
+
+`g3d::applyScenePaperLook(scene, look)` (`paper.hpp`); script `int world.paperLook(bands, fibre, lines)` (call it after building
+the scene, every frame); JSON scene spec `"paperLook": {}` (keys `bands softness fibre matte lines lineWidth wobble` for the
+materials, `cut flatten levels shadow reach grain lift layerStep` for the picture). It works in two layers.
+
+**Materials.** Every ordinary lit opaque mesh gets rough, unmetallic, flat lighting steps (Toon), the paper tooth and hand-cut ink
+outlines. Left alone: unlit and see-through materials, model files, grass fields and instanced trees (their own shaders), Sheets
+(already paper) and materials with their own shading. A scene with grass or instanced trees gets no outlines (they would cover every
+blade); the planet's surface never gets them (its tiles are added during the render and each would be traced).
+
+**The cut-paper filter** (`Scene::cutPaper`, on by default with the look) re-cuts the finished 3D picture, so it reaches what the
+materials cannot: grass, leaves, the planet, clouds and sky.
+* Each patch is flattened to one colour (Kuwahara, `flatten` px), the darks are lifted (`lift`), lightness is stepped (`levels`),
+  nearer layers throw a small shadow and show a lit edge (`shadow`, `reach`), and a still grain is laid over (`grain`).
+* On the planet's ground the terrain is also cut into contour sheets, `layerStep` (80) metres thick close up and thicker further
+  off (octaves cross-faded, so nothing pops as the camera moves).
+* It reads only the frame's own colour and depth. 2D drawn after the scene is not touched.
+* *Limits.* The grain is fixed to the screen, so it does not travel with the surfaces. The flattening can shimmer on fine moving
+  detail (grass, leaves): check the video, not just a still. It softens small text or thin lines that are part of the 3D picture.
+
+### Paper city and people
+
+`addPaperBuilding`, `addPaperPerson` and `addPaperCity` (same header). Script: `world.addPaperCity(width, depth, seed, seconds, people)`,
+`world.addPaperBuilding(width, depth, height, roof, seed)`, `world.addPaperPerson(height, seed, seconds, stride, wave)`.
+
+* **Building.** One sheet: a strip of four walls, with a roof panel hinged on the top of the front wall (flat, or a gable
+  whose triangular ends are cut into the side walls). All folds are fixed mountain folds, so the print is the outside. Windows are a
+  drawn print (lit or dark panes), the arched door and the round attic windows are cut holes, and the sheet's back colour is the glow
+  inside. Windows are printed, not cut, because the sheet triangulator fails on many holes in one outline (a tall wall with six windows).
+  Origin: the footprint centre on the ground; the front wall faces -z.
+* **Person.** A paper doll in profile (faces +x): head with eyes and hair (short, long or bun), torso, skirt or trousers, two arms and two
+  legs with shoes, each a cut-out hinged on a pivot group at the shoulder or hip. `seconds` times the stride (1.3 steps a second), `stride`
+  0..1 blends from standing to walking, `wave` raises the near arm. The body drops as the legs spread so the feet stay on the ground.
+  It is a flat doll: seen end-on from the front it is a thin edge, as a cut-out would be. Turn the group 180 about y to face -x.
+* **City.** A board (grey streets with dashed middles, tan kerbs, lawns), a 2 x 2 lot grid in every block, buildings taller towards
+  the middle (tall ones get flat roofs), pines in empty lots, and people pacing the pavements: each walks to the end of a street, turns
+  smoothly and walks back; place and yaw are pure functions of `seconds`. Needs blocks of at least 16 cm.
+* Test `paper_world`: 32 buildings (flat and gable, varied sizes), 18 dolls at three times, 4 cities, plus refusals.
+  Examples: `examples/scripts/paper_city.as`.
+
 ## Limits in one place
 
 * A loop pattern needs `drive` and a crease assignment; keep drivers below about 170 degrees; at most 64 driving folds and
@@ -508,6 +642,7 @@ you pose it from its numbers each frame, as with the underlying type.
 * A trapped fold: a crease crossing nothing, a self-crossing outline, panels cut apart.
 * `curl` only on a leaf panel or a lone panel. The contact shadow only works on a horizontal surface.
 * Pop-up cards: see "Mechanisms" for what each can reach; a v-fold glued on anything but a step is refused; the nest is one level.
+* Pop-up books: see "Pop-up books"; neighbouring leaves overlap near the spine, a spread opens at most 180 - (N - 1) * fan, spreads must lie flat at `fan`.
 * Paper models: at most 4000 triangles; non-manifold edges refused; glued corners close to within 2 thicknesses.
 * Thick paper never closes exactly; loops close exactly only because they use thin hinges.
 * The crane prefab is a posed model, not a folding sequence.

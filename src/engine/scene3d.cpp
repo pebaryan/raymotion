@@ -4,6 +4,7 @@
 #include "rmtn/media.hpp"
 #include "rmtn/splat.hpp"
 #include "rmtn/draw.hpp"
+#include "rmtn/fonts.hpp"
 #include <raymath.h>
 #include <rlgl.h>
 #include <algorithm>
@@ -12,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <stdexcept>
 
@@ -26,6 +28,8 @@ extern "C" void UpdateModelAnimationBones(Model model, ModelAnimation anim, floa
 #include "wake_glsl.hpp"
 #include "ocean.hpp"
 #include "air_glsl.hpp"
+#include "atmosphere_glsl.hpp"
+#include "rmtn/planet.hpp"
 
 namespace rmtn {
 namespace g3d {
@@ -211,8 +215,12 @@ bool fieldVertex(vec3 corner, out vec3 pos, out vec3 nrm, out vec4 col) {
 
 // ---- water: the wave sum is shared by the surface's vertices and every fragment's caustics
 const char* WATER_COMMON = R"(
+#ifdef LOG_DEPTH
+uniform float logC;                       // 1 / log2(1 + far): see CUTOUT_FS (declared here first, refrWorld reads it)
+#define LOGC_DECLARED
+#endif
 uniform int waterOn; uniform int waterMode;
-uniform float waterLevel; uniform float waterEye; uniform float waterTime; uniform vec2 waterCentre;
+uniform float waterLevel; uniform float waterEye; uniform float waterTime; uniform vec2 waterCentre; uniform vec2 bodyShift;
 uniform int waveCount; uniform vec4 waveA[8]; uniform vec4 waveB[8];
 // Height of the sea at p and its slope. A wave is (direction.xy, wavenumber, amplitude) and
 // (angular speed, phase, sharpness); sharpness 1 is a sine, more narrows the crests. `foot`
@@ -332,9 +340,10 @@ vec3 foldUp(vec3 r) { return normalize(vec3(r.x, sqrt(r.y * r.y + 0.0036), r.z))
 // The reflection image at uv as linear premultiplied rgb and its coverage (1 where something was drawn),
 // fading out towards the image's edge, where the sky takes over.
 vec4 planarAt(vec2 uv, float lod) {
-    vec4 t = textureLod(reflTex, uv, lod);
+    vec2 uc = clamp(uv, vec2(0.002), vec2(0.998));                     // past the picture's edge the nearest pixel stands in for what is off screen
+    vec4 t = textureLod(reflTex, uc, lod);
     vec3 lin = pow(t.rgb / max(t.a, 1e-3), vec3(2.2)) * t.a;
-    float edge = smoothstep(0.0, 0.05, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    float edge = mix(1.0, smoothstep(0.0, 0.05, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y))), 0.3);   // only a little of it fades to the sky: a full fade drew a white band at the frame's sides
     return vec4(lin, t.a) * edge;
 }
 float refrDepthAt(vec2 uv) {
@@ -342,8 +351,16 @@ float refrDepthAt(vec2 uv) {
     return texelFetch(refrDepth, clamp(ivec2((refrMap.xy + uv * refrMap.zw) * vec2(sz)), ivec2(0), sz - 1), 0).r;
 }
 vec3 refrWorld(vec2 uv, float d) {
+#ifdef LOG_DEPTH
+    // The depth picture is logarithmic (w = exp2(d / logC) - 1, w the view distance along the axis): the point is on the
+    // ray from the eye through the far-plane point of this pixel, at w / far of the way along it.
+    float wv = exp2(d / logC) - 1.0, wf = exp2(1.0 / logC) - 1.0;
+    vec4 cf = refrInvVP * vec4(uv * 2.0 - 1.0, 1.0, 1.0);
+    return viewPos + (cf.xyz / cf.w - viewPos) * (wv / wf);
+#else
     vec4 c = refrInvVP * vec4(uv * 2.0 - 1.0, d * 2.0 - 1.0, 1.0);
     return c.xyz / c.w;
+#endif
 }
 // What lies under the surface at this pixel, seen along the refracted ray: linear rgb after the water has
 // absorbed it over the real path, and 1 in .a (0 when the ray meets nothing drawn, so it is deep water).
@@ -596,32 +613,33 @@ const char* WATER_SURFACE_FS = R"(
 // The surface itself, as a straight colour and an alpha to blend over what is behind it.
 vec4 waterSurface() {
     vec2 g;
+    vec2 wxz = fragPos.xz - bodyShift;                    // a body drawn from shape coordinates keeps its waves on its own ground
     // Derivatives first (uniform flow). Waves a few pixels long or less fade out of the normal; the slope
     // variance they took away (waveLost) widens the glint below, so a far chop is a rough sheen, not a pattern.
-    float foot = waterFilter > 0.5 ? max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz))) : 0.0;
+    float foot = waterFilter > 0.5 ? max(length(dFdx(wxz)), length(dFdy(wxz))) : 0.0;
     bool ocean = oceanOn == 1 && waterMode == 1;
     float h, lost, oceanFoam = 0.0;
     if (ocean) {                                   // the spectrum: textures at the mip level of the footprint in the lookup plane
         float footP = waterFilter > 0.5 ? max(length(dFdx(oceanP)), length(dFdy(oceanP))) : 0.0;
         oceanFragment(oceanP, footP, h, g, oceanFoam, lost);
         lost += oceanTail;                         // the spectrum above the finest grid: roughness the grids cannot hold
-        g -= 2.0 * oceanCurve * fragPos.xz;        // the planet's curvature tilts the surface: h = -d^2 / 2R
+        g -= 2.0 * oceanCurve * wxz;        // the planet's curvature tilts the surface: h = -d^2 / 2R
     } else {
-        h = waveHeightLod(fragPos.xz, foot, g);
+        h = waveHeightLod(wxz, foot, g);
         lost = waveLost;
     }
     float dist = length(viewPos - fragPos);
-    if (rippleRate > 0.0) g += rippleSlope(fragPos.xz, max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz))));    // rain rings
+    if (rippleRate > 0.0) g += rippleSlope(wxz, max(length(dFdx(wxz)), length(dFdy(wxz))));    // rain rings
     float wakeFoam = 0.0, wakeMag = 0.0;
     if (wakeCount > 0 || rippleCount > 0) {                    // boats' wakes and dropped stones (Scene::wakes, Scene::ripples)
-        float fp = max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz)));
+        float fp = max(length(dFdx(wxz)), length(dFdy(wxz)));
         vec2 g0 = g;
-        if (wakeCount > 0) wakeField(fragPos.xz, fp, g, wakeFoam);
-        if (rippleCount > 0) g += rippleField(fragPos.xz, fp);
+        if (wakeCount > 0) wakeField(wxz, fp, g, wakeFoam);
+        if (rippleCount > 0) g += rippleField(wxz, fp);
         wakeMag = length(g - g0);
     }
     bool isBody = waterMode == 2;
-    if (isBody && bodyFlow.w > 0.5) g += riverSlope(max(length(dFdx(fragPos.xz)), length(dFdy(fragPos.xz))), lost);
+    if (isBody && bodyFlow.w > 0.5) g += riverSlope(max(length(dFdx(wxz)), length(dFdy(wxz))), lost);
     // A body reads the opaque scene behind its surface: how deep the water is above what lies under it (the
     // surface's height over where the view ray meets the scene), and that scene's colour there.
     float bedDepth = 1.0e3, edgeFade = 1.0;
@@ -734,9 +752,9 @@ vec4 waterSurface() {
         // Whitecaps from the cascade's map (the share of foam, already band-limited by its mip level), broken up into lace
         // by noise that fades to its mean as it gets finer than a pixel; then spray streaks along the wind.
         float nf1 = 1.0 - smoothstep(0.1, 0.4, foot), nf2 = 1.0 - smoothstep(0.03, 0.12, foot);
-        float n = 0.5 + nf1 * (vnoise(fragPos.xz * 1.3 + waterTime * 0.07) - 0.5) * 0.9 + nf2 * (vnoise(fragPos.xz * 5.3 - waterTime * 0.11) - 0.5) * 0.7;
+        float n = 0.5 + nf1 * (vnoise(wxz * 1.3 + waterTime * 0.07) - 0.5) * 0.9 + nf2 * (vnoise(wxz * 5.3 - waterTime * 0.11) - 0.5) * 0.7;
         float nf3 = 1.0 - smoothstep(0.012, 0.05, foot);
-        n += nf3 * (vnoise(fragPos.xz * 15.0 + waterTime * 0.2) - 0.5) * 0.6;
+        n += nf3 * (vnoise(wxz * 15.0 + waterTime * 0.2) - 0.5) * 0.6;
         // a sharp edge broken into lace: the map's share, pushed through a step whose position the noise moves
         // The map repeats every patch, and a patch holds only a few whitecaps, so a lattice of the same dash would show from
         // above: a slow mask (scales that are not whole patches) takes about half of them out, the rest are made up in the map.
@@ -750,7 +768,7 @@ vec4 waterSurface() {
         foamA = waterFoam * mix(0.9, 0.55, soft) * smoothstep(0.2 - 0.15 * soft - fw, 0.5 + 0.6 * soft + fw, fx);
         if (oceanSpray > 0.0 || oceanStorm > 0.0) {
             vec2 wd = oceanWind, cw = vec2(-wd.y, wd.x);
-            float along = dot(fragPos.xz, wd) - waterTime * 3.0, across = dot(fragPos.xz, cw);
+            float along = dot(wxz, wd) - waterTime * 3.0, across = dot(wxz, cw);
             across += (vnoise(vec2(along * 0.03, across * 0.02)) - 0.5) * 9.0 + (vnoise(vec2(along * 0.11 + 9.0, across * 0.05)) - 0.5) * 3.0;     // the streaks wander sideways, slowly: not ruled lines
             float sfade = 1.0 - smoothstep(0.35, 1.4, foot);
             float st = vnoise(vec2(across * 2.2, along * 0.05)) * 0.65 + vnoise(vec2(across * 5.5, along * 0.14)) * 0.35;
@@ -768,7 +786,7 @@ vec4 waterSurface() {
             }
         }
     } else {
-        float fn = vnoise(fragPos.xz * 2.2 + waterTime * 0.15) * 0.6 + vnoise(fragPos.xz * 7.0) * 0.4;
+        float fn = vnoise(wxz * 2.2 + waterTime * 0.15) * 0.6 + vnoise(wxz * 7.0) * 0.4;
         foamA = waterFoam * smoothstep(0.55, 0.85, crest + (fn - 0.5) * 0.5);
     }
     foamA = max(foamA, wakeFoam);
@@ -812,7 +830,7 @@ vec4 waterSurface() {
     }
     if (isBody) {                                         // the shore: foam in the shallows, a soft edge into the bank
         float e = bodyShore.w;                             // wave energy: 0 calm, 1 rough (the foam grows with it)
-        float shore = bodyShore.z > 0.0 ? bodyShore.z * shoreFoam(bedDepth, bodyShore.y, e, fragPos.xz, foot, waterTime) : 0.0;
+        float shore = bodyShore.z > 0.0 ? bodyShore.z * shoreFoam(bedDepth, bodyShore.y, e, wxz, foot, waterTime) : 0.0;
         float ramp = smoothstep(0.0, 0.08 * bodyShore.y + 0.5 * foot, bedDepth);
         float fa = max(foamA * 0.8, shore * (0.3 + 0.55 * e)) * ramp;       // foam is never opaque on a calm shore
         vec3 foamCol = vec3(clamp(dot(foamLight, vec3(0.3333)), 0.6, 1.0)) * vec3(1.0, 0.995, 0.98);      // white, lit
@@ -941,7 +959,7 @@ void main() {
         return;
     }
     if (waterMode == 2) {                     // a body's surface: flat at its level plus the river's fall, in world coordinates
-        vec4 world = vec4(vertexPosition.x, waterLevel + vertexPosition.y, vertexPosition.z, 1.0);
+        vec4 world = vec4(vertexPosition.x + bodyShift.x, waterLevel + vertexPosition.y, vertexPosition.z + bodyShift.y, 1.0);
         fragPos = world.xyz;
         fragNormal = vertexNormal;            // a river's (speed, heading, width)
         fragColor = vec4(1.0);
@@ -1006,7 +1024,24 @@ void main() {
 // mip level, so a card that is mostly holes keeps its coverage far away (after Ben Golus,
 // "Anti-aliased Alpha Test", 2017).
 const char* CUTOUT_FS = R"(
+// Logarithmic depth (Scene::logDepth, planet.hpp): the lit and g-buffer programs are compiled with LOG_DEPTH
+// and write depth = log2(1 + w) / log2(1 + far) per fragment, with w = the view distance along the axis
+// (1 / gl_FragCoord.w, perspective-correct). `logC` = 1 / log2(1 + far). Other programs leave it empty.
+#ifdef LOG_DEPTH
+#ifndef LOGC_DECLARED
+uniform float logC;
+#endif
+#define WRITE_LOG_DEPTH() gl_FragDepth = clamp(log2(1.0 + 1.0 / gl_FragCoord.w) * logC, 0.0, 1.0)
+#else
+#define WRITE_LOG_DEPTH()
+#endif
 uniform float alphaCutoff;
+uniform vec2 distFade;   // x start, y end: view distance in metres over which bodies thin out by their vertex alpha as a hash (y <= 0: off)
+bool distGone(float h) {
+    if (distFade.y <= 0.0) return false;
+    float k = clamp((1.0 / gl_FragCoord.w - distFade.x) / max(distFade.y - distFade.x, 1e-3), 0.0, 1.0);
+    return h < k;
+}
 // The uv's screen derivatives, taken first thing in main: after a discard (a cut-out's
 // edge, a screen-door fade) derivatives and implicit-lod texture reads are undefined, and
 // drivers differ there (Mesa's llvmpipe shaded impostor pictures darker than NVIDIA did).
@@ -1043,7 +1078,8 @@ out vec4 finalColor;
 void main() {
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);
     if (fadedAway(fragFade)) discard;
-    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragAlpha, fragTexCoord)) discard;
+    if (distGone(fragAlpha)) discard;
+    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * (distFade.y > 0.0 ? 1.0 : fragAlpha), fragTexCoord)) discard;
     finalColor = vec4(1.0);
 }
 )";
@@ -1084,6 +1120,15 @@ uniform sampler2D texture2; uniform int hasNormalMap; uniform float normalScale;
 out vec4 finalColor;
 //@WATER_COMMON@
 //@CUTOUT_FS@
+// The planet's own surface (Material::earth, Scene::atmosphere): the lit shader takes the colour, the sea, the night
+// lights and the cloud shadow per pixel from the planet's maps, by the point's longitude and latitude.
+uniform int earthOn; uniform sampler2D earthMap; uniform sampler2D earthLights; uniform sampler2D cloudTex;
+uniform vec3 earthCentre; uniform vec3 axE; uniform vec3 axU; uniform vec3 axS; uniform vec3 earthSun;
+uniform int earthSunLight; uniform vec3 earthTau; uniform float earthRadius; uniform float earthShin; uniform float earthNight;
+uniform float earthPaperStep;          // Scene::cutPaper: metres between contour layers, 0 = off
+uniform float cloudK; uniform float cloudCover; uniform float cloudH; uniform float earthTexel; uniform float earthGlint; uniform float earthAmb; uniform int earthCompare;
+uniform sampler2D earthColour; uniform float earthColourOn;          // the global colour picture (tools/fetch_geo.py earth), when it is there
+//@EARTH_SHARED@
 
 // A tangent-space normal map without stored tangents: the frame is rebuilt from the screen
 // derivatives of position and uv (Schüler, "Normal Mapping Without Precomputed Tangents", 2013).
@@ -1311,7 +1356,197 @@ vec3 hatch(vec3 albedo, vec3 n) {
 }
 
 )" R"(
+// The planet's surface at fragPos: sets the exact sphere normal, the sea mask, the night lights and the clouds' shadow.
+vec3 earthUp = vec3(0.0, 1.0, 0.0); float earthSea = 0.0; float earthShade = 1.0; vec3 earthEmit = vec3(0.0); float earthMu = 1.0;
+float earthColourW = 0.0;                                          // how much of the global colour picture is in the surface colour here (0..1)
+// The planet's tiles (planet::tiles, Material::earthTile): fine detail, biome by height and slope, snow, a sharper
+// coast, the user's picture where there is one. The large noise octaves come from the point's direction (no seams, no
+// repeat), the small ones from the tile's own metre coordinates (periodic over 65 km, exact to millimetres).
+uniform int earthTile;
+vec3 earthN = vec3(0.0, 1.0, 0.0);
+uint tileHash(uvec3 c) { uint h = c.x * 374761393u + c.y * 668265263u + c.z * 2147483647u + 144665u; h = (h ^ (h >> 13u)) * 1274126177u; return h ^ (h >> 16u); }
+float tileRand(uvec3 c) { return float(tileHash(c) & 16777215u) * (1.0 / 16777215.0); }
+float tileNoise2(vec2 p, float cell, uint salt) {
+    vec2 q = p / cell, fl = floor(q), f = q - fl;
+    float period = 65536.0 / cell;
+    uint msk = uint(period) - 1u;
+    uvec2 a = uvec2(mod(fl, vec2(period))) & uvec2(msk), b = (a + 1u) & uvec2(msk);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float x0 = mix(tileRand(uvec3(a.x, a.y, salt)), tileRand(uvec3(b.x, a.y, salt)), f.x);
+    float x1 = mix(tileRand(uvec3(a.x, b.y, salt)), tileRand(uvec3(b.x, b.y, salt)), f.x);
+    return mix(x0, x1, f.y);
+}
+float tileNoise3(vec3 p, uint salt) {
+    vec3 fl = floor(p), f = p - fl;
+    uvec3 a = uvec3(ivec3(fl) + 4194304);
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    float z0 = mix(mix(tileRand(a + uvec3(0u, 0u, salt)), tileRand(a + uvec3(1u, 0u, salt)), f.x), mix(tileRand(a + uvec3(0u, 1u, salt)), tileRand(a + uvec3(1u, 1u, salt)), f.x), f.y);
+    uvec3 a1 = a + uvec3(0u, 0u, 1u);
+    float z1 = mix(mix(tileRand(a1 + uvec3(0u, 0u, salt)), tileRand(a1 + uvec3(1u, 0u, salt)), f.x), mix(tileRand(a1 + uvec3(0u, 1u, salt)), tileRand(a1 + uvec3(1u, 1u, salt)), f.x), f.y);
+    return mix(z0, z1, f.z);
+}
+// The same noise seen through a turn of its axes (a different one for each salt) and a warp by a second, finer lattice: value
+// noise on one lattice shows its square cells in the broad octaves seen from far, and these hide them.
+float warpedNoise3(vec3 p, uint salt) {
+    float a = 1.2 + float(salt) * 0.7, c = cos(a), s = sin(a);
+    p = vec3(c * p.x - s * p.z, p.y, s * p.x + c * p.z);
+    float b = 0.9 + float(salt) * 1.3, c2 = cos(b), s2 = sin(b);
+    p = vec3(p.x, c2 * p.y - s2 * p.z, s2 * p.y + c2 * p.z);
+    vec3 w = vec3(tileNoise3(p * 0.37 + 17.0, salt + 40u), tileNoise3(p * 0.37 + 53.0, salt + 41u), tileNoise3(p * 0.37 + 91.0, salt + 42u)) - 0.5;
+    return tileNoise3(p + w * 1.6, salt);
+}
+float tileVis(float cell, float foot) { return smoothstep(1.0, 3.0, cell / max(foot, 1e-4)); }   // an octave finer than a few pixels is dropped
+vec3 bumpNormal(vec3 n, vec3 p, float height) {                    // Mikkelsen's bump from the screen derivatives of a height (metres)
+    vec3 dpx = dFdx(p), dpy = dFdy(p);
+    float dhx = dFdx(height), dhy = dFdy(height);
+    vec3 r1 = cross(dpy, n), r2 = cross(n, dpx);
+    float det = dot(dpx, r1);
+    vec3 grad = sign(det) * (dhx * r1 + dhy * r2);
+    return normalize(abs(det) * n - grad);
+}
+)" R"(
+// `m`: the global map at the point (rgb, sea share in a); `e`: the point's ECEF direction (z north); `up`: the sphere's normal.
+void tileSurface(inout vec4 base, vec4 m, vec3 e, float foot) {
+    float lowAlt = 1.0 - smoothstep(40000.0, 400000.0, length(viewPos - earthCentre) - earthRadius);   // a camera under 40 km looks at ground, not at a globe
+    float footC = foot / mix(1.0, 6.0, lowAlt);                    // so the colour thresholds below move out: far ground keeps its colour and relief
+    float far01 = smoothstep(5000.0, 20000.0, footC);            // 1: the global map as it is (orbit)
+    float detailGain = 1.0 - smoothstep(1500.0, 6000.0, foot);
+    float biomeGain = 1.0 - smoothstep(6000.0, 30000.0, footC);
+    float hgt = length(fragPos - earthCentre) - earthRadius;
+    vec3 meshN = normalize(fragNormal);
+    float slope = 1.0 - clamp(dot(meshN, earthUp), 0.0, 1.0);        // 0 flat, 1 vertical
+    vec2 tp = fragTexCoord;
+    // The coast: the global map's sea share is a blur ten kilometres wide; close up, take its half level with some wobble.
+    float wob = (tileNoise3(earthUp * (earthRadius / 3000.0), 5u) - 0.5) * 0.30 + (tileNoise3(earthUp * (earthRadius / 400.0), 6u) - 0.5) * 0.16;
+    float w = clamp(foot / 4900.0, 0.02, 0.5);
+    float coastSea = m.a;                                          // the sea share the coast follows: the global map, or (mode 3) the tile's own picture of Natural Earth
+    if (earthTile == 3) {
+        vec2 cuv = (vec2(0.5) + fragColor.rg * (255.0 / 224.0) * 255.0) / 256.0;
+        coastSea = 1.0 - textureGrad(texture0, cuv, dFdx(cuv), dFdy(cuv)).a;
+    }
+    float sea = mix(smoothstep(0.5 - w, 0.5 + w, coastSea + wob * (1.0 - smoothstep(1500.0, 9000.0, foot))), coastSea, far01);
+    vec3 seaEst = vec3(0.055, 0.18, 0.345), landEst = vec3(0.36, 0.44, 0.23);
+    float a = min(m.a, 0.75), b = min(1.0 - m.a, 0.75);
+    vec3 landC = mix(clamp((m.rgb - seaEst * a) / (1.0 - a), 0.0, 1.0), m.rgb, far01);
+    vec3 seaC = mix(clamp((m.rgb - landEst * b) / (1.0 - b), 0.0, 1.0), m.rgb, far01);
+    if (earthTile == 3) {                                          // land the global map has as sea (a small island), or the reverse: the colour of the kind
+        landC = mix(landEst, landC, smoothstep(0.1, 0.45, 1.0 - m.a));
+        seaC = mix(seaEst, seaC, smoothstep(0.1, 0.45, m.a));
+    }
+)" R"(
+    // Noise: bigger octaves by direction, the small ones by tile coordinate.
+    float n1 = warpedNoise3(earthUp * (earthRadius / 60000.0), 11u), n2 = warpedNoise3(earthUp * (earthRadius / 8000.0), 12u);
+    float n3 = warpedNoise3(earthUp * (earthRadius / 1000.0), 13u), n4 = tileNoise3(earthUp * (earthRadius / 250.0), 14u);
+    float n5 = tileNoise2(tp, 32.0, 21u), n6 = tileNoise2(tp, 4.0, 22u), n7 = tileNoise2(tp, 0.5, 23u), n8 = tileNoise2(tp, 0.125, 24u);
+    float f1 = tileVis(60000.0, foot), f2 = tileVis(8000.0, foot), f3 = tileVis(1000.0, foot), f4 = tileVis(250.0, foot);
+    float f5 = tileVis(32.0, foot), f6 = tileVis(4.0, foot), f7 = tileVis(0.5, foot), f8 = tileVis(0.125, foot);
+    float calm = (1.0 - 0.5 * smoothstep(200.0, 2500.0, foot)) * (1.0 - 0.5 * earthColourW);   // region scale: the contrast of the broad octaves comes down (and the picture brings its own)
+    float variation = ((n1 - 0.5) * 0.22 * f1 + (n2 - 0.5) * 0.24 * f2 + (n3 - 0.5) * 0.22 * f3) * calm + (n4 - 0.5) * 0.18 * f4
+                    + (n5 - 0.5) * 0.10 * f5 + (n6 - 0.5) * 0.08 * f6 + (n7 - 0.5) * 0.07 * f7 + (n8 - 0.5) * 0.06 * f8;
+    float dry = smoothstep(0.35, 0.75, n2 * 0.6 + n4 * 0.4);
+    vec3 land = landC * (1.0 + variation * detailGain);
+    land = mix(land, land * vec3(1.14, 1.04, 0.80), dry * 0.55 * detailGain * (1.0 - smoothstep(0.30, 0.5, abs(e.z))));
+    // Altitude and slope: bare rock above the tree line and on steep ground, snow above the snow line.
+    float snowLine = 5300.0 - 4300.0 * pow(abs(e.z), 2.0) + (n2 - 0.5) * 300.0;   // by height, with only broad variation
+    float treeLine = snowLine - 900.0;
+    float rockH = 1.0 - smoothstep(12000.0, 50000.0, length(viewPos - fragPos));          // the rock-by-height band needs mesh finer than its width, or it shows the facets
+    float tundra = smoothstep(treeLine - 500.0, treeLine + 800.0, hgt + (n3 - 0.5) * 150.0);      // above the trees: olive-brown scrub, a soft band
+    land = mix(land, vec3(0.44, 0.41, 0.30) * (0.90 + 0.20 * n5), 0.55 * tundra * rockH * biomeGain);
+    float rockS = mix(1.0, 0.3, smoothstep(12000.0, 50000.0, length(viewPos - fragPos)));     // facets of a coarse mesh are not cliffs: the slope rock fades with distance
+    float rock = max(rockS * smoothstep(0.24, 0.46, slope), 0.35 * rockH * smoothstep(snowLine - 700.0, snowLine + 100.0, hgt));
+    vec3 rockC = mix(vec3(0.47, 0.42, 0.37), vec3(0.34, 0.31, 0.29), n6 * 0.6 + n3 * 0.4) * (0.88 + 0.24 * n5) * (0.96 + 0.08 * n7);
+    land = mix(land, rockC, clamp(rock, 0.0, 1.0) * biomeGain);
+    float band = 110.0 + foot * 4.0;                                 // the snow edge: crisp close up, a soft gradient from far
+    float snow = smoothstep(snowLine - 0.2 * band, snowLine + band, hgt + (n4 - 0.5) * 90.0 * f4) * (1.0 - smoothstep(0.28, 0.42, slope));   // by height; slides off steep faces
+    land = mix(land, vec3(0.93, 0.95, 1.0) * (0.97 + 0.05 * n6), clamp(snow, 0.0, 1.0) * biomeGain);
+    vec3 rgb = mix(seaC, land, 1.0 - sea);
+    float cover = 0.0;
+    if (earthTile == 2) {                                            // the user's picture: its texel at the grid's own fraction (texel centres at k / 255)
+        vec2 ruv = fragColor.rg * (255.0 / 224.0);
+        vec2 uv = (vec2(0.5) + ruv * 255.0) / 256.0;
+        vec4 pic = textureGrad(texture0, uv, dFdx(uv), dFdy(uv));
+        cover = pic.a;
+        rgb = mix(rgb, pic.rgb, cover);
+        detailGain *= 1.0 - 0.7 * cover;
+    }
+    base.rgb = rgb;
+    base.a = 1.0;                                                    // the picture's alpha is its coverage, not the ground's opacity
+    earthSea = sea;
+    // The normal: the mesh's, with the fine octaves as a bump (finer ones fade with the pixel size), the sphere's on the sea.
+    float bump = (n5 - 0.5) * 0.5 * f5 + (n6 - 0.5) * 0.12 * f6 + (n7 - 0.5) * 0.025 * f7 + (n8 - 0.5) * 0.006 * f8;
+    vec3 bumped = bumpNormal(meshN, fragPos, bump * detailGain);
+    earthN = normalize(mix(bumped, earthUp, sea));
+}
+
+vec3 airmassT(float mu) {                                          // the sun's light through the air to the ground, by Kasten-Young's air mass
+    float m = mu <= 0.0 ? 40.0 : 1.0 / (mu + 0.50572 * pow(max(96.07995 - degrees(acos(clamp(mu, 0.0, 1.0))), 0.01), -1.6364));
+    return exp(-earthTau * min(m, 40.0));
+}
+// One octave of contour sheets `step_` metres thick at height h: x = the shadow under the next sheet up, y = the lit edge of this one.
+vec2 paperContour(float h, float step_, float foot_) {
+    float k = h / step_, f = fract(k);
+    float px = max(foot_, 1e-3) / step_;                              // a pixel, in sheets (on level ground much less than this)
+    float aa = clamp(fwidth(k), 0.015, 0.4);
+    float under = smoothstep(0.7 - aa, 1.0, f);
+    float edge = (1.0 - smoothstep(0.05, 0.14 + aa, f)) * step(0.5, floor(k));
+    return vec2(under, edge) * (1.0 - smoothstep(0.3, 0.6, aa));
+}
+void earthSurface(inout vec4 base) {
+    earthUp = normalize(fragPos - earthCentre);
+    vec3 e = axE * earthUp.x + axU * earthUp.y + axS * earthUp.z;
+    float u = atan(e.y, e.x) * 0.15915494 + 0.5, v = 0.5 - asin(clamp(e.z, -1.0, 1.0)) * 0.31830989;
+    float foot = max(length(posDx), length(posDy));                  // metres one pixel covers
+    float lod = max(log2(max(foot / earthTexel, 1e-3)), 0.0);
+    vec4 m = textureLod(earthMap, vec2(u, v), lod);
+    if (earthColourOn > 0.5) {
+        // The picture's colour on the land; it fades out below about 150 m a pixel, where the procedural detail and the data take over.
+        vec3 ne = textureLod(earthColour, vec2(u, v), max(lod - 1.0, 0.0)).rgb;
+        float neWater = smoothstep(1.05, 1.3, ne.b / max(ne.r, 0.02));
+        float w = smoothstep(8.0, 160.0, foot) * (1.0 - smoothstep(0.35, 0.7, m.a)) * (1.0 - neWater);
+        vec3 natural = pow(clamp(ne, 0.0, 1.0), vec3(3.2)) * vec3(0.66, 0.70, 0.52);   // the picture's pastels as a land albedo: pale plains to olive, taiga and rain forest darker, desert to tan
+        m.rgb = mix(m.rgb, natural, 0.85 * w);
+        earthColourW = w;
+    }
+    base.rgb = m.rgb;
+    earthSea = m.a;
+    earthN = earthUp;
+    if (earthTile > 0) tileSurface(base, m, e, foot);
+)" R"(
+    if (earthPaperStep > 0.0) {                                       // cut-paper contour layers: flat tones, a shadow under each higher sheet, a pale cut edge
+        float h = max(length(fragPos - earthCentre) - earthRadius, 0.0);
+        float foot_ = max(length(posDx), length(posDy));
+        // Thicker sheets further off, two octaves cross-faded so nothing pops: a sheet is never thinner than a few pixels.
+        float oct = max(log2(max(foot_ * 3.0 / earthPaperStep, 1e-6)), 0.0);
+        float lo = floor(oct), w = oct - lo;
+        float land = 1.0 - earthSea;
+        vec2 ce = mix(paperContour(h, earthPaperStep * exp2(lo), foot_), paperContour(h, earthPaperStep * exp2(lo + 1.0), foot_), w);
+        base.rgb = floor(base.rgb * 14.0 + 0.5) / 14.0;                // a few flat printed tones
+        float layer = floor(h / (earthPaperStep * exp2(lo)));
+        base.rgb *= 1.0 + land * 0.14 * (mod(layer, 3.0) - 1.0) * (1.0 - w);   // neighbouring sheets told apart
+        base.rgb *= 1.0 - 0.45 * ce.x * land;
+        base.rgb = mix(base.rgb, base.rgb * 1.35 + 0.04, ce.y * land);
+        earthN = normalize(mix(earthN, earthUp, 0.6));                 // flatter shading: the layers carry the relief
+    }
+    earthMu = dot(earthUp, earthSun);
+    // Cloud shadow: the ray to the sun through the cloud layer, found where it crosses the layer's height.
+    if (cloudK > 0.0 && earthMu > 0.02) {
+        float shift = cloudH / earthMu;
+        vec3 q = normalize(earthUp * earthRadius + earthSun * shift);
+        vec3 qe = axE * q.x + axU * q.y + axS * q.z;
+        float a = cloudAlpha(coverAt(qe));
+        earthShade = 1.0 - 0.72 * a * cloudK;
+    }
+    // The night side: the cities' lights fade in across the terminator, under what cloud there is.
+    float night = earthCompare == 1 ? 1.0 : 1.0 - smoothstep(-0.12, 0.02, earthMu);   // on from about 4 degrees of depression
+    if (night > 0.0 && earthNight > 0.0) {
+        float l = textureLod(earthLights, vec2(u, v), lod).r;
+        float a = cloudAlpha(coverAt(e)) * cloudK;
+        earthEmit = vec3(1.0, 0.72, 0.42) * pow(l, 1.15) * 1.6 * night * earthNight * (1.0 - 0.85 * a);
+    }
+}
+
 void main() {
+    WRITE_LOG_DEPTH();
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);           // before any discard (see uvDx)
     posDx = dFdx(fragPos); posDy = dFdy(fragPos);
     texDx = uvDx; texDy = uvDy;
@@ -1328,6 +1563,8 @@ void main() {
     if (fadedAway(fragFade)) discard;
     float vertTransmit = vertexTrans == 1 ? fragColor.a : 1.0;        // per-vertex share of the light that passes (paper layers)
     vec4 base = textureGrad(texture0, fragTexCoord, texDx, texDy) * colDiffuse * (vertexTrans == 1 ? vec4(fragColor.rgb, 1.0) : fragColor);
+    if (distFade.y > 0.0) { if (distGone(fragColor.a)) discard; base.a /= max(fragColor.a, 0.004); }   // the vertex alpha was a hash, not an opacity
+    if (earthOn == 1) earthSurface(base);
     if (alphaCutoff > 0.0) {
         float cutA = hasNormalMap == 2 ? textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragColor.a : base.a;
         if (cutAway(cutA, fragTexCoord)) discard;
@@ -1337,6 +1574,7 @@ void main() {
     vec3 albedo = pow(base.rgb, vec3(2.2));
     vec3 n = normalize(fragNormal);
     if ((reflClip == 1 ? gl_FrontFacing : !gl_FrontFacing) && fieldOn == 0) n = -n;   // a field's blades face the camera already; mirrored, the winding is too
+    if (earthOn == 1) n = earthN;
     vec3 v = normalize(viewPos - fragPos);
     vec3 ng = n;
     if (hasNormalMap >= 1 && shading == 0) n = mapNormal(n, fragPos, fragTexCoord);
@@ -1373,10 +1611,27 @@ void main() {
             metal *= 1.0 - gSnow;
         }
         vec3 specColor = mix(vec3(0.04), albedo, metal);
+        if (earthOn == 1) {                                          // the sea shines like water (Fresnel at the half vector), the land hardly
+            float fr = 0.02 + 0.98 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+            specColor = vec3(earthSea * fr * earthGlint);
+            rough = mix(0.95, 0.5, earthSea);
+        }
         vec3 diffColor = albedo * (1.0 - metal);
         float sunVis = 1.0;                                         // baked self-shadow, and the spread of the normals a texel stands for
         if (hasNormalMap == 2) { vec4 bk = textureGrad(texture2, fragTexCoord, texDx, texDy); sunVis = bk.a * (255.0 / 127.0); spreadCos = clamp(length(bk.xyz * 2.0 - 1.0), 0.0, 1.0); }
-        if (hasEnv == 1) {
+        int sunI = earthOn == 1 ? (earthSunLight >= 0 ? earthSunLight : 0) : -1;
+        if (earthOn == 1) {                                          // sky light on the ground: bluish, fading through twilight
+            vec3 skyAmb = vec3(0.16, 0.24, 0.40) * sqrt(airmassT(max(earthMu, 0.02)));       // the sky's light is reddened by the same air path
+            color = diffColor * lightColor[sunI] * skyAmb * smoothstep(0.0, 0.25, earthMu) * (0.55 + 0.45 * earthShade);
+            // Twilight: a thin warm strip in the first 3 degrees of solar depression, then a fast fall through cool blue-grey
+            // to nothing at 18 (a smooth curve, no step). Dim: the lights must read against it from about 4 degrees on.
+            float dep = degrees(asin(clamp(-earthMu, 0.0, 1.0)));
+            float twI = earthMu < 0.0 ? exp(-dep / 1.6) * (1.0 - smoothstep(9.0, 18.0, dep)) : 1.0 - smoothstep(0.0, 0.1, earthMu);
+            twI *= 1.0 - exp(-20.0 * dot(earthTau, vec3(0.3, 0.59, 0.11)));    // no air, no twilight
+            vec3 twc = mix(vec3(0.55, 0.26, 0.10), vec3(0.07, 0.10, 0.18), smoothstep(0.5, 4.0, dep));
+            color += diffColor * lightColor[sunI] * twc * twI * 0.16 * (0.55 + 0.45 * earthShade);
+            color += diffColor * mix(groundColor, skyColor, 0.5) * earthAmb * (1.0 - smoothstep(-0.05, 0.1, earthMu));   // the hemisphere light once the sun is down (street layer only)
+        } else if (hasEnv == 1) {
             float ndv = max(dot(n, v), 1e-4);
             vec3 r = reflect(-v, n);
             // Blur by mip level, stopping where the image is still about 16 x 8: smaller mips
@@ -1386,6 +1641,7 @@ void main() {
         } else color = mix(groundColor, skyColor, n.y * spreadCos * 0.5 + 0.5) * albedo;
 
         float shininess = exp2(10.0 * (1.0 - rough) + 1.0);
+        if (earthOn == 1) shininess = mix(shininess, earthShin, earthSea);        // the sea's lobe from the wind (Cox-Munk slope variance)
         shininess *= spreadCos / (spreadCos + shininess * (1.0 - spreadCos));      // Toksvig: the normals a texel stands for widen its lobe
         for (int i = 0; i < 8; i++) {
             if (i >= lightCount) break;
@@ -1405,7 +1661,9 @@ void main() {
             }
             vec3 h = normalize(l + v);
             float spec = pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.1327;
-            color += (diffColor + specColor * spec) * lightColor[i] * waterLight(i) * atten * ndl;
+            vec3 lightTint = vec3(1.0);
+            if (earthOn == 1 && i == sunI) { vec3 at = airmassT(earthMu); lightTint = mix(pow(at, vec3(0.3)), at, 1.0 - smoothstep(0.0, 0.25, earthMu)) * earthShade; }   // barely a tint with the sun 20 degrees up   // the sun through the air and under the clouds
+            color += (diffColor + specColor * spec) * lightColor[i] * waterLight(i) * atten * ndl * lightTint;
         }
         if (wetOn == 1 && wetMat == 1 && gFilm > 0.0) {             // the film of water: a Fresnel mirror of the sky
             float c = max(dot(n, v), 1e-3);
@@ -1414,6 +1672,7 @@ void main() {
         }
     }
     color += emissive;
+    if (earthOn == 1) color += earthEmit;
     if (clipEdge.a > 0.0) color += clipEdge.rgb * (1.0 - smoothstep(0.0, clipEdge.a, cutDist));
     color = waterTint(color);
     float f = waterOn == 1 && viewPos.y < waterEye ? 0.0 : fogAmount(fragPos);
@@ -1512,6 +1771,81 @@ void main() {
 }
 )";
 
+// Scene::cutPaper: the finished picture re-cut as layered paper. In and out are premultiplied by alpha.
+const char* PAPER_FS = R"(#version 330
+in vec2 fragTexCoord; in vec4 fragColor;
+uniform sampler2D texture0; uniform sampler2D depthTex;
+uniform vec2 texel; uniform float zNear; uniform float zFar; uniform float logFar; uniform int ortho;
+uniform float radius; uniform float levels; uniform float shadow; uniform float reach; uniform float grain; uniform float pxScale; uniform float lift;
+out vec4 finalColor;
+float depthAt(vec2 uv) {
+    float d = texture(depthTex, uv).r;
+    if (logFar > 0.0) return exp2(d * log2(1.0 + logFar)) - 1.0;
+    if (ortho == 1) return zNear + d * (zFar - zNear);
+    float z = d * 2.0 - 1.0;
+    return 2.0 * zNear * zFar / (zFar + zNear - z * (zFar - zNear));
+}
+float hash(vec2 p) { vec3 q = fract(vec3(p.xyx) * 0.1031); q += dot(q, q.yzx + 33.33); return fract((q.x + q.y) * q.z); }
+float vnoise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+void main() {
+    vec4 c = texture(texture0, fragTexCoord);
+    if (radius >= 1.0) {                                   // Kuwahara: the calmest of the four quarters round the pixel
+        float step_ = max(1.0, radius / 3.0);
+        int n = int(radius / step_ + 0.5);
+        float best = 1e9;
+        vec4 pick = c;
+        for (int q = 0; q < 4; q++) {
+            vec2 s = vec2((q & 1) == 0 ? -1.0 : 1.0, q < 2 ? -1.0 : 1.0);
+            vec4 sum = vec4(0.0);
+            float l1 = 0.0, l2 = 0.0, k = 0.0;
+            for (int i = 0; i <= n; i++)
+                for (int j = 0; j <= n; j++) {
+                    vec4 t = texture(texture0, fragTexCoord + s * vec2(float(i), float(j)) * step_ * texel);
+                    float l = dot(t.rgb, vec3(0.299, 0.587, 0.114));
+                    sum += t; l1 += l; l2 += l * l; k += 1.0;
+                }
+            float v = l2 / k - (l1 / k) * (l1 / k);
+            if (v < best) { best = v; pick = sum / k; }
+        }
+        c = pick;
+    }
+    float a = c.a;
+    if (a <= 0.002) { finalColor = vec4(0.0); return; }
+    vec3 rgb = c.rgb / a;
+    if (lift > 0.0) {                                      // lift the darks, the hue kept
+        float l = max(dot(rgb, vec3(0.299, 0.587, 0.114)), 1e-4);
+        rgb = min(rgb * min((lift + (1.0 - lift) * l) / l, 4.0), vec3(1.0));
+    }
+    if (levels > 1.0) {                                    // flat lightness steps, soft edged, the hue kept
+        float l = max(dot(rgb, vec3(0.299, 0.587, 0.114)), 1e-4);
+        float k = l * levels;
+        float q = (floor(k) + 0.5 + 0.5 * (smoothstep(0.82, 1.0, fract(k)) - (1.0 - smoothstep(0.0, 0.18, fract(k))))) / levels;
+        rgb = clamp(rgb * clamp(q / l, 0.7, 1.45), 0.0, 1.0);
+    }
+    if (shadow > 0.0) {                                    // a layer in front throws a shadow down and to the right
+        float z0 = depthAt(fragTexCoord), occ = 0.0;
+        for (int i = 1; i <= 3; i++) {
+            float r = reach * float(i) / 3.0;
+            float z1 = depthAt(fragTexCoord + vec2(-r, r) * texel);
+            occ += smoothstep(0.03, 0.10, (z0 - z1) / max(z1, 1e-4));
+        }
+        rgb *= 1.0 - shadow * occ / 3.0;
+        float z2 = depthAt(fragTexCoord + vec2(1.5 * pxScale, -1.5 * pxScale) * texel);   // the lit cut edge of the front sheet
+        rgb = mix(rgb, rgb * 1.18 + 0.02, smoothstep(0.03, 0.10, (z2 - z0) / max(z0, 1e-4)) * min(shadow * 2.0, 1.0));
+    }
+    if (grain > 0.0) {
+        vec2 p = gl_FragCoord.xy / pxScale;
+        float g = vnoise(p * vec2(0.42, 0.3)) * 0.5 + vnoise(p * vec2(0.19, 0.27) + 31.0) * 0.3 + vnoise(p * 0.07 + 7.0) * 0.2;   // under half a cycle a pixel: no moire
+        rgb *= 1.0 + grain * (g - 0.5) * 2.0;
+    }
+    finalColor = vec4(clamp(rgb, 0.0, 1.0) * a, a);
+}
+)";
+
 // Ink lines, pass 1: per pixel the view-space normal (octahedral, rg), the line style
 // (b, 0 = no lines) and the object id (a, 255 = outside the viewport).
 const char* GBUF_FS = R"(#version 330
@@ -1526,9 +1860,11 @@ vec2 octEncode(vec3 n) {
     return e * 0.5 + 0.5;
 }
 void main() {
+    WRITE_LOG_DEPTH();
     uvDx = dFdx(fragTexCoord); uvDy = dFdy(fragTexCoord);
     if (fadedAway(fragFade)) discard;
-    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * fragColor.a, fragTexCoord)) discard;
+    if (distGone(fragColor.a)) discard;
+    if (cutAway(textureGrad(texture0, fragTexCoord, uvDx, uvDy).a * colDiffuse.a * (distFade.y > 0.0 ? 1.0 : fragColor.a), fragTexCoord)) discard;
     vec3 n = normalize(mat3(matView) * normalize(fragNormal));
     if (!gl_FrontFacing) n = -n;
     finalColor = vec4(octEncode(n), lineStyle / 255.0, objectId / 255.0);
@@ -1752,12 +2088,27 @@ struct AirGpu {
     float lastMs = 0;
 };
 
+// The planet's air (Scene::atmosphere): the full-screen pass, the transmittance table, and the planet's maps, all
+// made lazily at the first frame that needs them. Units 24..27 hold them for the lit shader and the pass.
+constexpr int EARTH_MAP_SLOT = 24, EARTH_LIGHTS_SLOT = 25, CLOUD_COVER_SLOT = 26, TRANS_SLOT = 27, EARTH_COLOUR_SLOT = 28;
+struct AtmoGpu {
+    Shader pass{};
+    unsigned trans = 0, earth = 0, lights = 0, cover = 0, colour = 0;
+    bool colourTried = false;            // the global colour picture is looked for once (planet::earthdata)
+    std::string transKey, lightsKey, coverKey;
+    bool earthActive = false;            // this frame the lit shader draws Material::earth surfaces from the maps
+    float lastBakeMs = 0;
+};
+
 struct Gpu {
     bool ready = false;
     CloudGpu cl;
     AirGpu air;
+    AtmoGpu atmo;
+    int earthOn = -1;                    // the lit program's earthOn: whether this material is the planet's surface
+    int earthTile = -1;                  // and its earthTile: 0 the global maps, 1, 2 and 3 a planet::tiles tile
     CloudLitLocs cll;
-    Shader lit{}, depth{}, dof{}, gbuf{}, line{}, particle{}, sky{}, bolt{}, rainbow{};
+    Shader lit{}, depth{}, dof{}, gbuf{}, line{}, particle{}, sky{}, bolt{}, rainbow{}, paper{};
     LitLocs L{};
     WaterLocs W{};
     ClipLocs C{};
@@ -1783,7 +2134,10 @@ struct Gpu {
     LineLocs N{};
     int depthSkinned = -1, depthBones = -1;
     int cutoff[3] = { -1, -1, -1 };      // alphaCutoff in the lit, depth and g-buffer programs
+    int distFade[3] = { -1, -1, -1 };    // distFade in the same three programs
     int wetMat = -1;                     // the lit program's wetMat: whether this material takes the ground's weather
+    bool logDepth = false;               // the lit and g-buffer programs are the LOG_DEPTH variants (Scene::logDepth)
+    int logC = -1, logCG = -1;           // their logC uniform (1 / log2(1 + far)), -1 when ordinary
     Shader inst[3]{};                    // lit, depth, gbuf, for DrawMeshInstanced
     std::array<int, 32> instLocs[3]{};
     InstLocs il[3];
@@ -1814,7 +2168,7 @@ struct Gpu {
     Mesh skyCube{};
     std::map<std::string, Texture2D> textures;
     std::map<const Scene*, Texture2D> generated;    // environmentGenerator results
-    struct Dynamic { DynamicTexturePtr keep; Texture2D tex{}; RenderTexture canvas{}; long long made = LLONG_MIN; };
+    struct Dynamic { DynamicTexturePtr keep; Texture2D tex{}; RenderTexture canvas{}; long long made = LLONG_MIN; unsigned version = 0; };
     std::map<const DynamicTexture*, Dynamic> dynamic;   // Material::dynamicMap textures
     int frame = 0;                                      // the frame being drawn (for dynamic maps)
     Vector3 viewCam{ 0, 0, 0 };                         // the frame's camera position (fields)
@@ -1840,6 +2194,7 @@ void releaseGpu() {
     if (gpu.dof.id) UnloadShader(gpu.dof);
     if (gpu.gbuf.id) UnloadShader(gpu.gbuf);
     if (gpu.line.id) UnloadShader(gpu.line);
+    if (gpu.paper.id) UnloadShader(gpu.paper);
     if (gpu.particle.id) UnloadShader(gpu.particle);
     if (gpu.sky.id) UnloadShader(gpu.sky);
     if (gpu.bolt.id) UnloadShader(gpu.bolt);
@@ -1847,6 +2202,8 @@ void releaseGpu() {
     if (gpu.air.march.id) UnloadShader(gpu.air.march);
     if (gpu.air.comp.id) UnloadShader(gpu.air.comp);
     if (gpu.air.lowFbo) rlUnloadFramebuffer(gpu.air.lowFbo);
+    if (gpu.atmo.pass.id) UnloadShader(gpu.atmo.pass);
+    for (unsigned id : { gpu.atmo.trans, gpu.atmo.earth, gpu.atmo.lights, gpu.atmo.cover }) if (id) rlUnloadTexture(id);
     for (auto& [mesh, v] : gpu.vat)
         if (v.tex) rlUnloadTexture(v.tex);
     for (auto& [field, f] : gpu.fields)
@@ -1893,31 +2250,41 @@ void releaseGpu() {
     gpu = Gpu{};
 }
 
-void ensureGpu() {
-    if (gpu.ready) return;
-    const std::string head = std::string(SKIN_VS_HEAD) + FIELD_VS;
-    auto splice = [](std::string src) {
-        for (const auto& [marker, text] : { std::pair<const char*, const char*>{ "//@WATER_COMMON@", WATER_COMMON },
-                                            { "//@RIPPLE_FS@", RIPPLE_FS }, { "//@WATER_FS@", WATER_FS }, { "//@WATER_BODY_FS@", WATER_BODY_FS }, { "//@WAKE_FS@", WAKE_FS }, { "//@WATER_SURFACE_FS@", WATER_SURFACE_FS }, { "//@WET_FS@", WET_FS }, { "//@CUTOUT_FS@", CUTOUT_FS } }) {
-            const size_t at = src.find(marker);
-            if (at != std::string::npos) src.replace(at, std::strlen(marker), text);
-        }
-        return src;
-    };
-    const std::string litFs = splice(LIT_FS), depthFs = splice(DEPTH_FS), gbufFs = splice(GBUF_FS);
-    const std::string litVs = head + WATER_COMMON + LIT_VS_BODY;
+std::string spliceShader(std::string src) {
+    for (const auto& [marker, text] : { std::pair<const char*, const char*>{ "//@WATER_COMMON@", WATER_COMMON },
+                                        { "//@RIPPLE_FS@", RIPPLE_FS }, { "//@WATER_FS@", WATER_FS }, { "//@WATER_BODY_FS@", WATER_BODY_FS }, { "//@WAKE_FS@", WAKE_FS }, { "//@WATER_SURFACE_FS@", WATER_SURFACE_FS }, { "//@WET_FS@", WET_FS }, { "//@CUTOUT_FS@", CUTOUT_FS }, { "//@EARTH_SHARED@", EARTH_SHARED_GLSL } }) {
+        const size_t at = src.find(marker);
+        if (at != std::string::npos) src.replace(at, std::strlen(marker), text);
+    }
+    return src;
+}
+
+// `src` with `#define name` on the line after its #version line.
+std::string withDefine(std::string src, const char* name) {
+    const size_t eol = src.find('\n');
+    if (eol != std::string::npos) src.insert(eol + 1, std::string("#define ") + name + "\n");
+    return src;
+}
+
+// Compiles the lit and g-buffer programs (with LOG_DEPTH when `logDepth`: Scene::logDepth) and finds every
+// location and sets every fixed uniform that belongs to them. Called by ensureGpu, and again by useLogDepth
+// when a scene wants the other kind of depth. The depth (shadow) program is the same either way: its
+// ortho projection has no use for a logarithmic depth.
+void buildLit(bool logDepth) {
+    const std::string litVs = std::string(SKIN_VS_HEAD) + FIELD_VS + WATER_COMMON + LIT_VS_BODY;
+    std::string litFs = spliceShader(LIT_FS), gbufFs = spliceShader(GBUF_FS);
+    if (logDepth) { litFs = withDefine(litFs, "LOG_DEPTH"); gbufFs = withDefine(gbufFs, "LOG_DEPTH"); }
+    if (gpu.lit.id) UnloadShader(gpu.lit);
+    if (gpu.gbuf.id) UnloadShader(gpu.gbuf);
     gpu.lit = LoadShaderFromMemory(litVs.c_str(), litFs.c_str());
-    gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
-    gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
     gpu.gbuf = LoadShaderFromMemory(litVs.c_str(), gbufFs.c_str());
-    gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
-    gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
-    gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
-    gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.lit) || !IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) ||
-        !IsShaderValid(gpu.gbuf) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.particle) || !IsShaderValid(gpu.sky) ||
-        !IsShaderValid(gpu.splat))
-        throw std::runtime_error("g3d: shader compilation failed");
+    if (!IsShaderValid(gpu.lit) || !IsShaderValid(gpu.gbuf)) throw std::runtime_error("g3d: shader compilation failed");
+    gpu.logDepth = logDepth;
+    gpu.logC = GetShaderLocation(gpu.lit, "logC");
+    gpu.logCG = GetShaderLocation(gpu.gbuf, "logC");
+    gpu.earthOn = GetShaderLocation(gpu.lit, "earthOn");
+    gpu.earthTile = GetShaderLocation(gpu.lit, "earthTile");
+    for (int i = 0; i < 3; i++) gpu.instState[i] = gpu.fieldState[i] = -1;
     auto loc = [](const char* name) { return GetShaderLocation(gpu.lit, name); };
     gpu.L = { loc("viewPos"), loc("skyColor"), loc("groundColor"), loc("lightCount"), loc("lightType"),
               loc("lightPos"), loc("lightDir"), loc("lightColor"), loc("lightRange"), loc("lightCosInner"),
@@ -1933,10 +2300,11 @@ void ensureGpu() {
               loc("translucency"), loc("translucencyColor"), loc("hasRoughnessMap"), loc("hasNormalMap"),
               loc("normalScale"), loc("normalTile"), loc("vertexTrans") };
     gpu.cutoff[0] = loc("alphaCutoff");
+    gpu.distFade[0] = loc("distFade");
     gpu.wetMat = loc("wetMat");
     { const int occUnit = WET_OCC_SLOT; SetShaderValue(gpu.lit, loc("wetOcc"), &occUnit, SHADER_UNIFORM_INT); }
-    gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
     gpu.cutoff[2] = GetShaderLocation(gpu.gbuf, "alphaCutoff");
+    gpu.distFade[2] = GetShaderLocation(gpu.gbuf, "distFade");
     gpu.W = { loc("waterOn"), loc("waterMode"), loc("waterLevel"), loc("waterEye"), loc("waterTime"), loc("waterCentre"),
               loc("waveCount"), loc("waveA"), loc("waveB"), loc("waterAbsorb"), loc("waterScatter"), loc("waterCaustics"),
               loc("waterFoam"), loc("waterOpen"), loc("waterInvAmp"), loc("waterGlint"), loc("waterBand"), loc("waterFilter"),
@@ -1949,14 +2317,6 @@ void ensureGpu() {
         SetShaderValue(gpu.lit, gpu.W.refrDepth, &depthUnit, SHADER_UNIFORM_INT);
     }
     gpu.C = { loc("clipPlane"), loc("clipEdge") };
-    {
-        auto sp = [](const char* name) { return GetShaderLocation(gpu.splat, name); };
-        gpu.P = { sp("splatData"), sp("viewM"), sp("worldM"), sp("projM"), sp("viewport"), sp("camObj"), sp("scaleMul"),
-                  sp("opacityMul"), sp("shDegree"), sp("clipPlane"), sp("clipBand"), sp("scatter"),
-                  GetShaderLocationAttrib(gpu.splat, "corner"), GetShaderLocationAttrib(gpu.splat, "splatIndex") };
-        const int unit = SPLAT_SLOT;
-        SetShaderValue(gpu.splat, gpu.P.data, &unit, SHADER_UNIFORM_INT);
-    }
     auto gloc = [](const char* name) { return GetShaderLocation(gpu.gbuf, name); };
     gpu.G = { gloc("objectId"), gloc("lineStyle"), gloc("skinned"), gloc("boneMatrices") };
     {
@@ -1975,6 +2335,40 @@ void ensureGpu() {
                          f("fieldFade"), f("fieldCam"), f("fieldRoot"), f("fieldTip"), f("fieldDry"), f("fieldBands"), f("fieldWiden"), f("fieldPick") };
         }
     }
+    int envUnit = ENV_SLOT, shadowUnit = SHADOW_SLOT;
+    SetShaderValue(gpu.lit, gpu.L.envMap, &envUnit, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.lit, gpu.L.shadowAtlas, &shadowUnit, SHADER_UNIFORM_INT);
+    gpu.cll = { loc("cloudShadowOn"), loc("cloudShadowLight"), loc("cloudShadowTex"), loc("cloudShadowMap"),
+                loc("cloudShadowSun"), loc("cloudShadowFloor") };
+    const int cloudUnit = CLOUD_SLOT;
+    SetShaderValue(gpu.lit, gpu.cll.tex, &cloudUnit, SHADER_UNIFORM_INT);
+}
+
+void ensureGpu() {
+    if (gpu.ready) return;
+    const std::string head = std::string(SKIN_VS_HEAD) + FIELD_VS;
+    const std::string depthFs = spliceShader(DEPTH_FS);
+    gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
+    gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
+    gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
+    gpu.paper = LoadShaderFromMemory(nullptr, PAPER_FS);
+    gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
+    gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
+    gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
+    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
+        !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
+        throw std::runtime_error("g3d: shader compilation failed");
+    gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
+    gpu.distFade[1] = GetShaderLocation(gpu.depth, "distFade");
+    buildLit(false);
+    {
+        auto sp = [](const char* name) { return GetShaderLocation(gpu.splat, name); };
+        gpu.P = { sp("splatData"), sp("viewM"), sp("worldM"), sp("projM"), sp("viewport"), sp("camObj"), sp("scaleMul"),
+                  sp("opacityMul"), sp("shDegree"), sp("clipPlane"), sp("clipBand"), sp("scatter"),
+                  GetShaderLocationAttrib(gpu.splat, "corner"), GetShaderLocationAttrib(gpu.splat, "splatIndex") };
+        const int unit = SPLAT_SLOT;
+        SetShaderValue(gpu.splat, gpu.P.data, &unit, SHADER_UNIFORM_INT);
+    }
     auto nloc = [](const char* name) { return GetShaderLocation(gpu.line, name); };
     gpu.N = { nloc("depthTex"), nloc("texel"), nloc("zNear"), nloc("zFar"), nloc("ortho"), nloc("pixelWorld"),
               nloc("pxScale"), nloc("styles"), nloc("maxRadius"), nloc("creaseCos"), nloc("depthThreshold"),
@@ -1990,18 +2384,20 @@ void ensureGpu() {
     gpu.depthSkinned = GetShaderLocation(gpu.depth, "skinned");
     gpu.depthBones = GetShaderLocation(gpu.depth, "boneMatrices");
     // Samplers live on fixed units for the whole run.
-    int envUnit = ENV_SLOT, shadowUnit = SHADOW_SLOT, depthUnit = DEPTH_SLOT;
-    SetShaderValue(gpu.lit, gpu.L.envMap, &envUnit, SHADER_UNIFORM_INT);
-    SetShaderValue(gpu.lit, gpu.L.shadowAtlas, &shadowUnit, SHADER_UNIFORM_INT);
+    int depthUnit = DEPTH_SLOT;
     SetShaderValue(gpu.dof, gpu.D.depthTex, &depthUnit, SHADER_UNIFORM_INT);
     SetShaderValue(gpu.line, gpu.N.depthTex, &depthUnit, SHADER_UNIFORM_INT);
-    gpu.cll = { loc("cloudShadowOn"), loc("cloudShadowLight"), loc("cloudShadowTex"), loc("cloudShadowMap"),
-                loc("cloudShadowSun"), loc("cloudShadowFloor") };
-    const int cloudUnit = CLOUD_SLOT;
-    SetShaderValue(gpu.lit, gpu.cll.tex, &cloudUnit, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.paper, GetShaderLocation(gpu.paper, "depthTex"), &depthUnit, SHADER_UNIFORM_INT);
     gpu.material = LoadMaterialDefault();
     gpu.ready = true;
     onGraphicsShutdown(releaseGpu);
+}
+
+// The scene's depth: logarithmic (Scene::logDepth) or the ordinary perspective one. Switching recompiles
+// the lit and g-buffer programs (a few hundred ms), so a film that mixes the two pays it at each cut.
+void useLogDepth(bool on) {
+    ensureGpu();
+    if (gpu.logDepth != on) buildLit(on);
 }
 
 bool ensureAtlas(int size) {
@@ -2087,8 +2483,9 @@ Texture2D dynamicTexture(const DynamicTexturePtr& src) {
     d.keep = src;                                   // the address stays this source's
     const long long turn = (long long)std::floor((double)gpu.frame / std::max(1, src->every));
     if (src->draw) return d.tex.id ? d.tex : whiteTexture();    // drawn by drawCanvases before the pass
-    if (d.made == turn && d.tex.id) return d.tex;
+    if (d.made == turn && d.version == src->version && d.tex.id) return d.tex;
     d.made = turn;
+    d.version = src->version;
     if (!src->make) return d.tex.id ? d.tex : whiteTexture();
     Image img = src->make(gpu.frame);
     if (!img.data) return d.tex.id ? d.tex : whiteTexture();
@@ -2767,6 +3164,10 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.L.receiveShadow, &receive, SHADER_UNIFORM_INT);
     const int weathers = m.weathering && !m.unlit ? 1 : 0;
     SetShaderValue(sh, gpu.wetMat, &weathers, SHADER_UNIFORM_INT);
+    const int earth = m.earth && gpu.atmo.earthActive ? 1 : 0;
+    SetShaderValue(sh, gpu.earthOn, &earth, SHADER_UNIFORM_INT);
+    const int tileMode = earth ? std::clamp(m.earthTile, 0, 3) : 0;
+    SetShaderValue(sh, gpu.earthTile, &tileMode, SHADER_UNIFORM_INT);
     const float translucency = std::max(m.translucency, 0.f), normalScale = m.normalScale;
     const Vector3 tc = linear(m.translucencyColor);
     const int hasRough = m.roughnessMap.empty() ? 0 : 1, hasNormal = m.normalMap.empty() && !m.dynamicNormalMap ? 0 : m.normalAlphaShade ? 2 : 1;
@@ -2823,6 +3224,8 @@ void setMaps(Pass pass, const g3d::Material& m, ::Material& mat) {
     const Shader& sh = pass == Pass::Lit ? gpu.lit : pass == Pass::Depth ? gpu.depth : gpu.gbuf;
     const float cut = std::max(m.alphaCutoff, 0.f);
     SetShaderValue(sh, gpu.cutoff[p], &cut, SHADER_UNIFORM_FLOAT);
+    const float df[2] = { m.distFadeStart, m.distFadeEnd };
+    SetShaderValue(sh, gpu.distFade[p], df, SHADER_UNIFORM_VEC2);
     const bool lit = pass == Pass::Lit;
     mat.maps[MATERIAL_MAP_METALNESS].texture = lit && !m.roughnessMap.empty() ? texture(m.roughnessMap) : whiteTexture();
     mat.maps[MATERIAL_MAP_NORMAL].texture = lit ? normalMapOf(m) : whiteTexture();
@@ -2932,6 +3335,8 @@ void drawField(const Item& it, Pass pass) {
     if (sh.locs[SHADER_LOC_COLOR_DIFFUSE] >= 0) rlSetUniform(sh.locs[SHADER_LOC_COLOR_DIFFUSE], diffuse, SHADER_UNIFORM_VEC4, 1);
     const float cut = std::max(o.material.alphaCutoff, 0.f);
     rlSetUniform(gpu.cutoff[p], &cut, SHADER_UNIFORM_FLOAT, 1);
+    const float df[2] = { o.material.distFadeStart, o.material.distFadeEnd };
+    rlSetUniform(gpu.distFade[p], df, SHADER_UNIFORM_VEC2, 1);
     const bool lit = pass == Pass::Lit;
     const unsigned int units[3] = {
         mapOf(o.material).id,
@@ -3440,6 +3845,7 @@ void setWaterUniforms(const Scene& s, const Camera& cam) {
     SetShaderValue(lit, K.reflMode, &none, SHADER_UNIFORM_INT);
     SetShaderValue(lit, K.refrMode, &none, SHADER_UNIFORM_INT);
     SetShaderValue(lit, GetShaderLocation(lit, "oceanOn"), &none, SHADER_UNIFORM_INT);
+    { const Vector2 noShift{ 0, 0 }; SetShaderValue(lit, GetShaderLocation(lit, "bodyShift"), &noShift, SHADER_UNIFORM_VEC2); }   // only a body drawn from shape coordinates has one
     if (!on) return;
     const double seconds = frameTime(gpu.frame) / std::max(w.fps, 1.f);   // frames to seconds
     setOceanUniforms(w, cam, seconds);
@@ -3778,6 +4184,7 @@ struct LineStyles {
     float maxWidth = 0;
     int of(const Scene& s, const g3d::Material& m, float scale) {
         if (m.lineWidth <= 0 || s.lines.width <= 0) return 0;
+        if (s.cutPaper.enabled && m.earth) return 0;                   // planet tiles are added during render: an outline round each would draw the tile grid
         const Color c = m.lineColor.a ? m.lineColor : s.lines.color;
         const Vector4 v{ c.r / 255.f, c.g / 255.f, c.b / 255.f, s.lines.width * m.lineWidth * scale };
         for (size_t i = 1; i < table.size(); i++)
@@ -3851,6 +4258,41 @@ void compositeLines(const Scene& s, const Camera& cam, const DepthTarget& lt, co
     const Texture2D gb{ lt.color, lt.w, lt.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
     DrawTexturePro(gb, { 0, 0, (float)lt.w, -(float)lt.h }, { 0, 0, (float)lt.w, (float)lt.h }, { 0, 0 }, 0, WHITE);
     EndShaderMode();
+    rlDrawRenderBatchActive();
+    bindUnit(DEPTH_SLOT, 0);
+}
+
+// Scene::cutPaper, over the depth target in place: from a copy of it (colour and depth) back into it.
+DepthTarget& copyScene(const DepthTarget& src);
+void applyCutPaper(const Scene& s, const Camera& cam, const DepthTarget& dst, float scale) {
+    const DepthTarget& src = copyScene(dst);
+    const Scene::CutPaper& p = s.cutPaper;
+    const Shader& sh = gpu.paper;
+    auto f = [&](const char* name, float v) { SetShaderValue(sh, GetShaderLocation(sh, name), &v, SHADER_UNIFORM_FLOAT); };
+    const Vector2 texel{ 1.f / src.w, 1.f / src.h };
+    const int ortho = cam.orthographic ? 1 : 0;
+    SetShaderValue(sh, GetShaderLocation(sh, "texel"), &texel, SHADER_UNIFORM_VEC2);
+    SetShaderValue(sh, GetShaderLocation(sh, "ortho"), &ortho, SHADER_UNIFORM_INT);
+    f("zNear", cam.nearPlane);
+    f("zFar", cam.farPlane);
+    f("logFar", gpu.logDepth && !cam.orthographic ? cam.farPlane : 0.f);
+    f("radius", std::clamp(p.flatten, 0.f, 24.f) * scale);
+    f("levels", (float)std::max(p.levels, 0));
+    f("shadow", std::clamp(p.shadow, 0.f, 1.f));
+    f("reach", std::clamp(p.reach, 0.f, 64.f) * scale);
+    f("grain", std::clamp(p.grain, 0.f, 1.f));
+    f("lift", std::clamp(p.lift, 0.f, 0.5f));
+    f("pxScale", std::max(scale, 0.01f));
+    rlDrawRenderBatchActive();
+    rlEnableFramebuffer(dst.fbo);
+    bindUnit(DEPTH_SLOT, src.depth);
+    rlSetBlendFactorsSeparate(RL_ONE, RL_ZERO, RL_ONE, RL_ZERO, RL_FUNC_ADD, RL_FUNC_ADD);
+    BeginBlendMode(BLEND_CUSTOM_SEPARATE);
+    BeginShaderMode(sh);
+    const Texture2D color{ src.color, src.w, src.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    DrawTexturePro(color, { 0, 0, (float)src.w, -(float)src.h }, { 0, 0, (float)src.w, (float)src.h }, { 0, 0 }, 0, WHITE);
+    EndShaderMode();
+    EndBlendMode();
     rlDrawRenderBatchActive();
     bindUnit(DEPTH_SLOT, 0);
 }
@@ -4572,9 +5014,18 @@ void ensureCloudGpu(unsigned callerFbo, int fbW, int fbH) {
     c.ready = true;
 }
 
+float farCloudFade(const Atmosphere& a);
+// How much of the volumetric clouds shows: all of it, except in a planet scene with the far cloud shell on, where the
+// shell gives way to them between Atmosphere::farCloudsFrom and farCloudsTo (the march is not run above that).
+float cloudFade(const Scene& s) {
+    const Atmosphere& a = s.atmosphere;
+    if (!a.enabled || !a.frame.valid || a.farClouds <= 0) return 1.f;
+    return 1.f - farCloudFade(a);
+}
 bool cloudsActive(const Scene& s, const Camera& cam) {
     if (!s.clouds.enabled || cam.orthographic) return false;
     if (s.water.enabled && cam.position.y < waterOf(s).level) return false;       // from under the sea: no clouds
+    if (cloudFade(s) <= 0.002f) return false;
     return true;
 }
 
@@ -4584,6 +5035,7 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
     const double fps = s.weather.enabled && !s.clouds.ownWeather ? s.weather.fps : s.clouds.fps;
     f.seconds = frame / std::max(1.0, fps);
     f.travel = s.clouds.travel(s.weather, f.seconds);
+    if (s.atmosphere.enabled && s.atmosphere.frame.valid) f.travel = { f.travel.x - s.atmosphere.frame.pattern.x, f.travel.y - s.atmosphere.frame.pattern.y };   // where the camera is on the planet
     if (s.weather.enabled) f.c.shafts = std::max(s.clouds.shafts, s.weather.rainAt(f.seconds));   // the rain that falls (the history or the state) hangs under the cells
     { const Vector2 w = (s.weather.enabled && !s.clouds.ownWeather) ? Vector2{ std::cos(s.weather.wind.direction * DEG2RAD), std::sin(s.weather.wind.direction * DEG2RAD) } : Vector2{ s.clouds.drift.x, s.clouds.drift.y };
       const float l = std::sqrt(w.x * w.x + w.y * w.y); if (l > 1e-4f) f.shear = { w.x / l, w.y / l }; }
@@ -4596,6 +5048,9 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
     const Sky k = s.sky.enabled ? (s.weather.enabled ? inWeather(s.sky, s.weather, frame) : s.sky) : Sky{};
     f.sun = sunOf(s);
     Vector3 sunCol{ 1, 0.96f, 0.88f };
+    const bool air = s.atmosphere.enabled && s.atmosphere.frame.valid && s.atmosphere.frame.sky;      // planet mode: the clouds are lit by the air's own colours
+    // ...from a sun 30 degrees up and lower; above it the clouds keep the colours they have always had (the sky model
+    // agrees with them there to within the calibration), so a noon cloud does not change.
     if (s.sky.enabled) sunCol = linear3(k.sunColor);
     else
         for (const Light& l : s.lights)
@@ -4604,6 +5059,8 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
                 if (Vector3Length(d) > 1e-6f) { f.sun = Vector3Normalize(d); sunCol = linear3(l.color); }
                 break;
             }
+const float airW = air ? 1.f - std::clamp((f.sun.y - 0.3f) / 0.25f, 0.f, 1.f) : 0.f;
+    if (airW > 0) sunCol = Vector3Lerp(sunCol, linear3(s.atmosphere.frame.sunColor), airW);
     const float vis = std::clamp((f.sun.y + 0.02f) / 0.08f, 0.f, 1.f);
     // Under a heavy cover the sun is mostly blocked by the deck itself, which the march only sees locally: the light is diffuse, so the lit lobes under it do not shine white.
     const float cv = std::clamp((f.c.cover - 0.7f) / 0.3f, 0.f, 1.f), diffuse = 1.f - 0.75f * cv * cv * (3 - 2 * cv);
@@ -4611,9 +5068,24 @@ CloudFrame cloudFrame(const Scene& s, double frame) {
     Vector3 zen, hor, gr;
     if (s.sky.enabled) { zen = linear3(k.zenith); hor = linear3(k.horizon); gr = linear3(k.ground); f.haze = linear3(k.haze); f.hazeAmount = k.hazeAmount; }
     else { zen = linear3(s.skyColor); hor = Vector3Lerp(zen, { 1, 1, 1 }, 0.4f); gr = linear3(s.groundColor); f.haze = hor; f.hazeAmount = 0; }
+    if (airW > 0) {
+        const auto& a = s.atmosphere.frame;
+        zen = Vector3Lerp(zen, linear3(a.zenith), airW); hor = Vector3Lerp(hor, linear3(a.horizon), airW); f.haze = Vector3Lerp(f.haze, linear3(a.haze), airW);
+        f.hazeAmount *= 1.f - airW;
+    }
     f.horizon = hor;
     f.ambTop = Vector3Add(Vector3Scale(Vector3Add(Vector3Scale(zen, 0.5f), Vector3Scale(hor, 0.5f)), 0.85f), { 0.08f, 0.08f, 0.08f });
     f.ambBot = Vector3Scale(Vector3Add(Vector3Scale(gr, 0.3f), Vector3Scale(hor, 0.7f)), 0.7f);
+    // Planet mode, low sun: the horizon is orange all round it, so undersides lit by it alone come out a muddy brown. A cloud's
+    // shade is lit by the whole sky: the blue-violet zenith and a horizon with some of its colour taken out leave a grey-blue
+    // underside, and the sun's own (warm) light is what colours the edges.
+    if (airW > 0) {
+        const float lum = hor.x * 0.3f + hor.y * 0.59f + hor.z * 0.11f;
+        const Vector3 grey = Vector3Lerp(hor, { lum, lum, lum }, 0.7f * airW);
+        const Vector3 under = Vector3Lerp(grey, zen, 0.85f * airW);
+        f.ambBot = Vector3Scale(Vector3Add(Vector3Scale(gr, 0.3f), Vector3Scale(under, 0.7f)), 0.7f);
+        f.ambTop = Vector3Add(Vector3Scale(Vector3Add(Vector3Scale(zen, 0.6f), Vector3Scale(grey, 0.4f)), 0.85f), { 0.08f, 0.08f, 0.08f });
+    }
     return f;
 }
 
@@ -4943,6 +5415,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     shV2(m, "lowSize", { (float)lw, (float)lh });
     Vector3 eye = cam.position;
     if (mirrored) eye.y = std::max(eye.y, 1.f);                  // the march wants the eye above the planet's surface (a few metres' error against clouds kilometres off)
+    if (s.atmosphere.enabled && s.atmosphere.frame.valid && !mirrored) eye.y += s.atmosphere.frame.altitude;      // the clouds put the planet's surface at y = 0: the camera is this high above it
     shV3(m, "camPos", eye);
     shV3(m, "camFwd", fwd);
     shV3(m, "camRight", right);
@@ -4951,6 +5424,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     shV2(m, "vpOrigin", { (float)vx, (float)vyGL });
     shV2(m, "vpSize", { (float)vw, (float)vh });
     shV2(m, "zNF", { cam.nearPlane, cam.farPlane });
+    shF(m, "logFar", gpu.logDepth && s.atmosphere.compare != 4 ? cam.farPlane : 0.f);
     shI(m, "depthTex", DEPTH_SLOT);
     shV3(m, "sunDir", f.sun);
     shV3(m, "sunE", f.sunE);
@@ -4990,6 +5464,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     shV2(u, "vpOrigin", { (float)vx, (float)vyGL });
     shV2(u, "vpSize", { (float)vw, (float)vh });
     shV2(u, "zNF", { cam.nearPlane, cam.farPlane });
+    shF(u, "logFar", gpu.logDepth && s.atmosphere.compare != 4 ? cam.farPlane : 0.f);
     shI(u, "lowTex", CLOUD_LOW_SLOT);
     shF(u, "denoiseOn", f.c.denoise ? 1.f : 0.f);
     shI(u, "depthTex", DEPTH_SLOT);
@@ -5010,7 +5485,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     rlSetBlendFactorsSeparate(RL_SRC_ALPHA, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
     BeginBlendMode(BLEND_CUSTOM_SEPARATE);
     const Texture2D full{ g.fullTex, vw, vh, 1, PIXELFORMAT_UNCOMPRESSED_R16G16B16A16 };
-    DrawTexturePro(full, { 0, 0, (float)vw, -(float)vh }, { 0, 0, (float)vw, (float)vh }, { 0, 0 }, 0, WHITE);
+    DrawTexturePro(full, { 0, 0, (float)vw, -(float)vh }, { 0, 0, (float)vw, (float)vh }, { 0, 0 }, 0, Color{ 255, 255, 255, (unsigned char)std::lround(255.f * cloudFade(s)) });
     EndBlendMode();
     rlDrawRenderBatchActive();
     rlMatrixMode(RL_MODELVIEW);
@@ -5097,6 +5572,7 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
         shV2(sh2, "vpOrigin", { (float)vx, (float)vyGL });
         shV2(sh2, "vpSize", { (float)vw, (float)vh });
         shV2(sh2, "zNF", { cam.nearPlane, cam.farPlane });
+        shF(sh2, "logFar", gpu.logDepth ? cam.farPlane : 0.f);
         shV2(sh2, "lowSize", lowSize);
     };
     const DepthTarget& copy = copyScene(scene);                  // colour and depth, to read while the picture is written
@@ -5197,6 +5673,205 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
     rlViewport(0, 0, fbW, fbH);
 }
 
+// ---- the planet's air (Scene::atmosphere): see Atmosphere in scene3d.hpp, atmosphere_glsl.hpp and docs/planet.md ----
+constexpr float ATMOSPHERE_GAIN = (float)planet::air::kSkyGain;     // the scattered light's gain before tone mapping
+
+bool atmosphereActive(const Scene& s, const Camera& cam) { return s.atmosphere.enabled && s.atmosphere.frame.valid && !cam.orthographic; }
+
+// The sun as the air sees it: its direction, the light it carries (the scene's sun light when there is one) and that light's index.
+struct AtmoSun { Vector3 dir{ 0, 1, 0 }; Vector3 light{ 1, 1, 1 }; int lightIndex = -1; };
+AtmoSun atmoSun(const Scene& s) {
+    const Atmosphere& a = s.atmosphere;
+    AtmoSun r;
+    const int n = std::min((int)s.lights.size(), MAX_LIGHTS);
+    int idx = a.frame.sunLight;
+    if (idx < 0 || idx >= n) {
+        idx = -1;
+        for (int i = 0; i < n; i++)
+            if (s.lights[(size_t)i].type == Light::Type::Directional) { idx = i; break; }
+    }
+    if (a.frame.hasSun) r.dir = Vector3Normalize(a.frame.sun);
+    else if (idx >= 0) {
+        const Light& l = s.lights[(size_t)idx];
+        const Vector3 d = Vector3Subtract(l.position, l.target);
+        if (Vector3Length(d) > 1e-6f) r.dir = Vector3Normalize(d);
+    }
+    r.light = idx >= 0 ? linear(s.lights[(size_t)idx].color, s.lights[(size_t)idx].intensity)
+                       : Vector3Scale(linear3(a.sunColor), a.sunIntensity);
+    r.lightIndex = idx;
+    return r;
+}
+
+// How far the far cloud shell is shown at the camera's altitude (1 high up, 0 once the volumetric clouds have taken over).
+float farCloudFade(const Atmosphere& a) {
+    const float lo = std::min(a.farCloudsTo, a.farCloudsFrom), hi = std::max(a.farCloudsTo, a.farCloudsFrom);
+    const float t = std::clamp((a.frame.altitude - lo) / std::max(hi - lo, 1.f), 0.f, 1.f);
+    return t * t * (3 - 2 * t);
+}
+float cloudCoverOf(const Scene& s) { return std::clamp(s.weather.enabled ? s.weather.clouds.cover : s.atmosphere.cloudCover, 0.f, 1.f); }
+
+unsigned makeMapTexture(const planet::air::Raster& r, bool mips, bool repeatU) {
+    const int format = r.channels == 4 ? RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 : RL_PIXELFORMAT_UNCOMPRESSED_GRAYSCALE;
+    const unsigned id = rlLoadTexture(r.px.data(), r.width, r.height, format, 1);
+    if (mips) { int n = 1; rlGenTextureMipmaps(id, r.width, r.height, format, &n); }
+    rlTextureParameters(id, RL_TEXTURE_MIN_FILTER, mips ? RL_TEXTURE_FILTER_MIP_LINEAR : RL_TEXTURE_FILTER_LINEAR);
+    rlTextureParameters(id, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
+    rlTextureParameters(id, RL_TEXTURE_WRAP_S, repeatU ? RL_TEXTURE_WRAP_REPEAT : RL_TEXTURE_WRAP_CLAMP);
+    rlTextureParameters(id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+    return id;
+}
+
+// The shader, the transmittance table and the maps, made at the first frame that needs them (and again when what they
+// are made from changes: the air's coefficients, the lights image, the cloud seed).
+void ensureAtmosphere(const Scene& s) {
+    AtmoGpu& g = gpu.atmo;
+    const Atmosphere& a = s.atmosphere;
+    if (!g.pass.id) {
+        g.pass = LoadShaderFromMemory(nullptr, (std::string(ATMOSPHERE_FS_A) + EARTH_SHARED_GLSL + ATMOSPHERE_FS_B).c_str());
+        if (!IsShaderValid(g.pass)) throw std::runtime_error("g3d: atmosphere shader compilation failed");
+    }
+    char key[96];
+    std::snprintf(key, sizeof key, "%.4f/%.4f/%.4f/%.0f", a.rayleigh, a.mie, a.ozone, a.height);
+    if (!g.trans || g.transKey != key) {
+        const planet::air::Table t = planet::air::transmittanceTable(planet::air::Optics::of(a));
+        if (g.trans) rlUnloadTexture(g.trans);
+        g.trans = rlLoadTexture(t.rgba.data(), t.width, t.height, RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32A32, 1);
+        rlTextureParameters(g.trans, RL_TEXTURE_MIN_FILTER, RL_TEXTURE_FILTER_LINEAR);
+        rlTextureParameters(g.trans, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
+        rlTextureParameters(g.trans, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_CLAMP);
+        rlTextureParameters(g.trans, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+        g.transKey = key;
+    }
+    if (!g.earth) g.earth = makeMapTexture(planet::air::earthAlbedo(4096), true, true);
+    if (!g.lights || g.lightsKey != a.lightsImage) {
+        if (g.lights) rlUnloadTexture(g.lights);
+        g.lights = makeMapTexture(planet::air::nightLights(4096, a.lightsImage), true, true);
+        g.lightsKey = a.lightsImage;
+    }
+    if (!g.colour && !g.colourTried && planet::earthdata::enabled()) {        // the picture of tools/fetch_geo.py earth, when it is there
+        g.colourTried = true;
+        const planet::air::Raster pic = planet::earthdata::colourPicture();
+        if (pic.width > 0) g.colour = makeMapTexture(pic, true, true);
+    }
+    const std::string ck = std::to_string(a.cloudSeed);
+    if (!g.cover || g.coverKey != ck) {
+        if (g.cover) rlUnloadTexture(g.cover);
+        g.cover = makeMapTexture(planet::air::cloudCover(2048, a.cloudSeed), false, true);
+        g.coverKey = ck;
+    }
+}
+
+// The surface uniforms of the lit shader, and the maps on their units, for this frame.
+void setEarthUniforms(const Scene& s) {
+    AtmoGpu& g = gpu.atmo;
+    const Atmosphere& a = s.atmosphere;
+    const Shader& sh = gpu.lit;
+    const AtmoSun sun = atmoSun(s);
+    const planet::air::Optics o = planet::air::Optics::of(a);
+    const planet::air::Rgb tau = o.rayleigh * planet::air::kRayleighHeight + o.mieExtinction * planet::air::kMieHeight + o.ozone * 15000.0;
+    { const float step = s.cutPaper.enabled ? std::max(s.cutPaper.layerStep, 0.f) : 0.f; SetShaderValue(sh, GetShaderLocation(sh, "earthPaperStep"), &step, SHADER_UNIFORM_FLOAT); }
+    const float wind = a.seaWind >= 0 ? a.seaWind : (s.weather.enabled ? s.weather.wind.speed : 6.f);
+    const float m2 = 0.003f + 0.00512f * wind;                       // Cox and Munk's mean square slope
+    shI(sh, "earthMap", EARTH_MAP_SLOT); shI(sh, "earthLights", EARTH_LIGHTS_SLOT); shI(sh, "cloudTex", CLOUD_COVER_SLOT);
+    shV3(sh, "earthCentre", a.frame.centre);
+    shV3(sh, "axE", a.frame.east); shV3(sh, "axU", a.frame.up); shV3(sh, "axS", a.frame.south);
+    shV3(sh, "earthSun", sun.dir);
+    shI(sh, "earthSunLight", sun.lightIndex);
+    shV3(sh, "earthTau", { (float)tau.r, (float)tau.g, (float)tau.b });
+    shF(sh, "earthRadius", (float)planet::radius);
+    shF(sh, "earthShin", std::clamp(2.f / m2 - 2.f, 20.f, 3000.f));
+    shF(sh, "earthGlint", std::max(a.glint, 0.f));
+    shF(sh, "earthAmb", std::max(a.groundAmbient, 0.f));
+    shI(sh, "earthCompare", a.compare);
+    shF(sh, "earthNight", std::max(a.nightLights, 0.f));
+    shF(sh, "cloudK", a.farClouds * farCloudFade(a));
+    shF(sh, "cloudCover", cloudCoverOf(s));
+    shF(sh, "cloudH", a.cloudHeight);
+    shF(sh, "earthTexel", (float)(2 * planet::kPi * planet::radius / 4096));
+    bindUnit(EARTH_MAP_SLOT, g.earth); bindUnit(EARTH_LIGHTS_SLOT, g.lights); bindUnit(CLOUD_COVER_SLOT, g.cover);
+    const bool colourOn = g.colour != 0 && planet::earthdata::enabled();
+    shI(sh, "earthColour", EARTH_COLOUR_SLOT); shF(sh, "earthColourOn", colourOn ? 1.f : 0.f);
+    bindUnit(EARTH_COLOUR_SLOT, colourOn ? g.colour : g.earth);
+    g.earthActive = true;
+}
+void releaseEarthUnits() {
+    for (int slot : { EARTH_MAP_SLOT, EARTH_LIGHTS_SLOT, CLOUD_COVER_SLOT, TRANS_SLOT, EARTH_COLOUR_SLOT }) bindUnit(slot, 0);
+    gpu.atmo.earthActive = false;
+}
+
+// Reads the opaque depth of the viewport (vx, vyGL, vw, vh) from `scene` into `out`, row 0 at the top (Scene::depthPicture).
+void readDepthPicture(DepthPicture& out, const DepthTarget& scene, const Camera& cam, int vx, int vyGL, int vw, int vh) {
+    using ReadPixels = void (*)(int, int, int, int, unsigned int, unsigned int, void*);
+    static const ReadPixels readPixels = (ReadPixels)rlGetProcAddress("glReadPixels");
+    out.valid = false;
+    if (!readPixels || vw <= 0 || vh <= 0) return;
+    rlEnableFramebuffer(scene.fbo);
+    std::vector<float> bottomUp((size_t)vw * (size_t)vh);
+    readPixels(vx, vyGL, vw, vh, 0x1902 /* GL_DEPTH_COMPONENT */, 0x1406 /* GL_FLOAT */, bottomUp.data());
+    out.depth.resize(bottomUp.size());
+    for (int y = 0; y < vh; y++) std::memcpy(&out.depth[(size_t)y * (size_t)vw], &bottomUp[(size_t)(vh - 1 - y) * (size_t)vw], sizeof(float) * (size_t)vw);
+    out.width = vw;
+    out.height = vh;
+    out.farPlane = cam.farPlane;
+    out.nearPlane = cam.nearPlane;
+    out.logarithmic = gpu.logDepth;
+    out.valid = true;
+}
+
+// The pass: over the finished opaque scene in `scene` (colour and depth) inside the viewport (vx, vyGL, vw, vh).
+void drawAtmosphere(const Scene& s, const Camera& cam, const DepthTarget& scene, int fbW, int fbH, int vx, int vyGL, int vw, int vh) {
+    AtmoGpu& g = gpu.atmo;
+    const Atmosphere& a = s.atmosphere;
+    const Shader& sh = g.pass;
+    const DepthTarget& copy = copyScene(scene);
+    const Vector3 look = Vector3Subtract(cam.target, cam.position);
+    const Vector3 fwd = Vector3Normalize(look);
+    const Vector3 right = Vector3Normalize(Vector3CrossProduct(fwd, safeUp(look, cam.upVector))), up = Vector3CrossProduct(right, fwd);
+    const float tanY = std::tan(cam.fov * 0.5f * DEG2RAD), aspect = (float)vw / (float)vh;
+    shV3(sh, "camFwd", fwd); shV3(sh, "camRight", right); shV3(sh, "camUp", up);
+    shV2(sh, "tanHalf", { tanY * aspect, tanY });
+    shV2(sh, "vpOrigin", { (float)vx, (float)vyGL });
+    shV2(sh, "vpSize", { (float)vw, (float)vh });
+    shV2(sh, "zNF", { cam.nearPlane, cam.farPlane });
+    shF(sh, "logFar", gpu.logDepth ? cam.farPlane : 0.f);
+    shF(sh, "planetR", (float)planet::radius);
+    shF(sh, "topH", std::max(a.height, 1000.f));
+    shF(sh, "camAlt", a.frame.altitude);
+    shV3(sh, "axE", a.frame.east); shV3(sh, "axU", a.frame.up); shV3(sh, "axS", a.frame.south);
+    const AtmoSun sun = atmoSun(s);
+    shV3(sh, "sunDir", sun.dir);
+    shV3(sh, "sunPhys", Vector3Scale(sun.light, PI));
+    shF(sh, "sunR", a.sunSize * DEG2RAD);
+    shF(sh, "glareK", a.glare);
+    shI(sh, "moonOn", a.moon && a.frame.hasMoon ? 1 : 0);
+    shV3(sh, "moonDir", Vector3Normalize(a.frame.moon));
+    shF(sh, "moonR", a.moonSize * DEG2RAD);
+    const planet::air::Optics o = planet::air::Optics::of(a);
+    shV3(sh, "betaR", { (float)o.rayleigh.r, (float)o.rayleigh.g, (float)o.rayleigh.b });
+    shV3(sh, "betaMs", { (float)o.mieScatter.r, (float)o.mieScatter.g, (float)o.mieScatter.b });
+    shV3(sh, "betaMe", { (float)o.mieExtinction.r, (float)o.mieExtinction.g, (float)o.mieExtinction.b });
+    shV3(sh, "betaO", { (float)o.ozone.r, (float)o.ozone.g, (float)o.ozone.b });
+    shF(sh, "mieG", (float)o.mieG);
+    shI(sh, "compare", a.compare);
+    shF(sh, "starK", a.stars);
+    shF(sh, "milkyK", a.milkyWay);
+    shF(sh, "exposure", a.exposure);
+    shF(sh, "skyGain", ATMOSPHERE_GAIN);
+    shV3(sh, "skyTint", { (float)planet::air::kSkyTint.r, (float)planet::air::kSkyTint.g, (float)planet::air::kSkyTint.b });
+    shF(sh, "cloudK", a.farClouds * farCloudFade(a));
+    shF(sh, "cloudCover", cloudCoverOf(s));
+    shF(sh, "cloudH", a.cloudHeight);
+    shI(sh, "sceneTex", REFR_COLOR_SLOT); shI(sh, "depthTex", DEPTH_SLOT); shI(sh, "transTex", TRANS_SLOT); shI(sh, "cloudTex", CLOUD_COVER_SLOT);
+    bindUnit(REFR_COLOR_SLOT, copy.color);
+    bindUnit(DEPTH_SLOT, copy.depth);
+    bindUnit(TRANS_SLOT, g.trans);
+    bindUnit(CLOUD_COVER_SLOT, g.cover);
+    cloudPass(sh, scene.fbo, vx, vyGL, vw, vh);
+    for (int slot : { REFR_COLOR_SLOT, DEPTH_SLOT, TRANS_SLOT, CLOUD_COVER_SLOT }) bindUnit(slot, 0);
+    rlEnableFramebuffer(scene.fbo);
+    rlViewport(0, 0, fbW, fbH);
+}
+
 // While the volumetric march has the fog, the scene is drawn without it (the march fogs the finished picture); released
 // before the march reads the scene's fog.
 struct FogHold {
@@ -5274,7 +5949,7 @@ bool validBody(const WaterBody& b) { return b.isRiver() || b.outline.size() >= 3
 // Whether a body can be on screen (its bounding circle against the view cone), and how far it is along the view.
 bool bodyInView(const WaterBody& b, const Camera& cam, float aspect, float* depth = nullptr) {
     const Vector4 e = b.extent();
-    const Vector3 c{ 0.5f * (e.x + e.z), b.level, 0.5f * (e.y + e.w) };
+    const Vector3 c{ 0.5f * (e.x + e.z) + b.anchor.x, b.level, 0.5f * (e.y + e.w) + b.anchor.y };
     const float r = 0.5f * std::hypot(e.z - e.x, e.w - e.y) + 1.f;
     const Matrix view = MatrixLookAt(cam.position, cam.target, safeUp(Vector3Subtract(cam.target, cam.position), cam.upVector));
     const Vector3 p = Vector3Transform(c, view);
@@ -5399,6 +6074,7 @@ void setBodyUniforms(const Scene& s, const Camera& cam, const BodyDraw& d) {
     const Vector4 shore{ std::max(b.edgeSoft, 0.f), std::max(b.foamWidth, 0.01f) * (0.4f + 0.6f * energy), std::clamp(b.shoreFoam, 0.f, 1.f), energy };
     const Vector4 flow{ std::max(b.flowPeriod, 0.2f), std::max(b.ripple, 0.f), std::max(b.rippleLength, 0.05f), b.isRiver() ? 1.f : 0.f };
     SetShaderValue(lit, GetShaderLocation(lit, "bodyShore"), &shore, SHADER_UNIFORM_VEC4);
+    SetShaderValue(lit, GetShaderLocation(lit, "bodyShift"), &b.anchor, SHADER_UNIFORM_VEC2);
     SetShaderValue(lit, GetShaderLocation(lit, "bodyFlow"), &flow, SHADER_UNIFORM_VEC4);
     { const int dbg = s.ground.debug; SetShaderValue(lit, GetShaderLocation(lit, "bodyDebug"), &dbg, SHADER_UNIFORM_INT); }
 }
@@ -5802,6 +6478,15 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         const float above = std::max(cam.position.y - s.water.level, 0.f);
         cam.farPlane = std::max(cam.farPlane, 1.5f * seaHorizon(above) + 500.f);
     }
+    useLogDepth(s.logDepth && !cam.orthographic);
+    const bool atmOn = atmosphereActive(s, cam);
+    gpu.atmo.earthActive = false;
+    if (atmOn) ensureAtmosphere(s);
+    if (gpu.logDepth) {                          // depth = log2(1 + w) * logC: the far plane is the 1.0 end of it
+        const float c = 1.f / std::log2(1.f + cam.farPlane);
+        SetShaderValue(gpu.lit, gpu.logC, &c, SHADER_UNIFORM_FLOAT);
+        SetShaderValue(gpu.gbuf, gpu.logCG, &c, SHADER_UNIFORM_FLOAT);
+    }
     std::vector<Item> items;
     std::vector<Emitting> emitters;
     const double ft = frameTime(t);              // particles follow motion-blur subframes
@@ -5862,7 +6547,9 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     const WetFrame wet = wetFrame(s);
     setWetUniforms(s, wet, precip);
     if (reflect) {
+        if (atmOn) setEarthUniforms(s);                 // the planet's ground is drawn in the mirror with its own shader too (without this it showed the picture times its uv-coded vertex colours)
         renderReflection(s, cam, *cull.mirror, rview, mirrorItems, shadows, envTex, scale, cloudsOn ? &cloudNow : nullptr, vw0, vh0);
+        if (atmOn) releaseEarthUnits();
         // The mirrored clouds use texture unit 7 (CLOUD_LOW_SLOT) and leave it empty, which is where the rain's depth map was bound for
         // the ground's shelter test: without this the whole ground read as sheltered and kept no snow (a water body was enough).
         setWetUniforms(s, wet, precip);
@@ -5882,7 +6569,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         if (off > std::atan(std::sqrt(tx * tx + ty * ty)) * RAD2DEG + 56.f) bow.strength = 0;     // the bow's whole ring lies behind the view
     }
     const bool volOn = volumetricActive(s, cam), aerialOn = aerialActive(s, cam);       // light in the air: both read the opaque depth
-    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
+    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn || s.depthPicture.want || s.cutPaper.enabled) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
         dofTarget = &sceneTarget(fbW, fbH);
         rlEnableFramebuffer(dofTarget->fbo);
         rlViewport(0, 0, fbW, fbH);
@@ -5914,11 +6601,12 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
 
     FogHold fogHold(s, volOn);                         // the march fogs the picture (drawAir): the surfaces carry none
     setSceneUniforms(s, cam, shadows, envTex, scale);
+    if (atmOn) setEarthUniforms(s);
     if (refractOn && s.water.enabled) { const int skipTint = 2; SetShaderValue(gpu.lit, gpu.W.refrMode, &skipTint, SHADER_UNIFORM_INT); }    // what is under the water is absorbed once, by the surface that looks through it
     bindUnit(SHADOW_SLOT, shadows.tiles.empty() ? 0 : gpu.atlasTex);
     bindUnit(ENV_SLOT, envTex.id);
     if (gpu.cl.shadowOn) bindUnit(CLOUD_SLOT, gpu.cl.shadowRT.texture.id);
-    if (envTex.id && (s.sky.enabled ? s.sky.show : s.showEnvironment)) drawSkybox(cam);
+    if (!atmOn && envTex.id && (s.sky.enabled ? s.sky.show : s.showEnvironment)) drawSkybox(cam);
     std::vector<Item> clear;
     for (Item& it : items) {
         if (opacityOf(it) < 1.f) {
@@ -6017,6 +6705,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     bindUnit(SHADOW_SLOT, 0);
     bindUnit(ENV_SLOT, 0);
     bindUnit(CLOUD_SLOT, 0);
+    releaseEarthUnits();
     bindUnit(WET_OCC_SLOT, 0);
     LineStyles styles;
     const DepthTarget* lt = nullptr;
@@ -6032,10 +6721,13 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     rlLoadIdentity();
     rlViewport(0, 0, fbW, fbH);
     fogHold.release();
+    if (dofTarget && s.depthPicture.want) readDepthPicture(s.depthPicture, *dofTarget, cam, vx, fbH - vy - vh, vw, vh);
+    if (dofTarget && atmOn) drawAtmosphere(s, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && (volOn || aerialOn)) drawAir(s, cam, shadows, envTex, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh, volOn, aerialOn);
     if (cloudsOn) drawClouds(s, cloudNow, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && bow.strength > 0.002f) drawRainbow(s, bow, cam, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
     if (dofTarget && !bolts.empty()) drawBolts(s, cam, bolts, *dofTarget, fbW, fbH, vx, fbH - vy - vh, vw, vh);
+    if (dofTarget && s.cutPaper.enabled) applyCutPaper(s, cam, *dofTarget, scale);
     if (lt && styles.table.size() > 1) {
         rlEnableFramebuffer(dofTarget ? dofTarget->fbo : target.id);
         compositeLines(s, cam, *lt, styles, vh, scale, t);
@@ -6958,6 +7650,10 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
     if (s.up) s.up(t, s);
     if (cam.up) cam.up(t, cam);
     for (Light& l : s.lights) if (l.up) l.up(t, l);
+    s.credit.shown = false;                              // the layers whose map data is on screen set it again below
+    s.credit.text.clear();
+    s.depthPicture.valid = false;                        // renderBody fills it again when it is asked for
+    if (s.relative) s.relative(t, s, cam);
     Cull cull;
     cull.cam = &cam;
     cull.floorY = s.cullFloor;
@@ -7013,6 +7709,21 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
         else vp = { c.o.x + vp.x * c.s, c.o.y + vp.y * c.s, vp.width * c.s, vp.height * c.s };
         renderBody(s, cam, vp, target, scale, t, cull);
     });
+    if (s.credit.enabled && s.credit.shown && !s.credit.text.empty()) {      // the map credit, wherever the layers' data is on screen
+        Rectangle vp = viewport;
+        if (vp.width <= 0 || vp.height <= 0) { const Vector2 cs = canvasSize(); vp = { 0, 0, cs.x / std::max(c.s, 1e-4f), cs.y / std::max(c.s, 1e-4f) }; }
+        const float size = std::max(8.f, s.credit.size * vp.height);
+        const Font font = fonts::ui();
+        const Vector2 at{ vp.x + s.credit.x * vp.width, vp.y + s.credit.y * vp.height };
+        dr::text(font, c, s.credit.text.c_str(), { at.x + 1, at.y + 1 }, size, 0, { 0, 0, 0, 150 }, 1.0, 1.0);
+        dr::text(font, c, s.credit.text.c_str(), at, size, 0, s.credit.color, 1.0, 1.0);
+    }
+    if (s.underlay || s.overlay) {                       // 2D work over the finished picture (planet rivers and borders, then the labels)
+        Rectangle vp = viewport;
+        if (vp.width <= 0 || vp.height <= 0) { const Vector2 cs = canvasSize(); vp = { 0, 0, cs.x / std::max(c.s, 1e-4f), cs.y / std::max(c.s, 1e-4f) }; }
+        if (s.underlay) s.underlay(t, s, c, vp);
+        if (s.overlay) s.overlay(t, s, c, vp);
+    }
 }
 
 } // namespace g3d

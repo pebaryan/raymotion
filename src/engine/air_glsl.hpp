@@ -13,7 +13,7 @@ const char* AIR_HEADER_GLSL = "#version 330\nout vec4 finalColor;\n";
 const char* AIR_COMMON_GLSL = R"(
 const float PI = 3.14159265;
 uniform vec3 camPos; uniform vec3 camFwd; uniform vec3 camRight; uniform vec3 camUp; uniform vec2 tanHalf;
-uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform vec2 lowSize;
+uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform vec2 lowSize; uniform float logFar;
 uniform sampler2D envMap; uniform int hasEnv; uniform int envLinear; uniform float envMaxLod;
 uniform float envIntensity; uniform float envRotation; uniform float backdropScale;
 uniform vec3 horizonFallback;
@@ -28,7 +28,7 @@ vec3 horizonColor(vec3 d) {
     if (hasEnv == 0) return horizonFallback;
     return env(normalize(vec3(d.x, 0.03 * length(d.xz), d.z) + vec3(1e-6, 0.0, 0.0)), max(envMaxLod - 7.0, 0.0)) * backdropScale;
 }
-float linz(float d) { return 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (d * 2.0 - 1.0) * (zNF.y - zNF.x)); }
+float linz(float d) { if (logFar > 0.0) return pow(1.0 + logFar, d) - 1.0; return 2.0 * zNF.x * zNF.y / (zNF.y + zNF.x - (d * 2.0 - 1.0) * (zNF.y - zNF.x)); }
 )";
 
 // The march, one fragment per low-resolution pixel. While it is on the lit shader draws no fog (the surfaces would carry

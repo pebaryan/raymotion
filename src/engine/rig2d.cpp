@@ -153,6 +153,15 @@ void drawTurnedFace(const Ctx& c, const FacePtr& f, const FaceState& st, Vector2
     drawSquashed(c, [&](Rectangle box) { f->draw(Ctx{}, box, st); }, at, angle, w, h, squash);
 }
 
+// A cap of hair's hairline (a sine of latitude) at longitude `lon`: it rises towards the brow
+// as the cap faces the viewer, is higher on one side (a swept parting) and breaks into
+// bangs that point down at their ends.
+float hairFrom(const Prim& p, float facing, float lon) {
+    const float front = std::sqrt(facing) * std::pow(std::max(0.f, std::sin(lon)), 2.5f);
+    const float bangs = -0.17f * std::pow(std::fabs(std::sin(lon * 3.0f + 0.6f)), 0.6f);
+    return p.from + (p.from2d - p.from) * front * (1.f - 0.3f * std::cos(lon)) + bangs * front;
+}
+
 struct Item {
     float depth;
     std::function<void()> draw;
@@ -216,6 +225,51 @@ void draw(const Ctx& c, const Character& ch, double s, const View2D& view) {
                 } });
                 continue;
             }
+            if (p.kind == Prim::Kind::Lock) {
+                // The silhouette of the swept volume: at each cross-section the points furthest
+                // to either side of the path as it runs on screen.
+                const LockShape shape = lockShape(p, pop, lockSway(ch, s, p), lockRings(p, 14), std::max(6, p.sides));
+                const Matrix& J = frames[(size_t)p.joint];
+                std::vector<Vector2> mid, left, right;
+                float depth = 0;
+                for (const Vector3& c3 : shape.centre) {
+                    const Vector3 w = Vector3Transform(c3, J);
+                    mid.push_back(project(view, w));
+                    depth += viewSpace(view, w).z;
+                }
+                depth = depth / (float)shape.centre.size() + p.depth2d;
+                for (int i = 0; i <= shape.rings; i++) {
+                    Vector2 d = Vector2Subtract(mid[(size_t)std::min(shape.rings, i + 1)], mid[(size_t)std::max(0, i - 1)]);
+                    d = Vector2Length(d) > 1e-3f ? Vector2Normalize(d) : Vector2{ 0, 1 };
+                    const Vector2 n{ -d.y, d.x };
+                    float lo = 0, hi = 0;
+                    Vector2 a = mid[(size_t)i], b = mid[(size_t)i];
+                    for (int k = 0; k < shape.sides; k++) {
+                        const Vector2 q = project(view, Vector3Transform(shape.ring[(size_t)(i * shape.sides + k)], J));
+                        const float u = Vector2DotProduct(Vector2Subtract(q, mid[(size_t)i]), n);
+                        if (u > hi) { hi = u; a = q; }
+                        if (u < lo) { lo = u; b = q; }
+                    }
+                    left.push_back(a);
+                    right.push_back(b);
+                }
+                std::vector<Vector2> outline = left;
+                outline.insert(outline.end(), right.rbegin(), right.rend());
+                Color col = paintColor(look, p);
+                if (view.shade && depth < chestDepth - now.build.torso.z * 0.3f) col = darker(col, 0.14f);
+                const float lum = (0.2126f * col.r + 0.7152f * col.g + 0.0722f * col.b) / 255.f;
+                Color streak = lum < 0.3f ? sheen(col) : darker(col, 0.28f);
+                streak.a = 150;
+                const std::vector<Vector2> strand(mid.begin() + 2, mid.end() - 4);
+                items.push_back({ depth, [outline, strand, col, streak, ink, lw, c]() {
+                    const vg::Path path = vg::Path::polyline(outline, true);
+                    vg::Style st = vg::Style::filled(col);
+                    if (lw > 0) st.stroke = ink;
+                    vg::draw(c, path, st);
+                    vg::stroke(c, vg::Path::polyline(strand, false), vg::Stroke(streak, std::max(1.5f, lw * 0.9f)));
+                } });
+                continue;
+            }
             const Matrix M = MatrixMultiply(primMatrix(p, pop), frames[(size_t)p.joint]);
             const Vector3 centre = Vector3Transform({ 0, 0, 0 }, M);
             const float depth = viewSpace(view, centre).z + p.depth2d;
@@ -241,16 +295,19 @@ void draw(const Ctx& c, const Character& ch, double s, const View2D& view) {
                 const float l1 = latTo(p);
                 // A cap of hair: as it faces the viewer its hairline rises towards `from2d` over
                 // the brow and falls back to `from` at the temples, so it arches.
-                float facing = 0;
+                float facing = 0, away = 0;
                 if (p.from2d >= -1) {
                     const Vector3 front = Vector3Subtract(viewSpace(view, Vector3Transform({ 0, 0, 1 }, M)), viewSpace(view, centre));
                     facing = std::max(0.f, front.z / std::max(1e-6f, Vector3Length(front)));
+                    // A scalp of locks reaches down to the nape as it turns its back, so no
+                    // straight edge crosses the back of the head.
+                    if (p.name == "scalp") away = std::clamp(-3 * front.z / std::max(1e-6f, Vector3Length(front)), 0.f, 1.f);
                 }
                 const int Q = facing > 0 ? 48 : 24;
                 for (int q = 0; q < Q; q++) {
                     const float lon = 2 * PI * q / Q;
                     Prim raised = p;
-                    raised.from = p.from + (p.from2d - p.from) * std::sqrt(facing) * std::pow(std::max(0.f, std::sin(lon)), 2.5f);
+                    raised.from = hairFrom(p, facing, lon) - 0.7f * away;
                     const float l0 = latFrom(raised);
                     for (int r = 0; r <= 10; r++) {
                         pts.push_back(project(view, Vector3Transform(superPoint(p, l0 + (l1 - l0) * r / 10, lon), M)));
@@ -264,6 +321,58 @@ void draw(const Ctx& c, const Character& ch, double s, const View2D& view) {
             if (!rim.empty())
                 outline = withHairline(outline, rim, rim.size() / 4,
                                        project(view, Vector3Transform({ 0, p.size.y / 2, 0 }, M)));
+            // A cap of hair is more than a dome: strands flow from a parting down to the
+            // hairline, and a crescent of light lies across the crown. Both follow the dome, so
+            // they turn with the head.
+            std::vector<std::vector<Vector2>> strands;
+            std::vector<Vector2> shine;
+            if (p.paint == Paint::Hair && p.from2d >= -1 && p.kind == Prim::Kind::Super && !rim.empty()) {
+                const Vector3 front = Vector3Subtract(viewSpace(view, Vector3Transform({ 0, 0, 1 }, M)), viewSpace(view, centre));
+                const float facing = std::max(0.f, front.z / std::max(1e-6f, Vector3Length(front)));
+                const float cz = viewSpace(view, centre).z;
+                const float l1 = latTo(p);
+                auto at = [&](float lat, float lon, bool& seen) {
+                    const Vector3 w = Vector3Transform(superPoint(p, lat, lon), M);
+                    if (viewSpace(view, w).z < cz + 0.004f) seen = false;
+                    return project(view, w);
+                };
+                auto hairLat = [&](float lon) {
+                    Prim r = p;
+                    r.from = hairFrom(p, facing, lon);
+                    return latFrom(r);
+                };
+                const float partLon = PI / 2 + 0.5f, partLat = l1 - 0.1f;
+                const int N = 9;
+                for (int i = 0; i < N; i++) {
+                    const float u = (float)i / (N - 1);
+                    const float endLon = PI / 2 + (u - 0.5f) * 2.1f;
+                    const float endLat = hairLat(endLon) + 0.02f;
+                    const float t0 = 0.12f + 0.16f * (float)((i * 5) % 3) / 2;
+                    std::vector<Vector2> run;
+                    for (int k = 0; k <= 14; k++) {
+                        const float t = t0 + (0.97f - t0) * k / 14;
+                        const float lat = partLat + (endLat - partLat) * t;
+                        const float lon = partLon + (endLon - partLon) * t + 0.22f * std::sin(PI * t) * (endLon > partLon ? -1.f : 1.f);
+                        bool seen = true;
+                        const Vector2 pt = at(lat, lon, seen);
+                        if (seen) run.push_back(pt);
+                        else { if (run.size() >= 2) strands.push_back(run); run.clear(); }
+                    }
+                    if (run.size() >= 2) strands.push_back(run);
+                }
+                bool whole = true;
+                std::vector<Vector2> up, down;
+                for (int k = 0; k <= 16; k++) {
+                    const float t = (float)k / 16, lon = PI / 2 + 0.05f + t * 1.15f, th = 0.2f * std::sin(PI * t);
+                    const float c0 = l1 - 0.78f - 0.1f * std::cos(PI * t);
+                    up.push_back(at(c0 + th / 2, lon, whole));
+                    down.push_back(at(c0 - th / 2, lon, whole));
+                }
+                if (whole) {
+                    shine = up;
+                    shine.insert(shine.end(), down.rbegin(), down.rend());
+                }
+            }
             // Outfit parts: the texture's rows as bands across the part (stripes stay stripes).
             std::vector<std::pair<std::vector<Vector2>, Color>> bands;
             if (p.paint == Paint::Outfit && look.outfit.sample && p.kind == Prim::Kind::Super && outline.size() >= 3) {
@@ -334,7 +443,9 @@ void draw(const Ctx& c, const Character& ch, double s, const View2D& view) {
                         };
                 }
             }
-            items.push_back({ depth, [outline, col, bands, ink, lw, label, c]() {
+            const float lum = (0.2126f * col.r + 0.7152f * col.g + 0.0722f * col.b) / 255.f;
+            const Color strandCol = lum < 0.3f ? [&] { Color h = sheen(col); h.a = 150; return h; }() : darker(col, 0.34f), shineCol = [&] { Color h = sheen(sheen(col)); h.a = 200; return h; }();
+            items.push_back({ depth, [outline, col, bands, ink, lw, label, c, strands, shine, strandCol, shineCol]() {
                 const vg::Path path = vg::Path::polyline(outline, true);
                 if (bands.empty()) {
                     vg::Style st = vg::Style::filled(col);
@@ -344,6 +455,11 @@ void draw(const Ctx& c, const Character& ch, double s, const View2D& view) {
                     for (const auto& [band, bc] : bands) vg::fill(c, vg::Path::polyline(band, true), bc);
                     if (lw > 0) vg::stroke(c, path, ink);
                 }
+                if (!strands.empty()) {
+                    const vg::Stroke sk(strandCol, std::max(1.5f, lw * 0.9f));
+                    for (const auto& run : strands) vg::stroke(c, vg::Path::polyline(run, false), sk);
+                }
+                if (shine.size() >= 3) vg::fill(c, vg::Path::polyline(shine, true), shineCol);
                 if (label) label();
             } });
             // The face is its own item, just over a cap of hair: in 3D the brow pokes through

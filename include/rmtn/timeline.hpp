@@ -375,6 +375,7 @@ struct Comp {
     std::string name;
     int w = 1920, h = 1080, fps = 30;
     bool music = false;
+    float songGain = 1.0f;                   // the procedural score is normalised to 0.85 of full scale, then scaled by this
     int duration = 0;                        // total frames
     int supersample = 2;                     // antialiasing: draw at w*N x h*N, box-filter down (1, 2 or 4)
     Color background{ 4, 4, 10, 255 };       // cleared before the timeline tree draws

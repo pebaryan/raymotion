@@ -2,6 +2,7 @@
 #include "rmtn/rig.hpp"
 #include "rmtn/draw.hpp"
 #include "rmtn/fonts.hpp"
+#include "rmtn/json.hpp"
 #include "rmtn/media.hpp"
 #include "rig_internal.hpp"
 #include <raymath.h>
@@ -481,6 +482,169 @@ Clip named(const std::string& n) {
 }
 } // namespace clips
 
+// ------------------------------------------------------------------ gestures
+std::vector<std::string> gestureNames() {
+    return { "open", "explain", "chest", "raise", "wide", "point", "chin", "shrug", "nod", "shake", "tilt" };
+}
+
+namespace {
+// Both arms' joints for a gesture at full strength. Hand targets hang off the shoulder and
+// scale with the arm, so every build reaches the same way.
+struct Held { Pose pose; bool left = false, right = false; };
+Held heldGesture(const Build& b, const std::string& name, Side side) {
+    Held h;
+    h.pose = clips::rest()(0);
+    const Frames f = solve(b, h.pose);
+    const Vector3 sh = position(f, Joint::ShoulderL);
+    const float L = b.upperArm + b.forearm, x = std::fabs(sh.x);
+    auto place = [&](Side s, Vector3 at, Vector3 fingers, Vector3 palm) {
+        if (s == Side::Right) { at.x = -at.x; fingers.x = -fingers.x; palm.x = -palm.x; }
+        h.pose = hand(b, h.pose, s, at, fingers, palm);
+        (s == Side::Left ? h.left : h.right) = true;
+    };
+    auto both = [&](Vector3 at, Vector3 fingers, Vector3 palm) {
+        place(Side::Left, at, fingers, palm);
+        place(Side::Right, at, fingers, palm);
+    };
+    if (name == "open") both({ x + 0.3f * L, sh.y - 0.55f * L, 0.55f * L }, { 0.5f, 0.15f, 0.85f }, { 0, 1, 0 });
+    else if (name == "explain") place(side, { x, sh.y - 0.35f * L, 0.7f * L }, { 0, 0.45f, 0.9f }, { -1, 0.3f, 0 });
+    else if (name == "chest") place(side, { 0.04f, sh.y - 0.25f * L, b.torso.z * 0.5f + b.hand * 0.55f }, { -1, 0.35f, 0 }, { 0, 0, -1 });
+    else if (name == "raise") place(side, { x + 0.35f * L, sh.y + 0.2f * L, 0.45f * L }, { 0, 1, 0.1f }, { 0, 0, 1 });
+    else if (name == "wide") both({ x + 0.75f * L, sh.y - 0.2f * L, 0.3f * L }, { 1, 0.2f, 0.25f }, { 0, 1, 0.2f });
+    else if (name == "point") place(side, { x * 0.7f, sh.y - 0.1f * L, 0.92f * L }, { 0, 0, 1 }, { -1, 0, 0 });
+    else if (name == "chin") place(side, { 0.05f, sh.y + b.neck, b.torso.z * 0.5f + b.head * 0.3f }, { -0.4f, 1, 0 }, { 0, 0, -1 });
+    else if (name == "shrug") {
+        h.pose[Joint::ShoulderL] = h.pose[Joint::ShoulderR] = { -10, 0, 28 };
+        h.pose[Joint::ElbowL] = h.pose[Joint::ElbowR] = { -75, 0, 25 };
+        h.left = h.right = true;
+    } else if (name != "nod" && name != "shake" && name != "tilt")
+        throw std::runtime_error("rig: unknown gesture \"" + name + "\"");
+    return h;
+}
+// 0 -> 1 from rest, running a little past before it settles.
+float settle(double u) {
+    if (u >= 1) return 1;
+    const float over = u > 0.55 ? std::sin(PI * (float)((u - 0.55) / 0.45)) : 0.f;
+    return smooth01(u) + 0.08f * over * over;
+}
+std::string bare(const std::string& word) {
+    std::string out;
+    for (const char c : word)
+        if (std::isalnum((unsigned char)c) || c == '\'' || c == '-') out += (char)std::tolower((unsigned char)c);
+    return out;
+}
+// The gesture a word calls for ("" = none).
+std::string gestureWord(const std::string& w) {
+    static const std::vector<std::string> me = { "i", "i'm", "i've", "me", "my", "mine" }, you = { "you", "your", "you're" },
+        all = { "all", "every", "everything", "everyone", "whole", "huge", "world" }, think = { "think", "maybe", "wonder", "perhaps" },
+        number = { "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen",
+                   "fourteen", "fifteen", "sixteen", "twenty", "thirty", "forty", "fifty", "hundred", "thousand", "million",
+                   "billion", "half", "first", "second", "third" };
+    auto in = [](const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); };
+    if (in(me, w)) return "chest";
+    if (in(you, w)) return "point";
+    if (in(all, w)) return "wide";
+    if (in(think, w)) return "chin";
+    if (in(number, w.substr(0, w.find('-'))) || std::any_of(w.begin(), w.end(), [](char c) { return std::isdigit((unsigned char)c); }))
+        return "raise";
+    return "";
+}
+} // namespace
+
+std::vector<Gesture> gesturesFor(const std::vector<TimedWord>& words, double offset, unsigned seed) {
+    std::vector<Gesture> out;
+    std::string previous;
+    size_t first = 0;
+    unsigned phrase = 0;
+    for (size_t i = 0; i < words.size(); i++) {
+        const std::string& t = words[i].text;
+        const char last = t.empty() ? 0 : t.back();
+        const bool ends = i + 1 == words.size() || words[i + 1].start - words[i].end > 0.25 ||
+                          std::string(".,;:?!").find(last) != std::string::npos;
+        if (!ends) continue;
+        const double from = words[first].start, to = words[i].end;
+        std::string name;
+        double cue = from;
+        // The strongest cue in the phrase wins ("half a megabyte in all": the arms, not the count).
+        int rank = 99;
+        for (size_t k = first; k <= i; k++) {
+            const std::string called = gestureWord(bare(words[k].text));
+            const int r = called == "chest" ? 0 : called == "wide" ? 1 : called == "point" ? 2 : called == "chin" ? 3 : called == "raise" ? 4 : 99;
+            if (r < rank) { rank = r; name = called; cue = words[k].start; }
+        }
+        if (name.empty() && last == '?') name = "shrug";
+        if (name == previous) { name.clear(); cue = from; }        // never the same one twice running
+        if (name.empty() && to - from >= 0.5) {
+            static const char* pool[] = { "open", "explain", "explain", "tilt" };
+            int k = (int)(rnd01(seed, phrase * 3ull) * 4) % 4;
+            while (pool[k] == previous) k = (k + 1) % 4;
+            name = pool[k];
+        }
+        if (!name.empty()) {
+            Gesture g;
+            g.name = name;
+            g.at = offset + cue - 0.35;                    // the hand arrives with the word, not after it
+            g.hold = std::max(0.3, to - cue + 0.1);
+            g.side = rnd01(seed, phrase * 3ull + 1) < 0.5 ? Side::Left : Side::Right;
+            for (size_t k = first; k <= i; k++) {
+                const double at = offset + words[k].start;
+                const bool stressed = words[k].end - words[k].start >= 0.3 || bare(words[k].text).size() >= 6;
+                if (stressed && (g.beats.empty() || at - g.beats.back() >= 0.45)) g.beats.push_back(at);
+            }
+            out.push_back(std::move(g));
+            previous = name;
+        }
+        first = i + 1;
+        phrase++;
+    }
+    return out;
+}
+
+namespace clips {
+Clip gestures(const Build& b, std::vector<Gesture> list, float energy) {
+    std::stable_sort(list.begin(), list.end(), [](const Gesture& a, const Gesture& c) { return a.at < c.at; });
+    std::vector<Held> held;
+    for (const Gesture& g : list) held.push_back(heldGesture(b, g.name, g.side));
+    const Clip base = idle(energy);
+    return [list, held, base, energy](double s) {
+        Pose p = base(s);
+        float headX = 0, headY = 0, headZ = 0;
+        for (size_t i = 0; i < list.size(); i++) {
+            const Gesture& g = list[i];
+            const double rise = 0.42, fall = 0.55, end = g.at + rise + g.hold;
+            if (s < g.at || s > end + fall) continue;
+            const float out = 1 - smooth01((s - end) / fall);
+            const float w = settle((s - g.at) / rise) * out, env = smooth01((s - g.at) / rise) * out;
+            auto arm = [&](Joint a, Joint c, Joint d) {
+                for (const Joint j : { a, c, d }) p[j] = lerp3(p[j], held[i].pose[j], w);
+            };
+            if (held[i].left) arm(Joint::ShoulderL, Joint::ElbowL, Joint::WristL);
+            if (held[i].right) arm(Joint::ShoulderR, Joint::ElbowR, Joint::WristR);
+            const float turn = g.side == Side::Left ? 1.f : -1.f;
+            if (g.name == "nod") headX += 11 * env * std::sin(TAU * 1.5f * (float)(s - g.at));
+            if (g.name == "shake") headY += 16 * env * std::sin(TAU * 1.6f * (float)(s - g.at));
+            if (g.name == "tilt" || g.name == "shrug" || g.name == "chin") headZ += 9 * turn * env;
+            if (g.name == "wide" || g.name == "raise") headX -= 4 * env;
+            for (const double beat : g.beats) {
+                const double d = s - beat + 0.1;            // the stroke lands on the word
+                if (d <= 0 || d >= 0.34) continue;
+                const float k = std::sin(PI * (float)(d / 0.34)) * env * std::min(1.5f, energy);
+                if (held[i].left) p[Joint::ElbowL].x += 9 * k;
+                if (held[i].right) p[Joint::ElbowR].x += 9 * k;
+                headX += 4 * k;
+            }
+        }
+        p[Joint::Head].x += headX;
+        p[Joint::Head].y += headY;
+        p[Joint::Head].z += headZ;
+        return p;
+    };
+}
+Clip talking(const Build& b, const std::vector<TimedWord>& words, double offset, unsigned seed, float energy) {
+    return gestures(b, gesturesFor(words, offset, seed), energy);
+}
+} // namespace clips
+
 float walkSpeed(const Build& b, float cadence) {
     const float leg = b.thigh + b.shin + b.ankle;
     return 2 * (2 * leg * std::sin(24 * DEG2RAD)) * cadence;
@@ -675,6 +839,80 @@ std::vector<std::pair<double, char>> visemes(const std::string& text, double fro
     out.push_back({ to, 'X' });
     return out;
 }
+
+std::vector<TimedWord> loadWords(const std::string& file, const std::string& clip) {
+    // Parsed once per file: a script may ask for the cues of every line on every frame.
+    static std::mutex mu;
+    static std::map<std::string, std::shared_ptr<const Json>> cache;
+    const std::string path = media::resolve(file);
+    std::shared_ptr<const Json> doc;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(path);
+        if (it == cache.end()) {
+            std::ifstream in(path, std::ios::binary);
+            if (!in) throw std::runtime_error("rig: cannot read words file: " + file);
+            std::stringstream ss;
+            ss << in.rdbuf();
+            it = cache.emplace(path, std::make_shared<const Json>(Json::parse(ss.str()))).first;
+        }
+        doc = it->second;
+    }
+    auto base = [](const std::string& s) { const size_t k = s.find_last_of("/\\"); return k == std::string::npos ? s : s.substr(k + 1); };
+    const Json* list = nullptr;
+    if (doc->isObject())
+        for (const auto& [key, value] : doc->asObject())
+            if (key == clip || base(key) == base(clip)) { list = &value; break; }
+    if (!list || !list->isArray()) throw std::runtime_error("rig: no words for clip '" + clip + "' in " + file);
+    std::vector<TimedWord> words;
+    for (const Json& item : list->asArray()) {
+        if (!item.isArray() || item.size() < 3 || !item[0].isString() || !item[1].isNumber() || !item[2].isNumber())
+            throw std::runtime_error("rig: a word entry must be [\"word\", start, end] in " + file);
+        words.push_back({ item[0].asString(), item[1].asNumber(), item[2].asNumber() });
+    }
+    return words;
+}
+
+std::vector<std::pair<double, char>> visemes(const std::vector<TimedWord>& words, double offset, double minShape) {
+    // How much a shape matters on screen: a closed mouth and a wide or pursed one read
+    // better than a half-open one, so they win when two shapes are too close together.
+    auto weight = [](char c) {
+        switch (c) {
+        case 'A': return 5;
+        case 'D': case 'F': case 'G': return 4;
+        case 'C': case 'E': return 3;
+        case 'H': return 2;
+        case 'B': return 1;
+        default: return 0;
+        }
+    };
+    constexpr double pause = 0.12;   // a gap longer than this shuts the mouth
+    std::vector<std::pair<double, char>> raw;
+    for (size_t i = 0; i < words.size(); i++) {
+        const TimedWord& w = words[i];
+        std::string letters;
+        for (char ch : w.text) if (std::isalpha((unsigned char)ch)) letters += ch;
+        if (letters.empty()) letters = "ah";                 // a number or symbol still has a voice
+        const double from = w.start + offset, to = std::max(w.end, w.start + 0.08) + offset;
+        auto cues = visemes(letters, from, to);
+        cues.pop_back();                                      // the closing X: decided by the gap below
+        raw.insert(raw.end(), cues.begin(), cues.end());
+        if (i + 1 == words.size() || words[i + 1].start - w.end > pause) raw.push_back({ to, 'X' });
+    }
+    std::vector<std::pair<double, char>> out;
+    for (const auto& [t, c] : raw) {
+        if (out.empty()) { out.push_back({ t, c }); continue; }
+        if (c == out.back().second) continue;
+        if (t - out.back().first < minShape) {
+            if (c == 'X') out.push_back({ out.back().first + minShape, c });   // never lose a closing rest
+            else if (weight(c) > weight(out.back().second)) out.back().second = c;
+            continue;
+        }
+        out.push_back({ t, c });
+    }
+    return out;
+}
+FaceTrack& FaceTrack::say(const std::vector<TimedWord>& words, double offset) { return mouths(visemes(words, offset)); }
 
 // ------------------------------------------------------------------ outfits
 Rectangle region(Region r) {
@@ -918,6 +1156,7 @@ std::string signature(const Look& l, const std::string& slot) {
         switch (p.paint) {
         case Paint::Skin: c = l.skin; break;
         case Paint::Hair: c = l.hairColor; break;
+        case Paint::HairLight: c = l.hairColor; o << "light"; break;
         case Paint::Shoes: c = l.shoes; break;
         case Paint::Accent: c = l.accent; break;
         case Paint::Metal: c = l.metal; break;

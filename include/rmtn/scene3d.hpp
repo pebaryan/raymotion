@@ -91,6 +91,8 @@ struct DynamicTexture {
     int width = 512, height = 512, supersample = 2;
     bool repeat = false;        // `draw` canvases clamp at the edge unless set (a tile, e.g. a facade)
     bool crisp = false;         // hard texels when magnified (mips when small), clamped at the edges: pixel art, atlases
+    unsigned version = 0;       // `make` textures: change it to have `make` called again before the next draw, whatever `every` says
+                                // (a texture that stands for something that changes rarely: make() may return an empty image to keep the last)
     bool mipmaps = false;       // `draw` canvases: mip chain and 16x anisotropic filtering (print that stays sharp at a slant and far away)
 };
 using DynamicTexturePtr = std::shared_ptr<DynamicTexture>;
@@ -162,6 +164,9 @@ struct Material {
     // (not blended), so leaf and grass cards sort and shadow like solid objects. Alpha is
     // raised with the texture's mip level so a card seen far away does not thin out.
     float alphaCutoff = 0;
+    // Thin out with distance (planet street layer): for 0 <= distFadeStart < distFadeEnd (view distance in metres) a fragment is dropped when
+    // its vertex alpha, read as a per-body hash in 0..1, is below the share (distance - start) / (end - start). End 0: off (vertex alpha is an opacity as before).
+    float distFadeStart = 0, distFadeEnd = 0;
     // Light through a thin surface (a leaf, a blade of grass, paper, a lampshade): a light
     // behind it, as seen from the camera, shows through in `translucencyColor` (multiplied by
     // the base colour), brightest when looking towards the light. 0 = opaque to light.
@@ -224,6 +229,16 @@ struct Material {
     // Wet and snowy weather (Scene::ground): false keeps this surface dry and bare under any weather
     // (glass, an interior, a painted sign). Standard materials that are lit only.
     bool weathering = true;
+
+    // The surface of a planet::World ground (planet.hpp): with Scene::atmosphere enabled the lit shader takes the
+    // colour, the sea's shine, the night lights and the cloud shadows per pixel from the planet's maps and the
+    // sphere's true normal, instead of the mesh's vertex colours. Off elsewhere.
+    bool earth = false;
+    // With `earth`: 0 the planet's global maps only (the polar ground); 1 a tile of planet::tiles (heights, biome by
+    // height and slope, snow, fine detail, the mesh's own normals); 2 a tile that also carries a picture of the
+    // ground in `dynamicMap` (alpha: where it covers), read with the grid indices in the vertex colour's red and green;
+    // 3 a tile whose `dynamicMap` holds the land share of the coast in its alpha (Natural Earth, planet::tiles::CoastScale).
+    int earthTile = 0;
 };
 
 // ------------------------------------------------------------------ instancing
@@ -899,6 +914,11 @@ struct WaterBody {
     // may fall along its path: `fall` metres of drop per metre of path, or `levels` (one absolute height per path
     // point, which wins). A river's reflection is drawn at `level`, so keep its drop to a few metres.
     float level = 0;
+    // Where the shape's own (x, z) origin lies in the scene: the mesh is made from the outline as given and drawn
+    // `anchor` further along x and z. Moving a body (or changing `level`) does not remake its mesh, and its waves,
+    // rain rings and shore foam stay on the shape's own ground, not on the scene's coordinates. A body that sits on a
+    // planet::World anchor (the camera-relative frame of docs/planet.md) is placed by it every frame.
+    Vector2 anchor{ 0, 0 };
     float fall = 0;
     std::vector<float> levels;
     // River flow: the speed along the path in metres a second at the middle of the channel (the banks flow at
@@ -1419,7 +1439,86 @@ struct AerialPerspective {
     float strength = 1;                 // 1: the green light is cut to 1/e (37%) over 30 km of sea-level air (red 1.3 times further, blue 1.7 times less); 0 none
 };
 
+// ------------------------------------------------------------------ atmosphere
+// The planet seen from orbit and the same sky seen from the ground (planet.hpp, docs/planet.md S2): single
+// scattering (Rayleigh, Mie, ozone) through a spherical atmosphere round the planet that planet::World puts at
+// (0, -(R + altitude), 0). One full-screen pass after the opaque scene: it multiplies the picture by the
+// air's transmittance and adds the light scattered into the ray, so the sky, the limb glow, the red terminator
+// and the haze on distant ground are one model. The sky behind it is a star field, a sun disc with glare and
+// an optional moon. Needs a planet::World (it fills `frame`) and Scene::logDepth (it decodes either depth).
+struct Atmosphere {
+    bool enabled = false;
+    // The air. 1 is the Earth's: Rayleigh scale height 8 km, Mie 1.2 km, ozone layer 25 km.
+    float rayleigh = 1, mie = 1, ozone = 1;
+    float mieG = 0.76f;                 // the aerosol's forward lobe
+    float height = 80000;               // metres: where the air ends (the shell's top)
+    float exposure = 1;                 // the scattered light's gain before tone mapping
+    Color sunColor{ 255, 250, 240, 255 };
+    // The sun's light is the scene's sun light (World::sunLight) when there is one, else sunColor x sunIntensity.
+    float sunIntensity = 1;
+    float sunSize = 0.27f;              // the disc's angular radius, degrees (0: no disc)
+    float glare = 1;                    // the soft glare round the sun
+    float stars = 1;                    // 0 none; the star field's brightness
+    float milkyWay = 1;
+    bool moon = false;                  // the Moon where planet::World::moon puts it
+    float moonSize = 0.26f;             // angular radius, degrees
+    float nightLights = 1;              // the cities' lights on the dark side (0: none)
+    float groundAmbient = 0;            // 1: the ground also takes the scene's hemisphere light once the sun is down (the street layer sets it; 0 keeps the planet's own look)
+    std::string lightsImage;            // an equirectangular picture that replaces the cities' lights (its luminance)
+    float glint = 1;                    // the sea's shine: the sun's reflection. 0: none
+    float seaWind = -1;                 // m/s that roughens the sea (-1: the weather's wind if there is one, else 6)
+    float farClouds = 1;                // the cloud shell seen from far away (0: none): cover x this
+    float cloudCover = 0.5f;            // 0..1, the share of the globe under cloud (the weather's cover when it is enabled)
+    unsigned cloudSeed = 1;
+    float cloudHeight = 2000;           // metres
+    // The far clouds give way to the volumetric ones (Scene::clouds) between these altitudes of the camera, metres.
+    float farCloudsFrom = 150000, farCloudsTo = 60000;
+
+    // Comparison switches for the tests, to show what a check guards: 1 the night lights ignore the terminator, 3 the stars
+    // do not fade as the sky brightens, 4 the volumetric clouds read the log depth as an ordinary one.
+    int compare = 0;
+
+    // Set by planet::World every frame (leave alone).
+    struct Frame {
+        bool valid = false;
+        Vector3 centre{ 0, 0, 0 };      // the planet's centre in the render frame
+        float altitude = 0;             // of the camera above the sphere
+        Vector3 east{ 1, 0, 0 }, up{ 0, 1, 0 }, south{ 0, 0, 1 };   // the render frame's axes as ECEF unit vectors
+        bool hasSun = false;
+        int sunLight = -1;              // the scene light that is the sun (its colour x intensity is the sun's)
+        Vector3 sun{ 0, 1, 0 };         // towards the sun, render frame
+        bool hasMoon = false;
+        Vector3 moon{ 0, 1, 0 };        // towards the Moon, render frame
+        Vector2 pattern{ 0, 0 };        // where the camera is on the ground in the volumetric clouds' pattern (metres)
+        // The air's own colours for the volumetric clouds (display colours): the sky overhead, round the horizon, the haze
+        // towards the sun, and the sun through the air. Valid when `sky` is true.
+        bool sky = false;
+        Color zenith{ 0, 0, 0, 255 }, horizon{ 0, 0, 0, 255 }, haze{ 0, 0, 0, 255 }, sunColor{ 255, 255, 255, 255 };
+    } frame;
+};
+
 // ------------------------------------------------------------------ scenes
+// The opaque scene's depth buffer as the CPU sees it: one value 0..1 per pixel of the viewport, row 0 at the top, as the
+// scene wrote it (a logarithmic depth when `logarithmic`). Scene::depthPicture is filled each frame when `want` is set;
+// overlays (planet labels) use it to hide what stands behind a building or a hill.
+struct DepthPicture {
+    bool want = false;                  // set by the caller: read the depth back each frame (costs one read of the viewport)
+    bool valid = false;                 // set by the renderer: `depth` holds this frame's picture
+    int width = 0, height = 0;          // framebuffer pixels of the viewport
+    float farPlane = 1, nearPlane = 0.05f;
+    bool logarithmic = false;           // depth = log2(1 + w) / log2(1 + far); else an ordinary perspective depth
+    std::vector<float> depth;
+    // The distance along the view axis (metres) that pixel (x, y) shows; 1e30 where nothing was drawn.
+    double distance(int x, int y) const {
+        if (!valid || x < 0 || y < 0 || x >= width || y >= height) return 1e30;
+        const double d = depth[(size_t)y * (size_t)width + (size_t)x];
+        if (d >= 0.999999) return 1e30;
+        if (logarithmic) return std::pow(1.0 + (double)farPlane, d) - 1.0;
+        const double n = nearPlane, f = farPlane, zn = 2.0 * d - 1.0;       // GL window depth -> eye distance
+        return 2.0 * n * f / (f + n - zn * (f - n));
+    }
+};
+
 struct Scene {
     Camera camera;
     std::vector<std::unique_ptr<Object3D>> objects;
@@ -1472,6 +1571,19 @@ struct Scene {
     Lightning lightning;            // bolts, the flash they make, and the clouds lit from inside (lightning.enabled)
     Volumetric volumetric;          // sun shafts in the fog (volumetric.quality, Off by default)
     AerialPerspective aerial;       // distant land fades blue (aerial.enabled, off by default)
+    Atmosphere atmosphere;          // the planet's air, sky and stars (atmosphere.enabled; needs planet::World)
+    // A credit line drawn over the picture, for data that must be acknowledged (OpenStreetMap: "(c) OpenStreetMap
+    // contributors"). The planet's street and tile layers set `text` and `shown` each frame while their map data is on
+    // screen; it is drawn automatically at the bottom right unless `enabled` is false, and moves with `x`, `y`, `size`.
+    // It is on by default and goes away only when the script asks (planetCredit).
+    struct Credit {
+        bool enabled = true;        // false: nothing is drawn (the caller shows the credit some other way)
+        bool shown = false;         // set each frame by the layers whose data is on screen
+        std::string text;           // what the layers set
+        float x = 0.985f, y = 0.975f;   // where the line's right end and bottom lie, as fractions of the viewport
+        float size = 0.018f;        // text height as a fraction of the viewport height
+        Color color{ 255, 255, 255, 235 };
+    } credit;
     // With weather enabled the haze sets the fog: exponential, density from the haze, taking the
     // sky's colour (fogMode, fogDensity and fogFromSky are replaced; fogHeight and fogFalloff stay).
     // true keeps the scene's own fog.
@@ -1481,6 +1593,26 @@ struct Scene {
     // view. It assumes shadows land no lower than this y, so it needs only follow the light
     // down to here. Scenes whose shadowed lights are not all directional are never culled.
     float cullFloor = 0;
+
+    // Planet scale (planet.hpp). logDepth: the lit programs write a logarithmic depth, depth = log2(1 + w) /
+    // log2(1 + farPlane) per fragment, so one frame holds 0.05 m and 10 000 km without z-fighting. The ordinary
+    // depth buffer cannot: at 4 km with a 0.05 m near plane one 24-bit step is about 20 m. Costs early-z on the
+    // scene's lit passes, and the passes that read the depth buffer as a linear one (depth of field, ink lines,
+    // clouds, aerial perspective, volumetric fog, water refraction, the rainbow, wet-ground reflections) and
+    // billboards and particles that test against it are wrong with it: leave them off in such a scene.
+    // Ignored with an orthographic camera.
+    bool logDepth = false;
+    // Runs inside render() after `up`, the camera's `up` and the lights' `up`, before the objects' own `up`:
+    // planet::World uses it to put the camera at the origin and every anchored object where it lies relative
+    // to the camera, in float, from double positions. `cam` is the camera about to be drawn.
+    std::function<void(int t, Scene& self, Camera& cam)> relative;
+    // A 2D drawing made after the scene and its credit line, in the composition's pixels: `viewport` is where the scene
+    // is drawn. planet::labels uses it for the map labels. With `depthPicture.want` the opaque depth of this frame is
+    // in `depthPicture` when it runs.
+    std::function<void(int t, Scene& self, const Ctx& c, Rectangle viewport)> overlay;
+    // The same, drawn just before `overlay`, so that it lies under it: planet::lines puts rivers and borders here, under the labels.
+    std::function<void(int t, Scene& self, const Ctx& c, Rectangle viewport)> underlay;
+    DepthPicture depthPicture;
 
     // Ink lines found in screen space from depth, normals and object boundaries: outer
     // silhouettes, inner contours where a surface passes in front of itself, and creases.
@@ -1496,6 +1628,22 @@ struct Scene {
         float wobbleScale = 60;     // composition px per wobble wave
         int boilEvery = 2;          // frames per wobble pattern ("on twos"); 0 = never changes
     } lines;
+    // The cut-paper filter: the finished 3D picture re-cut as layered paper, whatever drew it (grass, leaves, the planet,
+    // clouds, meshes). Each patch of the picture is flattened to one colour (a Kuwahara filter, `flatten` px), its
+    // lightness stepped into `levels` flat tones, nearer layers throw a small shadow on those behind (`shadow`, reaching
+    // `reach` px), and a still paper grain is laid over it. On the planet's ground it also cuts the terrain into contour
+    // layers `layerStep` metres apart. A function of the frame's own pixels and depth: nothing accumulates. The grain is
+    // fixed to the screen. 2D drawn after the scene is not touched.
+    struct CutPaper {
+        bool enabled = false;
+        float flatten = 4;          // composition px (0 = no flattening)
+        int levels = 7;             // lightness steps (0 = none)
+        float shadow = 0.35f;       // how dark a layer's shadow is, 0..1
+        float reach = 5;            // composition px the shadow falls
+        float grain = 0.05f;        // paper grain, 0..1
+        float lift = 0.12f;         // raises the darks: paper in shade is never black, 0..0.5
+        float layerStep = 80;       // metres between the planet's contour layers close up (thicker further off; 0 = none)
+    } cutPaper;
     std::function<void(int t, Scene& self)> up;
 
     Object3D* add(GeometryPtr g, Material m = {});

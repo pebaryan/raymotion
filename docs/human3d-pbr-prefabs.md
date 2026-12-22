@@ -46,3 +46,29 @@ cmake --build build --target raymotion_human3d_tests --config Release
 .\build\raymotion_human3d_tests.exe --preview out\human3d-previews
 python tools/render_human3d_pbr_sheet.py
 ```
+
+## Speaking humans
+
+A human can have a painted face that speaks. Without one, the head keeps its two dot eyes and
+costs nothing extra.
+
+```cpp
+human3d::Voice voice;
+voice.track = track;     // std::shared_ptr<const rig::FaceTrack>: expressions, gaze, blinks, mouth shapes
+voice.fps = 30;          // the scene's frame rate
+auto* teacher = human3d::add(*scene, human3d::Role::Teacher, voice);
+```
+
+The head is drawn into a 512 px texture every frame (`rig::simpleFace()` unless `voice.face` is
+set) and projected onto the front of the head as the rig characters' heads are. The dot eyes are
+left out, and the nose sits a little higher and smaller so the mouth below it shows. `voice.box`
+moves or resizes the features on the head (0..1, default `{0.18, 0.26, 0.64, 0.58}`).
+
+In a scene description the `human` prefab takes the same face keys as a `character` prefab:
+`expressions`, `gaze`, `blinks`, `mouths`, `speech`, `speechWords` (see
+`rig::visemesWords` in `scripting.md`), `faceSeed` and `faceBox`.
+
+```json
+{"prefab": {"type": "human", "kind": "human-teacher",
+            "speechWords": [{"file": "words.json", "clip": "line.wav", "offset": 1.0}]}}
+```

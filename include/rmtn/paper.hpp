@@ -281,6 +281,28 @@ float paperTransmission(float thickness);
 // first use, at draw time.
 DynamicTexturePtr paperFibreMap();
 
+// ------------------------------------------------------------------ the paper look for a whole scene
+// Makes every ordinary mesh in a scene look like cut card: matte (roughness up, metal and reflections down), flat lighting steps
+// like layered card (Toon shading with a few soft bands, no hard highlight), a faint paper tooth, and a hand-cut ink
+// outline round the shapes (Scene::lines, with a little wobble). Meant for scenes not built of Sheets: the planet, the city, the
+// vegetation. Call it AFTER the scene is built (a script rebuilds its scene every frame, so it calls this every frame).
+// Left alone: unlit and see-through materials, the planet's earth surface, shadow stand-ins, model files (their own materials),
+// grass fields and instances (their own shaders), objects that are already paper (Sheets), and materials with a
+// shading of their own (toon, gooch, hatch). A scene with grass fields or instanced trees gets no ink outlines (they would cover every blade). Returns how many materials it changed. Throws std::invalid_argument for a negative number.
+struct ScenePaperLook {
+    int bands = 3;                  // lighting steps (0 = keep the materials' own shading)
+    float softness = 0.12f;         // each step's edge, as a share of the light range (0.03 = crisp)
+    float fibre = 0.25f;            // normal-map strength of the paper tooth (0 = none)
+    float tile = 6;                 // repeats of the tooth across a mesh's uv
+    float matte = 0.9f;             // roughness at least this (0..1)
+    bool lines = true;              // ink outlines
+    Color lineColor{ 58, 46, 48, 255 };
+    float lineWidth = 1.6f;         // composition px
+    float wobble = 0.8f;            // composition px of hand-cut waver
+    bool cut = true;                // Scene::cutPaper: the picture re-cut as layers (flat patches, tones, shadows, grain; planet contours)
+};
+int applyScenePaperLook(Scene& scene, const ScenePaperLook& look = {});
+
 // Makes `o` a sheet: three children (front face, back face, edge strips) that follow the fold
 // angles each frame (running s->up first). Throws std::invalid_argument for a sheet that
 // cannot be built. addSheet adds a new group to the scene (or to `parent`) and returns it.

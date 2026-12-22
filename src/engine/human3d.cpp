@@ -1,4 +1,5 @@
 #include "rmtn/human3d.hpp"
+#include "rig_internal.hpp"
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -89,7 +90,39 @@ Profile profile(Role role) {
     }
 }
 
-void baseHuman(g3d::Object3D& g, const Profile& p) {
+// A unit sphere whose texture coordinates are the front view (x, y) of the point, as the rig's
+// head: a face painted in 0..1 lands on the front and the back of the head is plain skin.
+g3d::GeometryPtr faceHeadGeometry() {
+    auto geometry = g3d::Geometry::sphere(1, 24, 36);
+    geometry->update([](Mesh& m) {
+        for (int i = 0; i < m.vertexCount; i++) {
+            const float x = m.vertices[3 * i], y = m.vertices[3 * i + 1], z = m.vertices[3 * i + 2];
+            const bool back = z < -0.05f;
+            m.texcoords[2 * i] = back ? 0.004f : 0.5f + 0.5f * x;
+            m.texcoords[2 * i + 1] = back ? 0.004f : 0.5f - 0.5f * y;
+        }
+    }, g3d::Geometry::TexcoordBuffer);
+    return geometry;
+}
+
+g3d::DynamicTexturePtr faceTexture(const Voice& voice, Color skin) {
+    auto tex = std::make_shared<g3d::DynamicTexture>();
+    tex->width = tex->height = 512;
+    tex->supersample = 1;
+    const rig::FacePtr face = voice.face ? voice.face : rig::simpleFace();
+    const auto track = voice.track ? voice.track : std::make_shared<const rig::FaceTrack>();
+    const Rectangle box = voice.box;
+    const double fps = std::max(1, voice.fps);
+    tex->draw = [face, track, box, skin, fps](const Ctx& c, int t) {
+        vg::fill(c, vg::Path::rect({ 0, 0, 512, 512 }), skin);
+        rig::FaceState st = track->at((double)t / fps);
+        st.skin = skin;
+        face->draw(c, { box.x * 512, box.y * 512, box.width * 512, box.height * 512 }, st);
+    };
+    return tex;
+}
+
+void baseHuman(g3d::Object3D& g, const Profile& p, const Voice* voice = nullptr) {
     // Approximately 1.78 m before the role's uniform height scale.
     for (int sx : { -1, 1 }) {
         const std::string side = sx < 0 ? "left" : "right";
@@ -103,15 +136,24 @@ void baseHuman(g3d::Object3D& g, const Profile& p) {
     ellipsoid(g, "pelvis", { .222f, .16f, .147f }, p.trousers, { 0, .94f, 0 });
     ellipsoid(g, "torso", { .245f, .34f, .150f }, p.top, { 0, 1.19f, 0 });
     ellipsoid(g, "neck", { .068f, .085f, .065f }, p.skin, { 0, 1.505f, 0 });
-    ellipsoid(g, "head", { .137f, .174f, .125f }, p.skin, { 0, 1.642f, 0 });
+    if (voice) {
+        g3d::Material head = p.skin;
+        head.dynamicMap = faceTexture(*voice, p.skin.color);
+        head.color = WHITE;
+        auto* n = part(g, "head", faceHeadGeometry(), head, { 0, 1.642f, 0 });
+        n->scale = { .137f, .174f, .125f };
+    } else {
+        ellipsoid(g, "head", { .137f, .174f, .125f }, p.skin, { 0, 1.642f, 0 });
+    }
     ellipsoid(g, "hair-cap", { .143f, .074f, .129f }, p.hair, { 0, 1.769f, -.005f });
     ellipsoid(g, "hair-fringe", { .131f, .034f, .063f }, p.hair, { 0, 1.737f, .083f });
     for (int sx : { -1, 1 }) {
         const std::string side = sx < 0 ? "left" : "right";
         ellipsoid(g, side + "-ear", { .025f, .050f, .027f }, p.skin,
                   { sx * .140f, 1.64f, 0 });
-        ellipsoid(g, side + "-eye", { .010f, .008f, .006f }, hairDark,
-                  { sx * .052f, 1.664f, .120f });
+        if (!voice)
+            ellipsoid(g, side + "-eye", { .010f, .008f, .006f }, hairDark,
+                      { sx * .052f, 1.664f, .120f });
         auto* arm = g.add();
         arm->name = side + "-arm";
         arm->position = { sx * .248f, 1.417f, 0 };
@@ -121,7 +163,9 @@ void baseHuman(g3d::Object3D& g, const Profile& p) {
         ellipsoid(*arm, side + "-hand", { .052f, .077f, .048f }, p.skin,
                   { sx * .049f, -.438f, .012f });
     }
-    ellipsoid(g, "nose", { .021f, .025f, .024f }, p.skin, { 0, 1.615f, .128f });
+    // a speaking face paints its own mouth below the nose, so the nose rides a little higher and smaller
+    if (voice) ellipsoid(g, "nose", { .017f, .020f, .020f }, p.skin, { 0, 1.633f, .126f });
+    else ellipsoid(g, "nose", { .021f, .025f, .024f }, p.skin, { 0, 1.615f, .128f });
 }
 
 void backpack(g3d::Object3D& g, g3d::Material material) {
@@ -259,9 +303,9 @@ void roleDetails(g3d::Object3D& g, Role role) {
     }
 }
 
-void build(g3d::Object3D& group, Role role) {
+void build(g3d::Object3D& group, Role role, const Voice* voice = nullptr) {
     Profile p = profile(role);
-    baseHuman(group, p);
+    baseHuman(group, p, voice);
     roleDetails(group, role);
     group.scale = { p.height, p.height, p.height };
 }
@@ -297,6 +341,20 @@ g3d::Object3D* add(g3d::Scene& scene, Role role) {
     auto* root = scene.add();
     root->name = name(role);
     build(*root, role);
+    return root;
+}
+
+g3d::Object3D* add(g3d::Object3D& parent, Role role, const Voice& voice) {
+    auto* root = parent.add();
+    root->name = name(role);
+    build(*root, role, &voice);
+    return root;
+}
+
+g3d::Object3D* add(g3d::Scene& scene, Role role, const Voice& voice) {
+    auto* root = scene.add();
+    root->name = name(role);
+    build(*root, role, &voice);
     return root;
 }
 

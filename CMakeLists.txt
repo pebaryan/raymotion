@@ -75,10 +75,21 @@ add_library(rmtn_engine STATIC
   src/engine/scene3d.cpp
   src/engine/spritestack.cpp
   src/engine/paper.cpp
+  src/engine/planet.cpp
+  src/engine/planet_tiles.cpp
+  src/engine/planet_street.cpp
+  src/engine/planet_street_layer.cpp
+  src/engine/planet_labels.cpp
+  src/engine/planet_earth.cpp
+  src/engine/planet_lines.cpp
+  src/engine/planet_flight.cpp
+  src/engine/atmosphere.cpp
   src/engine/paper_look.cpp
   src/engine/popup.cpp
+  src/engine/popup_book.cpp
   src/engine/papercraft.cpp
   src/engine/paper_prefabs.cpp
+  src/engine/paper_world.cpp
   src/engine/weather.cpp
   src/engine/waterbody.cpp
   src/engine/wake.cpp
@@ -137,6 +148,9 @@ add_library(rmtn_engine STATIC
   src/engine/icons.cpp
   src/engine/flags.cpp
   src/engine/geo.cpp
+  src/engine/geo_scale.cpp
+  src/engine/geo_mvt.cpp
+  src/engine/geo_archive.cpp
   src/engine/geomap.cpp
   src/engine/city.cpp
   src/engine/globe.cpp
@@ -221,6 +235,7 @@ if(RAYMOTION_BUILD_EXAMPLES)
     examples/showcase/far_and_near.cpp
     examples/showcase/weather_day.cpp
     examples/showcase/spritestack_demo.cpp
+    examples/showcase/popup_book_demo.cpp
     examples/showcase/diagrams.cpp
     examples/showcase/particles.cpp
     examples/showcase/particles3d.cpp
@@ -326,6 +341,9 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   target_link_libraries(raymotion_paper_tests PRIVATE rmtn_engine)
   add_test(NAME paper COMMAND raymotion_paper_tests)
   set_tests_properties(paper PROPERTIES LABELS gl SKIP_RETURN_CODE 77)
+  add_executable(raymotion_paper_world_tests tests/paper_world_tests.cpp)
+  target_link_libraries(raymotion_paper_world_tests PRIVATE rmtn_engine)
+  add_test(NAME paper_world COMMAND raymotion_paper_world_tests)
   add_executable(raymotion_subtitle_tests tests/subtitle_tests.cpp)
   target_link_libraries(raymotion_subtitle_tests PRIVATE rmtn_engine)
   add_test(NAME subtitles COMMAND raymotion_subtitle_tests)
@@ -335,6 +353,12 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   add_executable(raymotion_geo_tests tests/geo_tests.cpp)
   target_link_libraries(raymotion_geo_tests PRIVATE rmtn_engine)
   add_test(NAME geo COMMAND raymotion_geo_tests)
+
+  # S4 (0.16): vector tiles (MVT, PMTiles, MBTiles), the three Natural Earth scales and the Vienna sample. No window needed.
+  add_executable(raymotion_geodata_tests tests/geodata_tests.cpp)
+  target_link_libraries(raymotion_geodata_tests PRIVATE rmtn_engine)
+  add_test(NAME geodata COMMAND raymotion_geodata_tests)
+  set_tests_properties(geodata PROPERTIES TIMEOUT 300)
   add_executable(raymotion_city_tests tests/city_tests.cpp)
   target_link_libraries(raymotion_city_tests PRIVATE rmtn_engine)
   add_test(NAME city COMMAND raymotion_city_tests)
@@ -381,6 +405,25 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   target_link_libraries(raymotion_scene3d_tests PRIVATE rmtn_engine)
   add_test(NAME scene3d COMMAND raymotion_scene3d_tests)
   set_tests_properties(scene3d PROPERTIES TIMEOUT 3600)   # 20-30 min under Mesa's llvmpipe on the Linux runners
+
+  # S1 (0.16): double-precision planet, camera-relative rendering, logarithmic depth. The CPU half needs no
+  # window; the rendered half skips itself without one.
+  add_executable(raymotion_planet_tests tests/planet_tests.cpp)
+  target_link_libraries(raymotion_planet_tests PRIVATE rmtn_engine)
+  add_test(NAME planet COMMAND raymotion_planet_tests)
+  set_tests_properties(planet PROPERTIES LABELS gl SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # S6 (0.16): map labels with collision and fade. The layout checks need no window; the occlusion and picture checks skip without one.
+  add_executable(raymotion_label_tests tests/label_tests.cpp)
+  target_link_libraries(raymotion_label_tests PRIVATE rmtn_engine)
+  add_test(NAME labels COMMAND raymotion_label_tests)
+  set_tests_properties(labels PROPERTIES LABELS gl SKIP_RETURN_CODE 77 TIMEOUT 600)
+
+  # S7 (0.16): the flight from orbit to the street. Path maths only, no window needed.
+  add_executable(raymotion_flight_tests tests/flight_tests.cpp)
+  target_link_libraries(raymotion_flight_tests PRIVATE rmtn_engine)
+  add_test(NAME flight COMMAND raymotion_flight_tests)
+  set_tests_properties(flight PROPERTIES TIMEOUT 300)
 
   add_executable(raymotion_weather_tests tests/weather_tests.cpp)
   target_link_libraries(raymotion_weather_tests PRIVATE rmtn_engine)
