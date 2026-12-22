@@ -2,6 +2,7 @@
 // command text-to-speech hook (see rmtn/subtitles.hpp).
 #include "rmtn/subtitles.hpp"
 #include "rmtn/draw.hpp"
+#include "rmtn/json.hpp"
 #include "rmtn/fonts.hpp"
 #include "rmtn/media.hpp"
 #include "rmtn/render.hpp"
@@ -13,6 +14,9 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <memory>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 
@@ -95,6 +99,62 @@ std::string normal(const std::string& s) {
     return out;
 }
 
+// Characters, not bytes: UTF-8 continuation bytes are not counted.
+int length(const std::string& s) {
+    int n = 0;
+    for (unsigned char ch : s) n += (ch & 0xC0) != 0x80;
+    return n;
+}
+
+bool endsWith(const std::string& word, const char* marks) {
+    size_t i = word.size();
+    while (i > 0 && (word[i - 1] == '"' || word[i - 1] == '\'' || word[i - 1] == ')')) i--;
+    return i > 0 && std::strchr(marks, word[i - 1]) != nullptr;
+}
+
+// Greedy line count of words [a, b) at `width` characters.
+int lineCount(const std::vector<Word>& w, size_t a, size_t b, int width) {
+    int lines = 1, used = 0;
+    for (size_t i = a; i < b; i++) {
+        const int n = length(w[i].text);
+        if (used && used + 1 + n > width) { lines++; used = n; }
+        else used += (used ? 1 : 0) + n;
+    }
+    return lines;
+}
+
+// The cue's text, broken into the fewest lines and those as even as they can be.
+std::string wrapped(const std::vector<Word>& w, size_t a, size_t b, const CueOptions& o) {
+    const int lines = lineCount(w, a, b, o.maxChars);
+    int width = o.maxChars;
+    while (width > 1 && lineCount(w, a, b, width - 1) == lines) width--;
+    std::string out;
+    int used = 0;
+    for (size_t i = a; i < b; i++) {
+        const int n = length(w[i].text);
+        const bool wrap = used && used + 1 + n > width;
+        out += (out.empty() ? "" : wrap ? "\n" : " ") + w[i].text;
+        used = wrap || !used ? n : used + 1 + n;
+    }
+    return out;
+}
+
+// When `want` (normalised) starts in a cue with word times, or -1.
+double wordTime(const Cue& c, const std::string& want, double after) {
+    std::string text;
+    std::vector<std::pair<size_t, double>> starts;
+    for (const Word& w : c.words) {
+        const std::string n = normal(w.text);
+        if (n.empty()) continue;
+        if (!text.empty()) text += ' ';
+        starts.push_back({ text.size(), w.start });
+        text += n;
+    }
+    for (const auto& [pos, t] : starts)
+        if (t >= after - 1e-9 && text.compare(pos, want.size(), want) == 0) return t;
+    return -1;
+}
+
 } // namespace
 
 double Track::seconds() const {
@@ -115,6 +175,11 @@ double Track::when(const std::string& phrase, double after) const {
     if (want.empty()) throw std::runtime_error("subtitles: empty phrase");
     for (const Cue& c : cues) {
         if (c.end <= after) continue;
+        if (!c.words.empty()) {
+            const double t = wordTime(c, want, after);
+            if (t >= 0) return t;
+            continue;
+        }
         const std::string text = normal(c.text);
         for (size_t pos = text.find(want); pos != std::string::npos; pos = text.find(want, pos + 1)) {
             if (pos > 0 && text[pos - 1] != ' ') continue;   // whole words only at the start
@@ -145,8 +210,80 @@ std::vector<Track::Span> Track::spans(const std::vector<std::string>& phrases, i
 
 Track Track::shifted(double s) const {
     Track t = *this;
-    for (Cue& c : t.cues) { c.start += s; c.end += s; }
+    for (Cue& c : t.cues) {
+        c.start += s; c.end += s;
+        for (Word& w : c.words) { w.start += s; w.end += s; }
+    }
     return t;
+}
+
+Track& Track::append(const Track& other) {
+    const std::vector<Cue> more = other.cues;          // `other` may be this track
+    cues.insert(cues.end(), more.begin(), more.end());
+    std::stable_sort(cues.begin(), cues.end(), [](const Cue& a, const Cue& b) { return a.start < b.start; });
+    return *this;
+}
+
+std::vector<Word> loadWords(const std::string& file, const std::string& clip, double offset) {
+    // Parsed once per file: a script may ask for the words of every line on every frame.
+    static std::mutex mu;
+    static std::map<std::string, std::shared_ptr<const Json>> cache;
+    const std::string path = media::resolve(file);
+    std::shared_ptr<const Json> shared;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        auto it = cache.find(path);
+        if (it == cache.end()) {
+            std::ifstream in(std::filesystem::u8path(path), std::ios::binary);
+            if (!in) throw std::runtime_error("subtitles: cannot read words file: " + file);
+            std::stringstream text;
+            text << in.rdbuf();
+            it = cache.emplace(path, std::make_shared<const Json>(Json::parse(text.str()))).first;
+        }
+        shared = it->second;
+    }
+    const Json& doc = *shared;
+    auto base = [](const std::string& s) { const size_t k = s.find_last_of("/\\"); return k == std::string::npos ? s : s.substr(k + 1); };
+    const Json* list = nullptr;
+    if (doc.isObject())
+        for (const auto& [key, value] : doc.asObject())
+            if (key == clip || base(key) == base(clip)) { list = &value; break; }
+    if (!list || !list->isArray()) throw std::runtime_error("subtitles: no words for clip '" + clip + "' in " + file);
+    std::vector<Word> words;
+    for (const Json& item : list->asArray()) {
+        if (!item.isArray() || item.size() < 3 || !item[0].isString() || !item[1].isNumber() || !item[2].isNumber())
+            throw std::runtime_error("subtitles: a word entry must be [\"word\", start, end] in " + file);
+        words.push_back({ item[0].asString(), item[1].asNumber() + offset, item[2].asNumber() + offset });
+    }
+    return words;
+}
+
+Track fromWords(const std::vector<Word>& w, const CueOptions& o) {
+    Track track;
+    size_t a = 0;
+    while (a < w.size()) {
+        // Take words while they belong to this cue.
+        size_t b = a + 1;
+        bool full = false;
+        while (b < w.size()) {
+            if (endsWith(w[b - 1].text, ".!?") || w[b].start - w[b - 1].end > o.maxGap) break;
+            if (lineCount(w, a, b + 1, o.maxChars) > o.maxLines || w[b].end - w[a].start > o.maxSeconds) { full = true; break; }
+            b++;
+        }
+        if (full)
+            for (size_t k = b - 1; k > a + (b - a) / 2; k--)
+                if (endsWith(w[k - 1].text, ",;:")) { b = k; break; }
+        Cue c;
+        c.start = w[a].start;
+        c.end = w[b - 1].end + o.tail;
+        c.text = wrapped(w, a, b, o);
+        c.words.assign(w.begin() + a, w.begin() + b);
+        c.end = std::max(c.end, c.start + o.minSeconds);
+        if (b < w.size()) c.end = std::max(c.start, std::min(c.end, w[b].start));
+        track.cues.push_back(std::move(c));
+        a = b;
+    }
+    return track;
 }
 
 Track parse(const std::string& raw) {
@@ -215,6 +352,19 @@ std::string toSrt(const Track& track) {
     return out;
 }
 
+std::string toVtt(const Track& track) {
+    std::string srt = toSrt(track), out = "WEBVTT\n\n";
+    size_t line = 0;
+    while (line < srt.size()) {
+        const size_t end = srt.find('\n', line);
+        std::string row = srt.substr(line, end - line);
+        if (row.find(" --> ") != std::string::npos) std::replace(row.begin(), row.end(), ',', '.');
+        out += row + "\n";
+        line = end + 1;
+    }
+    return out;
+}
+
 bool writeSrt(const std::string& path, const Track& track) {
     std::error_code ec;
     const auto parent = std::filesystem::u8path(path).parent_path();
@@ -265,6 +415,14 @@ void draw(const Ctx& c0, const Cue& cue, double seconds, const Style& style) {
     for (const std::string& l : lines) total += l.size() + 1;
     const double spoken = karaoke ? (seconds - cue.start) / (cue.end - cue.start) * total : 1e18;
     size_t before = 0;
+    // With real word times, the i-th drawn word is the i-th spoken one.
+    size_t tokens = 0;
+    for (const std::string& l : lines) {
+        std::istringstream split(l);
+        for (std::string word; split >> word;) tokens++;
+    }
+    const bool timed = karaoke && tokens == cue.words.size() && tokens > 0;
+    size_t index = 0;
     auto glyphs = [&](const std::string& str, Vector2 at, Color col) {
         if (style.outline.a > 0 && style.outlineWidth > 0) {
             const Color o = withAlpha(style.outline, col.a / 255.f);
@@ -286,7 +444,9 @@ void draw(const Ctx& c0, const Cue& cue, double seconds, const Style& style) {
             if (e == std::string::npos) e = l.size();
             const std::string word = l.substr(w, e - w);
             const float dx = dr::measure(ts.font, l.substr(0, w).c_str(), ts.size, ts.spacing).x;
-            const bool said = before + w + word.size() / 2.0 <= spoken;
+            const bool said = timed ? !word.empty() && cue.words[std::min(index, tokens - 1)].start <= seconds
+                                    : before + w + word.size() / 2.0 <= spoken;
+            if (!word.empty()) index++;
             glyphs(word, { x + dx, y }, said ? ts.color : style.upcoming);
             w = e + 1;
         }
@@ -425,6 +585,7 @@ void Script::attach(TNode* node, int fps, float volume) const {
         if (!l.spoken) continue;
         media::AudioOptions o;
         o.volume = volume;
+        o.bus = AudioBus::Voice;
         media::audio(node->add((int)std::lround(l.start * fps), (int)std::ceil(l.seconds * fps) + 1), l.file, o);
     }
 }

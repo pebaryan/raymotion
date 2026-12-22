@@ -841,36 +841,7 @@ std::vector<std::pair<double, char>> visemes(const std::string& text, double fro
 }
 
 std::vector<TimedWord> loadWords(const std::string& file, const std::string& clip) {
-    // Parsed once per file: a script may ask for the cues of every line on every frame.
-    static std::mutex mu;
-    static std::map<std::string, std::shared_ptr<const Json>> cache;
-    const std::string path = media::resolve(file);
-    std::shared_ptr<const Json> doc;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        auto it = cache.find(path);
-        if (it == cache.end()) {
-            std::ifstream in(path, std::ios::binary);
-            if (!in) throw std::runtime_error("rig: cannot read words file: " + file);
-            std::stringstream ss;
-            ss << in.rdbuf();
-            it = cache.emplace(path, std::make_shared<const Json>(Json::parse(ss.str()))).first;
-        }
-        doc = it->second;
-    }
-    auto base = [](const std::string& s) { const size_t k = s.find_last_of("/\\"); return k == std::string::npos ? s : s.substr(k + 1); };
-    const Json* list = nullptr;
-    if (doc->isObject())
-        for (const auto& [key, value] : doc->asObject())
-            if (key == clip || base(key) == base(clip)) { list = &value; break; }
-    if (!list || !list->isArray()) throw std::runtime_error("rig: no words for clip '" + clip + "' in " + file);
-    std::vector<TimedWord> words;
-    for (const Json& item : list->asArray()) {
-        if (!item.isArray() || item.size() < 3 || !item[0].isString() || !item[1].isNumber() || !item[2].isNumber())
-            throw std::runtime_error("rig: a word entry must be [\"word\", start, end] in " + file);
-        words.push_back({ item[0].asString(), item[1].asNumber(), item[2].asNumber() });
-    }
-    return words;
+    return sub::loadWords(file, clip);
 }
 
 std::vector<std::pair<double, char>> visemes(const std::vector<TimedWord>& words, double offset, double minShape) {

@@ -36,6 +36,16 @@ struct MediaCue {
     std::vector<float> volumeKeys; // frame, gain multiplier pairs, relative to cue start
     std::string volumeFunction; // global float fn(int localFrame), called while mixing audio
     bool loop = false, muted = false;
+    AudioBus bus = AudioBus::Effects;
+    double fadeIn = 0, fadeOut = 0;
+};
+// media::captions: a subtitle file, or words.json clips at their times in the composition.
+struct CaptionCue {
+    struct Clip { std::string file, clip; double offset = 0; };
+    std::string srt;
+    std::vector<Clip> words;
+    int maxChars = 42, maxLines = 2;
+    bool draw = true;
 };
 struct CameraWorldCue {
     cam::Track track;
@@ -88,6 +98,8 @@ struct Description {
     std::vector<PrefabDefinition> scriptPrefabs;
     std::vector<VoiceCue> voiceovers;
     std::vector<TransitionCue> transitions;
+    std::vector<CaptionCue> captions;
+    Mix mix;
 };
 class Program {
 public:

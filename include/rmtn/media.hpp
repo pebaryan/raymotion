@@ -138,15 +138,28 @@ struct AudioOptions {
     bool loop = false;
     float volume = 1;
     std::function<float(int t)> volumeAt;           // times `volume`, by node-local frame
+    AudioBus bus = AudioBus::Effects;
+    double fadeIn = 0, fadeOut = 0;                 // seconds
 };
 AudioClip& audio(TNode* node, const std::string& file, AudioOptions options = {});
 
 // Decoded audio: interleaved stereo float at `rate`. Cached per (file, rate).
 const std::vector<float>& decodeAudio(const std::string& file, int rate);
 
+// One occurrence of a clip on the composition's time line (loops repeat it).
+struct PlacedClip {
+    const AudioClip* clip = nullptr;
+    double start = 0, end = 0;       // seconds: when it can be heard
+    double wanted = 0;               // seconds: where its file would end (a loop: == end)
+    double stoppedAt = 0, fileEnd = 0;   // seconds into the file: where it stopped, where it ends
+};
+// Every audio clip with its place, in tree order. Decodes the files.
+std::vector<PlacedClip> placedClips(const Comp& c, int rate = 48000);
+
 // The composition's soundtrack: every audio clip in the tree at its absolute time (Loop
 // repeats it, Freeze silences it, clips end with their node) plus the procedural song
-// when `c.music` is set. Interleaved stereo float at `rate`, duration/fps seconds long.
+// when `c.music` is set, mixed as `c.mix` says. Interleaved stereo float at `rate`,
+// duration/fps seconds long.
 std::vector<float> mixAudio(const Comp& c, int rate = 48000);
 bool hasAudio(const Comp& c);
 bool writeWav(const std::string& path, const std::vector<float>& stereo, int rate);   // 16-bit PCM
