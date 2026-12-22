@@ -478,6 +478,13 @@ under 60 ms merge into the stronger neighbour. Feed the arrays to a face descrip
 or give the descriptor `"speechWords":{"file":...,"clip":...,"offset":seconds}` to do both in
 one step (an array of such objects speaks several clips). `rig::words(wordsFile, clip, offset, texts, starts, ends)` returns the aligned words
 themselves, for drawing a word track.
+Gestures are character clips. `"clips":[{"name":"talk","from":0,"words":{"file":...,"clip":...,"offset":seconds},"seed":3}]`
+gestures along with a voice-over: one gesture per phrase (split at pauses and punctuation), chosen
+from the words where they suggest one ("I" hand to chest, "you" point, "all" arms wide, numbers a
+raised hand, a question a shrug) and otherwise by `seed`, with a small stroke on longer words.
+`words` may be an array, and each `offset` is film seconds, as for `speechWords`. For one gesture
+by hand: `{"name":"gesture","gesture":"open","from":2,"hold":1.2,"side":"left","beats":[0.6]}`,
+with `open`, `explain`, `chest`, `raise`, `wide`, `point`, `chin`, `shrug`, `nod`, `shake` or `tilt`.
 `rig::faceState(characterJson, seconds, labels, values, skinRGBA)` samples the native face track.
 `labels` is `[expression, previousExpression]`; `values` is
 `[mix, mouthCode, previousMouthCode, mouthMix, blink, gazeX, gazeY]`; `skinRGBA` contains one

@@ -225,6 +225,51 @@ void draw(const Ctx& c, const Character& ch, double s, const View2D& view) {
                 } });
                 continue;
             }
+            if (p.kind == Prim::Kind::Lock) {
+                // The silhouette of the swept volume: at each cross-section the points furthest
+                // to either side of the path as it runs on screen.
+                const LockShape shape = lockShape(p, pop, lockSway(ch, s, p), lockRings(p, 14), std::max(6, p.sides));
+                const Matrix& J = frames[(size_t)p.joint];
+                std::vector<Vector2> mid, left, right;
+                float depth = 0;
+                for (const Vector3& c3 : shape.centre) {
+                    const Vector3 w = Vector3Transform(c3, J);
+                    mid.push_back(project(view, w));
+                    depth += viewSpace(view, w).z;
+                }
+                depth = depth / (float)shape.centre.size() + p.depth2d;
+                for (int i = 0; i <= shape.rings; i++) {
+                    Vector2 d = Vector2Subtract(mid[(size_t)std::min(shape.rings, i + 1)], mid[(size_t)std::max(0, i - 1)]);
+                    d = Vector2Length(d) > 1e-3f ? Vector2Normalize(d) : Vector2{ 0, 1 };
+                    const Vector2 n{ -d.y, d.x };
+                    float lo = 0, hi = 0;
+                    Vector2 a = mid[(size_t)i], b = mid[(size_t)i];
+                    for (int k = 0; k < shape.sides; k++) {
+                        const Vector2 q = project(view, Vector3Transform(shape.ring[(size_t)(i * shape.sides + k)], J));
+                        const float u = Vector2DotProduct(Vector2Subtract(q, mid[(size_t)i]), n);
+                        if (u > hi) { hi = u; a = q; }
+                        if (u < lo) { lo = u; b = q; }
+                    }
+                    left.push_back(a);
+                    right.push_back(b);
+                }
+                std::vector<Vector2> outline = left;
+                outline.insert(outline.end(), right.rbegin(), right.rend());
+                Color col = paintColor(look, p);
+                if (view.shade && depth < chestDepth - now.build.torso.z * 0.3f) col = darker(col, 0.14f);
+                const float lum = (0.2126f * col.r + 0.7152f * col.g + 0.0722f * col.b) / 255.f;
+                Color streak = lum < 0.3f ? sheen(col) : darker(col, 0.28f);
+                streak.a = 150;
+                const std::vector<Vector2> strand(mid.begin() + 2, mid.end() - 4);
+                items.push_back({ depth, [outline, strand, col, streak, ink, lw, c]() {
+                    const vg::Path path = vg::Path::polyline(outline, true);
+                    vg::Style st = vg::Style::filled(col);
+                    if (lw > 0) st.stroke = ink;
+                    vg::draw(c, path, st);
+                    vg::stroke(c, vg::Path::polyline(strand, false), vg::Stroke(streak, std::max(1.5f, lw * 0.9f)));
+                } });
+                continue;
+            }
             const Matrix M = MatrixMultiply(primMatrix(p, pop), frames[(size_t)p.joint]);
             const Vector3 centre = Vector3Transform({ 0, 0, 0 }, M);
             const float depth = viewSpace(view, centre).z + p.depth2d;

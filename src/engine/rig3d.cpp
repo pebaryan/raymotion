@@ -92,6 +92,69 @@ MeshData superMesh(const Prim& p, const Grid& g = Grid{}) {
     return d;
 }
 
+constexpr int kLockRings = 16;
+
+// A lock's closed mesh in its joint's frame. Smooth: shared vertices round each ring.
+// Faceted: every face its own vertices and normal.
+MeshData lockMesh(const Prim& p, float pop, Vector3 sway, int rings, int sides) {
+    const LockShape s = lockShape(p, pop, sway, lockRings(p, rings), sides);
+    const int S = s.sides;
+    auto at = [&](int i, int k) { return s.ring[(size_t)(i * S + k % S)]; };
+    MeshData d;
+    auto vertex = [&](Vector3 q, Vector3 n) {
+        d.pos.insert(d.pos.end(), { q.x, q.y, q.z });
+        d.nrm.insert(d.nrm.end(), { n.x, n.y, n.z });
+        d.uv.insert(d.uv.end(), { 0.5f, 0.5f });
+        return (unsigned short)(d.pos.size() / 3 - 1);
+    };
+    auto faceNormal = [&](Vector3 a, Vector3 b, Vector3 c, Vector3 inside) {
+        Vector3 n = Vector3CrossProduct(Vector3Subtract(b, a), Vector3Subtract(c, a));
+        n = Vector3Length(n) > 1e-12f ? Vector3Normalize(n) : Vector3{ 0, 1, 0 };
+        return Vector3DotProduct(n, Vector3Subtract(a, inside)) < 0 ? Vector3Negate(n) : n;
+    };
+    // Wound so the front faces out: (a, b, c) is reordered when it turns the other way.
+    auto tri = [&](unsigned short a, unsigned short b, unsigned short c) {
+        auto P = [&](unsigned short i) { return Vector3{ d.pos[i * 3u], d.pos[i * 3u + 1], d.pos[i * 3u + 2] }; };
+        const Vector3 g = Vector3CrossProduct(Vector3Subtract(P(b), P(a)), Vector3Subtract(P(c), P(a)));
+        const Vector3 n{ d.nrm[a * 3u], d.nrm[a * 3u + 1], d.nrm[a * 3u + 2] };
+        if (Vector3DotProduct(g, n) < 0) std::swap(b, c);
+        d.idx.insert(d.idx.end(), { a, b, c });
+    };
+    // Triangle order is chosen per face above, so it is taken from the first build's shape:
+    // updates rewrite positions and normals only.
+    for (int i = 0; i < s.rings; i++) {
+        const Vector3 mid = Vector3Lerp(s.centre[(size_t)i], s.centre[(size_t)i + 1], 0.5f);
+        for (int k = 0; k < S; k++) {
+            const Vector3 a = at(i, k), b = at(i, k + 1), c = at(i + 1, k + 1), e = at(i + 1, k);
+            if (p.facet) {
+                const Vector3 n = faceNormal(a, b, Vector3Lerp(c, e, 0.5f), mid);
+                const auto ia = vertex(a, n), ib = vertex(b, n), ic = vertex(c, n), ie = vertex(e, n);
+                tri(ia, ib, ic); tri(ia, ic, ie);
+            } else {
+                auto smooth = [&](int r, int j) {
+                    const Vector3 q = at(r, j), mid2 = s.centre[(size_t)r];
+                    Vector3 n = Vector3Subtract(q, mid2);
+                    return vertex(q, Vector3Length(n) > 1e-7f ? Vector3Normalize(n) : faceNormal(a, b, c, mid));
+                };
+                const auto ia = smooth(i, k), ib = smooth(i, k + 1), ic = smooth(i + 1, k + 1), ie = smooth(i + 1, k);
+                tri(ia, ib, ic); tri(ia, ic, ie);
+            }
+        }
+    }
+    for (int end = 0; end < 2; end++) {                  // close the root and the tip
+        const int i = end ? s.rings : 0;
+        const Vector3 c = s.centre[(size_t)i], in = s.centre[(size_t)(end ? i - 1 : 1)];
+        Vector3 n = Vector3Subtract(c, in);
+        n = Vector3Length(n) > 1e-7f ? Vector3Normalize(n) : Vector3{ 0, end ? -1.f : 1.f, 0 };
+        const auto ic = vertex(c, n);
+        for (int k = 0; k < S; k++) {
+            const auto a = vertex(at(i, k), n), b = vertex(at(i, k + 1), n);
+            tri(ic, a, b);
+        }
+    }
+    return d;
+}
+
 // A limb tube for the given joint frames: positions and normals (and, once, uvs/indices).
 // Rings run from joint a to c with hemispherical caps; round each ring the front (the
 // first joint's +z) is at u = 0.5.
@@ -187,9 +250,11 @@ g3d::Material materialFor(const Look& l, const Prim& p) {
 struct Built {
     struct Part { g3d::Object3D* obj; int look; std::string slot; Vector3 base; };
     struct Tube { g3d::Object3D* obj; g3d::GeometryPtr geo; Prim prim; int look; std::string slot; };
+    struct Lock { g3d::GeometryPtr geo; Prim prim; int look; std::string slot; };
     std::array<g3d::Object3D*, kMaxJoints> joints{};
     std::vector<Part> parts;
     std::vector<Tube> tubes;
+    std::vector<Lock> locks;                       // the swaying ones: re-shaped every frame
 };
 } // namespace
 
@@ -282,6 +347,14 @@ g3d::Object3D* add(g3d::Object3D& parentNode, CharacterPtr ch, int fps) {
                     o->scale = p.size;
                 } else if (p.kind == Prim::Kind::Cone) {
                     o = at->add(g3d::Geometry::cone(p.size.x / 2, p.size.y, 24), m);
+                } else if (p.kind == Prim::Kind::Lock) {
+                    const Prim shape = p;
+                    auto geo = std::make_shared<g3d::Geometry>([shape] { return toMesh(lockMesh(shape, 1, { 0, 0, 0 }, kLockRings, shape.sides)); });
+                    o = at->add(geo, m);
+                    if (p.sway > 0) built->locks.push_back({ geo, p, k, slot });
+                    o->name = nm;                              // its points are already in the joint's frame
+                    built->parts.push_back({ o, k, slot, o->scale });
+                    continue;
                 } else {
                     const Prim shape = p;
                     o = at->add(std::make_shared<g3d::Geometry>([shape] { return toMesh(superMesh(shape)); }), m);
@@ -316,6 +389,17 @@ g3d::Object3D* add(g3d::Object3D& parentNode, CharacterPtr ch, int fps) {
             const auto [k, pop] = state(part.slot);
             part.obj->visible = part.look == k && pop > 0.001f;
             part.obj->scale = Vector3Scale(part.base, pop);
+        }
+        for (auto& lock : built->locks) {
+            const auto [k, pop] = state(lock.slot);
+            if (lock.look != k || pop <= 0.001f) continue;
+            const Vector3 sway = lockSway(*ch, s, lock.prim);
+            auto data = std::make_shared<MeshData>(lockMesh(lock.prim, 1, sway, kLockRings, lock.prim.sides));
+            lock.geo->update([data](Mesh& m) {
+                const size_t n = std::min(data->pos.size(), (size_t)m.vertexCount * 3);
+                std::memcpy(m.vertices, data->pos.data(), n * sizeof(float));
+                std::memcpy(m.normals, data->nrm.data(), n * sizeof(float));
+            });
         }
         bool solved = false;
         Frames frames{};
@@ -386,6 +470,7 @@ std::shared_ptr<g3d::AnimatedMesh> bakeAnimated(const Look& look, const std::vec
     for (size_t i = 0; i < shapes.size(); i++) {
         const Prim& p = shapes[i];
         if (p.kind == Prim::Kind::Cone) local[i] = coneData(p.size.x / 2, p.size.y, 10);
+        else if (p.kind == Prim::Kind::Lock) local[i] = lockMesh(p, 1, { 0, 0, 0 }, coarse ? 5 : kLockRings, coarse ? std::min(5, p.sides) : p.sides);
         else if (p.kind != Prim::Kind::Tube) local[i] = superMesh(p, grid);
     }
 
@@ -410,8 +495,9 @@ std::shared_ptr<g3d::AnimatedMesh> bakeAnimated(const Look& look, const std::vec
                     tubeMesh(frames, p, 1, tube, first, grid);
                     src = &tube;
                 } else {
-                    m = MatrixMultiply(MatrixMultiply(MatrixRotateXYZ(Vector3Scale(p.rot, DEG2RAD)), MatrixTranslate(p.at.x, p.at.y, p.at.z)),
-                                       frames[(size_t)p.joint]);
+                    m = p.kind == Prim::Kind::Lock ? frames[(size_t)p.joint]
+                        : MatrixMultiply(MatrixMultiply(MatrixRotateXYZ(Vector3Scale(p.rot, DEG2RAD)), MatrixTranslate(p.at.x, p.at.y, p.at.z)),
+                                         frames[(size_t)p.joint]);
                 }
                 const int n = (int)src->pos.size() / 3;
                 for (int v = 0; v < n; v++) {
