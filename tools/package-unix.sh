@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Packages the showcase binary for a Linux or macOS release: raymotion and raymotion_script
-# with the assets they load from <exe dir>/assets, the third-party notices and a short readme,
+# Packages the showcase binary for a Linux or macOS release: raymotion, raymotion_script and
+# raymotion_server, with the assets they load from <exe dir>/assets, the third-party notices and a short readme,
 # as a .tar.gz (a tarball keeps the executable bit; a zip made here would not).
 #   tools/package-unix.sh build v0.10.0 linux-x64 dist
 #   tools/package-unix.sh build v0.10.0 macos-arm64 dist
@@ -23,6 +23,9 @@ if [ -x "$build/raymotion_script" ]; then
   cp "$build/raymotion_script" "$stage/"
   mkdir -p "$stage/scripts"
   cp "$root/examples/scripts/hello.as" "$stage/scripts/"
+fi
+if [ -x "$build/raymotion_server" ]; then
+  cp "$build/raymotion_server" "$stage/"
 fi
 cp -R "$root/assets" "$stage/"
 cp "$root/LICENSE" "$stage/LICENSE.txt"
@@ -67,6 +70,9 @@ Try it
   ./raymotion                                 with no arguments, every command and option
   ./raymotion_script preview hello-script --script scripts/hello.as
                                               a runtime composition: edit it, run it again
+  ./raymotion_server                          render uploaded scripts from a web page at
+                                              http://127.0.0.1:8080. A script can run any
+                                              command: see the source README before sharing it
 
 Native C++ compositions passed with --script need the original source build and its
 build-tree SDK. This packaged install does not include that SDK and will report that

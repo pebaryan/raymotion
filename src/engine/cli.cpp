@@ -1,4 +1,6 @@
 // cli.cpp -- raymotion command line: list | preview | render | still
+#include "rmtn/audiocheck.hpp"
+#include "rmtn/subtitles.hpp"
 #include "rmtn/cli.hpp"
 #include "rmtn/script.hpp"
 #include <raylib.h>
@@ -320,6 +322,8 @@ void usage() {
     puts("  raymotion still   <name> --at FRAME [--png PATH] write one PNG frame");
     puts("                        --alpha  transparent background (an RGBA PNG)");
     puts("  raymotion props   <name>                        print the default props (JSON)");
+    puts("  raymotion audiocheck <name>                     loudness, peak and faults in voice");
+    puts("                        lines, silences and captions; exit 1 when there are any");
     puts("  raymotion prefabs                               list prefabs and their default props");
     puts("options: --ffmpeg PATH overrides auto-detected ffmpeg binary");
     puts("         --ss N        supersampling 1, 2 or 4 (default: the composition's)");
@@ -404,6 +408,15 @@ int runMain(int argc, const char** argv, const RegisterFn& registerAll) {
     if (!strcmp(mode, "props")) { puts(comp->defaultProps.dump().c_str()); return 0; }
     if (ffArg) media::setFfmpeg(ffArg);   // before the asset hook, which may encode with it
     prepare(*comp, propsArg ? loadProps(propsArg) : Json(), true);
+    // ---- audiocheck: faults in the sound and the captions, without drawing ---
+    if (!strcmp(mode, "audiocheck")) {
+        const media::AudioReport r = media::checkAudio(*comp);
+        if (std::isfinite(r.loudness)) printf("loudness %.1f LUFS, true peak %.1f dBTP\n", r.loudness, r.truePeak);
+        else puts("no sound");
+        for (const media::AudioIssue& i : r.issues) printf("%7.2fs  %s\n", i.time, i.what.c_str());
+        printf("%d issue%s\n", (int)r.issues.size(), r.issues.size() == 1 ? "" : "s");
+        return r.issues.empty() ? 0 : 1;
+    }
     if (alpha) {
         comp->background = BLANK;
         if (comp->render) fprintf(stderr, "note: '%s' draws with a custom renderer; its background may not be transparent\n", comp->name.c_str());
@@ -655,6 +668,12 @@ int runMain(int argc, const char** argv, const RegisterFn& registerAll) {
             if (ff.empty()) { puts("ffmpeg not found (use --ffmpeg PATH, or --png-frames to skip encoding)"); return 2; }
         }
         std::string wav = "", mp4 = chunkArg ? chunkArg : "out/" + comp->name + (draft ? "_draft" : "") + extension(format);
+        // The captions as a sidecar file beside the finished video.
+        auto sidecar = [&] {
+            if (!comp->subtitles || chunkArg) return;
+            const std::string srt = std::filesystem::path(mp4).replace_extension(".srt").string();
+            if (!sub::writeSrt(srt, *comp->subtitles)) fprintf(stderr, "cannot write %s\n", srt.c_str());
+        };
         if (!noMusic && !pngFrames && media::hasAudio(*comp)) {
             wav = dir + "/track.wav";
             if (!media::writeWav(wav, media::mixAudio(*comp, AUDIO_RATE), AUDIO_RATE)) { puts("wav write failed"); wav.clear(); }
@@ -690,6 +709,7 @@ int runMain(int argc, const char** argv, const RegisterFn& registerAll) {
             std::error_code ec;
             std::filesystem::remove(list, ec);
             if (rc != 0) { fprintf(stderr, "render failed: joining the chunks, ffmpeg exited with %d\n", rc); return 3; }
+            sidecar();
             printf("rendered %d frames in %.1fs with %d jobs -> %s\n", comp->duration, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), jobs, mp4.c_str());
             return 0;
         }
@@ -784,7 +804,7 @@ int runMain(int argc, const char** argv, const RegisterFn& registerAll) {
             }
             if (f % 15 == 0 || f+1 == last) {
                 printf("[%4d/%4d]\n", f, comp->duration);
-                if (child) fflush(stdout);   // the parent reads progress through a pipe
+                fflush(stdout);   // a reader on the pipe (a --jobs parent, the render server) needs each line now
             }
         }
         if (pipe && !stream.close() && ok) { fprintf(stderr, "ffmpeg stopped accepting frames\n"); ok = false; }
@@ -798,6 +818,7 @@ int runMain(int argc, const char** argv, const RegisterFn& registerAll) {
         }
         int rc = pclose(pipe);
         if (!ok || rc != 0) { fprintf(stderr, "render failed: ffmpeg exited with %d (see its messages above)\n", rc); return 3; }
+        sidecar();
         printf("rendered %d frames in %.1fs -> %s\n", last - first, dt, mp4.c_str());
         return 0;
     }

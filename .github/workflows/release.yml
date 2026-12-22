@@ -84,6 +84,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1920x1080x24" "$bin/raymotion" still lowerthird --at 60 --png lt.png
           xvfb-run -a -s "-screen 0 1920x1080x24" "$bin/raymotion_script" still hello-script --script "$bin/scripts/hello.as" --at 30 --png hello.png
           test -s lt.png && test -s hello.png
+          "$bin/raymotion_server" list --script "$bin/scripts/hello.as" | grep -q hello-script
           cd - && mv assets.off assets
       - uses: actions/upload-artifact@v4
         with:

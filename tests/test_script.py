@@ -1,10 +1,13 @@
 """Runtime loader regressions. Fixtures are generated in a temporary working directory."""
 import json
+import math
 import pathlib
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import wave
 
 EXE = str(pathlib.Path(sys.argv[1]).resolve())
 SAMPLE = pathlib.Path(__file__).resolve().parents[1] / "examples/scripts/hello.as"
@@ -83,6 +86,35 @@ class Scripts(unittest.TestCase):
         if ok is not None:
             self.assertEqual(result.returncode, 0 if ok else 2, result.stdout + result.stderr)
         return result.stdout + result.stderr
+
+    def test_mix_and_captions(self):
+        # 1 s of tone as the voice, placed at 1 s of a 5 s composition. No window needed.
+        with wave.open(str(self.cwd / "a.wav"), "wb") as w:
+            w.setnchannels(1)
+            w.setsampwidth(2)
+            w.setframerate(16000)
+            w.writeframes(b"".join(struct.pack("<h", int(6000 * math.sin(i * 0.2))) for i in range(16000)))
+        (self.cwd / "words.json").write_text('{"a.wav": [["Hello", 0.05, 0.4], ["there.", 0.45, 0.95]]}')
+        script = '''void configure(Composition &inout c) {
+    c.name = "talk"; c.w = 64; c.h = 32; c.duration = 150;
+    scene(0, 150, "first");
+    media::audio(30, 40, "a.wav");
+    media::editAudioCue(0, "{\\"bus\\":\\"voice\\",\\"fadeOut\\":0.1}");
+    media::mix(MIX);
+    media::captions("{\\"words\\":[{\\"file\\":\\"words.json\\",\\"clip\\":\\"a.wav\\",\\"offset\\":OFFSET}]}");
+}
+void first(int t) { }
+'''
+        def check(offset="1", mix='"{\\"loudness\\":-16,\\"duckDb\\":-9}"'):
+            self.path.write_text(script.replace("OFFSET", offset).replace("MIX", mix))
+            return self.run_cli("audiocheck", "talk", "--script", self.path, ok=None)
+
+        output = check()
+        self.assertIn("loudness -16", output)
+        self.assertIn("0 issues", output)
+        self.assertIn("while no voice is heard", check(offset="3.5"))
+        self.assertIn("unknown media::mix option", check(mix='"{\\"duck\\":-9}"'))
+        self.assertIn("duckDb must be a number", check(mix='"{\\"duckDb\\":3}"'))
 
     def test_list_from_other_directory(self):
         self.assertIn("64x32", self.run_cli("--script", self.path, "list"))
