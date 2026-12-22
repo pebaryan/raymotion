@@ -358,6 +358,7 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   S7 (the flight): `Scene3D.planetSpaceToStreet("Vienna", u)` is one camera move from orbit over Europe to a street, on a van Wijk and
   Nuij path (the same picture speed from 16 000 km to 2 m), kept above the real terrain and the buildings, with bank, shake in the cloud, speed
   lines and a synthesised wind track (`examples/scripts/planet_descent.as`, `docs/planet.md` S7).
+  S7b: `python tools/fetch_geo.py earth` adds a global colour and height grid; rivers and borders at region scale, no data hole (`docs/planet.md` S7b).
 * Sprite stacks (`g3d::SpriteStack`, `Scene::add(SpriteStackPtr)`, `docs/spritestacks.md`): a solid built from
   N horizontal slices of art (64-256 typical, painted by code or loaded from pictures), drawn with no gap
   from any view, standing on the ground with no tipping. The rim of each slice is the wall, so windows show
@@ -385,6 +386,10 @@ addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamer
   (Miura-ori, waterbomb base, a sheet folded in quarters) folds from the driving folds you set, the other angles solved so every
   vertex closes (pure in `t`, closure error reported); plus `g3d::prefab::greetingCard`, `paperHouse`, `paperBox` and
   `origamiCrane`, each one call from C++ or a script. `examples/scripts/origami.as` and `paper_prefabs.as`.
+* Paper world (`rmtn/paper_world.hpp`, `docs/papercraft.md`, 0.16): landscapes cut as stacked contour sheets, paper
+  trees, clouds, sun and sea, a diorama that opens like a pop-up, and a paper city with folded buildings and dolls
+  that walk. A scene-wide paper look (flat bands, matte, paper grain, ink outlines) and a cut-paper filter carry
+  it to vegetation and planet terrain. `examples/scripts/paper_landscape.as`, `paper_diorama.as`, `paper_city.as`.
 * One weather state (`g3d::Weather`, `Scene::weather`, `docs/weather.md`): a wind, cloud cover,
   haze and more that the grass, trees, water waves, rain and snow particles, sky and fog all
   read, so they lean, roll and slant the same way; presets `clear`, `overcast`, `rain`, `storm`,
@@ -631,6 +636,9 @@ addRoot(c.roots, 0, 300)->fn = [pip, v](const Ctx& c, int t) { rig::draw(c, *pip
   const rig::Build& hb = horse->looks()[0].build;
   horse->motion.play(rig::clips::stand(hb), 0).play(rig::clips::gait(hb, rig::Gait::Canter), 2);
   ```
+* **Hair and talking gestures** (0.16): `hair.curtain`, `hair.chunk`, `hair.mane`, `hair.braid`, `hair.ringlets`,
+  `hair.crown`, `hair.swoosh` and `hair.loops` are solid locks swept along curves that trail the head, in 2D and 3D.
+  `rig::clips::talking` (script clip `"talk"`) picks hand and head gestures from a voice-over's word timings.
 * **Acting with props and furniture**: two-bone IK (`reach`, `plant`) and `hand`, which
   places a palm, points the fingers and turns the palm. Held props and rides are parts:
   `holdL`/`holdR` (`prop.phone`, `prop.tablet`, `prop.sign`, `prop.shield`, `prop.baton`)

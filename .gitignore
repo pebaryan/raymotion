@@ -37,4 +37,5 @@ studio-projects/
 assets/data/geo/*-10m.geojson
 assets/data/geo/downloads/
 assets/data/geo/dem/
+assets/data/geo/earth/
 assets/data/geo/osm/
