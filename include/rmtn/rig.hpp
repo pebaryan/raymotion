@@ -335,7 +335,7 @@ struct Gesture {
 std::vector<std::string> gestureNames();
 // Gestures for a spoken line: one for most phrases (split at pauses and punctuation),
 // chosen from the words where they suggest one ("I", "you", "all", numbers, a question) and
-// otherwise by `seed`, with beats on the longer words. The same words and seed always give
+// otherwise by `seed`, never the same twice running, with beats on the longer words. The same words and seed always give
 // the same gestures. `offset` is where the clip starts in the film.
 std::vector<Gesture> gesturesFor(const std::vector<TimedWord>& words, double offset = 0, unsigned seed = 1);
 namespace clips {

@@ -295,16 +295,19 @@ void draw(const Ctx& c, const Character& ch, double s, const View2D& view) {
                 const float l1 = latTo(p);
                 // A cap of hair: as it faces the viewer its hairline rises towards `from2d` over
                 // the brow and falls back to `from` at the temples, so it arches.
-                float facing = 0;
+                float facing = 0, away = 0;
                 if (p.from2d >= -1) {
                     const Vector3 front = Vector3Subtract(viewSpace(view, Vector3Transform({ 0, 0, 1 }, M)), viewSpace(view, centre));
                     facing = std::max(0.f, front.z / std::max(1e-6f, Vector3Length(front)));
+                    // A scalp of locks reaches down to the nape as it turns its back, so no
+                    // straight edge crosses the back of the head.
+                    if (p.name == "scalp") away = std::clamp(-3 * front.z / std::max(1e-6f, Vector3Length(front)), 0.f, 1.f);
                 }
                 const int Q = facing > 0 ? 48 : 24;
                 for (int q = 0; q < Q; q++) {
                     const float lon = 2 * PI * q / Q;
                     Prim raised = p;
-                    raised.from = hairFrom(p, facing, lon);
+                    raised.from = hairFrom(p, facing, lon) - 0.7f * away;
                     const float l0 = latFrom(raised);
                     for (int r = 0; r <= 10; r++) {
                         pts.push_back(project(view, Vector3Transform(superPoint(p, l0 + (l1 - l0) * r / 10, lon), M)));

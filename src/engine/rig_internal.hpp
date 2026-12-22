@@ -95,7 +95,7 @@ inline LockShape lockShape(const Prim& p, float pop, Vector3 sway, int rings, in
         Vector3 across = Vector3CrossProduct(d, out);
         if (i > 0 && Vector3DotProduct(across, side) < 0) { across = Vector3Negate(across); out = Vector3Negate(out); }
         side = across;
-        const float width = (1 + (p.tip - 1) * t * t) * (1 + p.belly * std::sin(PI * t)) * (0.55f + 0.45f * std::min(1.f, t * 5));
+        const float width = (1 + (p.tip - 1) * t * t) * (1 + p.belly * std::sin(PI * t)) * (0.25f + 0.75f * std::min(1.f, t * 5));
         const float a = p.size.x / 2 * width * pop, b = p.size.z / 2 * width * pop;
         const Vector3 c = Vector3Scale(q, pop);
         s.centre.push_back(c);

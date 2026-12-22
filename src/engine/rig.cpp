@@ -565,15 +565,19 @@ std::vector<Gesture> gesturesFor(const std::vector<TimedWord>& words, double off
         const double from = words[first].start, to = words[i].end;
         std::string name;
         double cue = from;
-        for (size_t k = first; k <= i && name.empty(); k++) {
-            name = gestureWord(bare(words[k].text));
-            if (!name.empty()) cue = words[k].start;
+        // The strongest cue in the phrase wins ("half a megabyte in all": the arms, not the count).
+        int rank = 99;
+        for (size_t k = first; k <= i; k++) {
+            const std::string called = gestureWord(bare(words[k].text));
+            const int r = called == "chest" ? 0 : called == "wide" ? 1 : called == "point" ? 2 : called == "chin" ? 3 : called == "raise" ? 4 : 99;
+            if (r < rank) { rank = r; name = called; cue = words[k].start; }
         }
         if (name.empty() && last == '?') name = "shrug";
+        if (name == previous) { name.clear(); cue = from; }        // never the same one twice running
         if (name.empty() && to - from >= 0.5) {
             static const char* pool[] = { "open", "explain", "explain", "tilt" };
             int k = (int)(rnd01(seed, phrase * 3ull) * 4) % 4;
-            if (pool[k] == previous && previous != "explain") k = (k + 1) % 4;
+            while (pool[k] == previous) k = (k + 1) % 4;
             name = pool[k];
         }
         if (!name.empty()) {

@@ -482,6 +482,7 @@ Gestures are character clips. `"clips":[{"name":"talk","from":0,"words":{"file":
 gestures along with a voice-over: one gesture per phrase (split at pauses and punctuation), chosen
 from the words where they suggest one ("I" hand to chest, "you" point, "all" arms wide, numbers a
 raised hand, a question a shrug) and otherwise by `seed`, with a small stroke on longer words.
+`rig::gestures(wordsFile, clip, offset, seed, times, names)` returns that choice, for showing it.
 `words` may be an array, and each `offset` is film seconds, as for `speechWords`. For one gesture
 by hand: `{"name":"gesture","gesture":"open","from":2,"hold":1.2,"side":"left","beats":[0.6]}`,
 with `open`, `explain`, `chest`, `raise`, `wide`, `point`, `chin`, `shrug`, `nod`, `shake` or `tilt`.

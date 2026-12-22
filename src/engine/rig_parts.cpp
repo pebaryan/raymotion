@@ -166,7 +166,7 @@ void hair() {
         const float h = b.head;
         // The cap over the crown, and the volume that covers the back of the head below it.
         return std::vector<Prim>{
-            capOf(dome("cap", Joint::Head, { 0, h * 0.56f, -h * 0.05f }, { h * 1.0f, h * 0.92f, h * 0.98f }, -0.05f, Paint::Hair), brow),
+            capOf(dome("scalp", Joint::Head, { 0, h * 0.56f, -h * 0.05f }, { h * 1.0f, h * 0.92f, h * 0.98f }, -0.05f, Paint::Hair), brow),
             super("nape-shell", Joint::Head, { 0, h * 0.45f, -h * 0.14f }, { h * 0.92f, h * 0.72f, h * 0.72f }, 1, 1, Paint::Hair) };
     };
     // The same lock on the other side of the head.
@@ -226,8 +226,8 @@ void hair() {
         std::vector<Prim> v = scalp(b, 0.56f);
         auto both = [&](const Prim& p) { v.push_back(p); v.push_back(mirror(p)); };
         // long layers down the back, two locks over the shoulders' fronts, a side-swept fringe
-        v.push_back(lock(b, "mid", { { { 0, 1.02f, -0.2f }, { 0, 0.82f, -0.8f }, { 0, 0.1f, -0.62f }, { 0, -0.66f, -0.66f } } }, 0.5f, 0.2f, 1));
-        both(lock(b, "layer", { { { 0.16f, 1.02f, -0.18f }, { 0.64f, 0.86f, -0.6f }, { 0.5f, 0.16f, -0.52f }, { 0.4f, -0.48f, -0.6f } } }, 0.44f, 0.18f, 1));
+        v.push_back(lock(b, "mid", { { { 0, 0.94f, -0.18f }, { 0, 0.86f, -0.8f }, { 0, 0.1f, -0.62f }, { 0, -0.66f, -0.66f } } }, 0.5f, 0.2f, 1));
+        both(lock(b, "layer", { { { 0.14f, 0.94f, -0.16f }, { 0.64f, 0.86f, -0.6f }, { 0.5f, 0.16f, -0.52f }, { 0.4f, -0.48f, -0.6f } } }, 0.44f, 0.18f, 1));
         both(lock(b, "outer", { { { 0.24f, 1.0f, -0.08f }, { 0.76f, 0.92f, -0.24f }, { 0.66f, 0.3f, -0.34f }, { 0.64f, -0.28f, -0.4f } } }, 0.34f, 0.16f, 1));
         both(lock(b, "front", { { { 0.24f, 0.98f, 0.14f }, { 0.64f, 0.82f, 0.3f }, { 0.5f, 0.24f, 0.24f }, { 0.52f, -0.24f, 0.26f } } }, 0.2f, 0.12f, 0.9f));
         v.push_back(lock(b, "fringe", { { { 0.2f, 1.02f, 0.22f }, { 0.06f, 1.1f, 0.54f }, { -0.3f, 0.96f, 0.54f }, { -0.5f, 0.6f, 0.34f } } }, 0.34f, 0.15f, 0.4f, Paint::HairLight));
