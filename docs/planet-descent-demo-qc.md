@@ -193,3 +193,28 @@ Gate 2c on the new MP4 (`out/qc/planet-descent-demo-sweep`), 2 flags:
 | 0:31.60-0:31.83 (f948-955), 9.9 | the end card's scrim, designed |
 
 Sweep frames t1-t36 were described in section 5d; the picture of t1-t24 is unchanged except the rim (checked above) and t25-t30 (street) which now show the continuous dive. Still open: dotted red line, pole smear on frame 1, tree crown near f790, audio peak, thumbnail, the owner's watch.
+
+## 14. Re-render on the 0.16 release candidate (2026-12-22)
+
+Author-only, so the verdict stays **Revise** until the owner watches. Engine at `c3e47f5`; `ctest` 62/62 passed on
+this build. 1080 frames, 36.000 s, 1920x1080 h264 + aac, full decode clean, -12.9 LUFS, true peak -3.4 dBFS (the
+brief's -3 dBFS is now met).
+
+Gate 2c (`out/qc/planet-descent-016`), 2 flags: pop f948-955 (the end card's scrim) and freeze f1001-1079 (the end
+card's hold). Both designed. The shake and dive flags of the earlier renders are gone.
+
+| Sweep frames | What I saw when I opened them |
+| --- | --- |
+| t1-t2 | the disc, labels and borders on from the first frame; readout and ruler in at t2 |
+| t3-t6 | Orbit card over Europe; rivers fill in; card fading at t6 |
+| t7-t13 | Region card; towns appear by scale; Wien's patch grows; card fading at t13 |
+| t14-t18 | Ground card; the OSM drape grows out of the map with a smooth edge; 3D blocks at t18 |
+| t19-t20 | the 3D city; a regular grid suburb around the data square |
+| t21-t24 | City card; 570 m to 57 m; windows, spires, trees |
+| t25-t27 | between the blocks and along the roofline at 35-36 m; t26 is mostly one flat roof |
+| t28-t32 | street level at 2.1 m; lamp, trees, facades; card fading at t28 |
+| t33-t36 | end card: title, code, credits, logo, repository |
+
+Still open (not regressions): the flat brown smear at the north pole on t1; thin pale straight lines across the city
+from about 4 km; the flight skims roofs at 35 m for a few seconds before the last dive (t26 has little to see); the
+suburb ring reads as a pattern. Motion and shimmer can only be judged by watching.
