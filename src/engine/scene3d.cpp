@@ -41,6 +41,7 @@ constexpr int MAX_TILES = 16;            // shadow-atlas tiles per scene
 constexpr int MAX_ATLAS = 8192;
 constexpr int ENV_SLOT = 13, SHADOW_SLOT = 14, DEPTH_SLOT = 15;   // material maps use units 0..11
 constexpr int PRE_SLOT = 29;                                    // Cinematic: the prefiltered environment
+constexpr int AO_SLOT = 30;                                     // Cinematic: screen-space ambient occlusion
 // Volumetric clouds. The lit shader reads the cloud shadow map from unit 11 (a material map slot the
 // engine never fills); the cloud passes, which are not lit, use units 4..8 (raylib's batch owns 0..3).
 constexpr int CLOUD_SLOT = 11, CLOUD_SHAPE_SLOT = 4, CLOUD_DETAIL_SLOT = 5, CLOUD_WEATHER_SLOT = 6, CLOUD_LOW_SLOT = 7, CLOUD_BLUE_SLOT = 8;
@@ -1118,6 +1119,7 @@ uniform vec3 hatchInk; uniform float hatchSpacing; uniform float hatchAngle; uni
 uniform float translucency; uniform vec3 translucencyColor;
 uniform sampler2D texture1; uniform int hasRoughnessMap;        // glTF metallic-roughness: g, b
 uniform sampler2D texture2; uniform int hasNormalMap; uniform float normalScale; uniform vec2 normalTile; uniform int vertexTrans;
+uniform sampler2D aoTex; uniform int hasAo; uniform vec2 aoTexel;          // Scene::ambientOcclusion: 1 / target size
 uniform sampler2D occlusionTex; uniform int hasOcclusionMap; uniform sampler2D emissiveTex; uniform int hasEmissiveMap;
 out vec4 finalColor;
 //@WATER_COMMON@
@@ -1668,6 +1670,7 @@ void main() {
             } else color = diffColor * env(n, blurLod) + env(r, rough * blurLod) * envBRDF(specColor, rough, ndv) * reflection;
         } else color = mix(groundColor, skyColor, n.y * spreadCos * 0.5 + 0.5) * albedo;
         if (hasOcclusionMap == 1) color *= textureGrad(occlusionTex, fragTexCoord, uvDx, uvDy).r;   // so far only indirect light
+        if (hasAo == 1) color *= textureLod(aoTex, gl_FragCoord.xy * aoTexel, 0.0).r;
 
 
         float shininess = exp2(10.0 * (1.0 - rough) + 1.0);
@@ -1847,6 +1850,57 @@ void main() {
     float dn = fract(52.9829189 * fract(dot(vec2(block), vec2(0.06711056, 0.00583715)))) - 0.5;
     vec3 s = clamp(pow(m, vec3(1.0 / 2.2)) + dn / 255.0 * step(1e-5, m), 0.0, 1.0);
     finalColor = vec4(s * cover, alpha / n);
+}
+)";
+
+// Scene::ambientOcclusion, from a depth image drawn ahead of the picture. mode 0: how shut in each point is, by
+// samples on a spiral turned per pixel; mode 1: the 4 x 4 mean that removes the turning, kept to one surface.
+const char* AO_FS = R"(#version 330
+uniform sampler2D srcTex; uniform int mode; uniform vec2 dstSize; uniform vec4 vp;   // vp: the viewport in uv
+uniform vec2 halfSize; uniform float zNear; uniform float zFar; uniform int ortho;   // halfSize: of the view at z 1 (ortho: of the view)
+uniform float radius; uniform float strength;
+out vec4 finalColor;
+float depthOf(float d) { return ortho == 1 ? zNear + d * (zFar - zNear) : 2.0 * zNear * zFar / (zFar + zNear - (d * 2.0 - 1.0) * (zFar - zNear)); }
+vec3 at(vec2 uv) {                                       // view space, z away from the eye
+    float z = depthOf(textureLod(srcTex, uv, 0.0).r);
+    vec2 ndc = (uv - vp.xy) / vp.zw * 2.0 - 1.0;
+    return vec3(ndc * halfSize * (ortho == 1 ? 1.0 : z), z);
+}
+void main() {
+    vec2 uv = gl_FragCoord.xy / dstSize;
+    if (mode == 1) {
+        float z = texture(srcTex, uv).g, sum = 0.0, total = 0.0;
+        for (int j = -2; j < 2; j++)
+            for (int i = -2; i < 2; i++) {
+                vec2 s = textureLod(srcTex, uv + vec2(i, j) / dstSize, 0.0).rg;
+                float w = max(1.0 - abs(s.g - z) * 40.0, 0.0) + 1e-4;      // g: depth as a share of zFar, coarse
+                sum += s.r * w; total += w;
+            }
+        finalColor = vec4(sum / total, 0.0, 0.0, 1.0);
+        return;
+    }
+    vec2 size = vec2(textureSize(srcTex, 0));
+    uv = (floor(uv * size) + 0.5) / size;                // on a texel of the depth image
+    if (textureLod(srcTex, uv, 0.0).r >= 1.0) { finalColor = vec4(1.0, 1.0, 0.0, 1.0); return; }
+    vec3 p = at(uv);
+    vec2 t = max(1.0 / size, 1.0 / dstSize);
+    vec3 l = p - at(uv - vec2(t.x, 0)), r = at(uv + vec2(t.x, 0)) - p, d = p - at(uv - vec2(0, t.y)), u = at(uv + vec2(0, t.y)) - p;
+    vec3 n = normalize(cross(abs(u.z) < abs(d.z) ? u : d, abs(r.z) < abs(l.z) ? r : l));   // towards the eye
+    float reach = radius / (halfSize.y * (ortho == 1 ? 1.0 : p.z)) * 0.5 * vp.w * size.y;  // in depth texels
+    reach = min(reach, 0.15 * vp.w * size.y);
+    float turn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) * 6.2831853;
+    float shut = 0.0;
+    const int COUNT = 24;
+    for (int i = 0; i < COUNT; i++) {
+        float f = (float(i) + 0.5) / float(COUNT), a = turn + float(i) * 2.3999632;
+        vec2 s = uv + vec2(cos(a), sin(a)) * max(f * reach, 1.5) / size;
+        if (any(lessThan(s, vp.xy)) || any(greaterThan(s, vp.xy + vp.zw))) continue;
+        vec3 v = at((floor(s * size) + 0.5) / size) - p;
+        float len = length(v);
+        shut += max(dot(n, v) / max(len, 1e-5) - 0.08, 0.0) * clamp(1.0 - len * len / (radius * radius), 0.0, 1.0);
+    }
+    float ao = clamp(1.0 - strength * shut * 4.0 / float(COUNT), 0.0, 1.0);
+    finalColor = vec4(ao, p.z / zFar, 0.0, 1.0);
 }
 )";
 
@@ -2338,6 +2392,8 @@ struct Gpu {
     Shader resolve{};                    // Cinematic: the tone curve
     Shader glow{};                       // Scene::bloom
     Shader prefilter{};                  // Cinematic image lighting
+    Shader ao{};                         // Scene::ambientOcclusion
+    DepthTarget aoDepth, aoRaw, aoDone;  // the depth drawn ahead, and the occlusion before and after the blur
     std::map<unsigned, unsigned> prefiltered;   // ... by environment texture
     unsigned skyPrefiltered = 0, prefilterFbo = 0, prefilterNow = 0;   // prefilterNow: this frame's, 0 for none
     DepthTarget glowTargets[6];          // halved again at each level
@@ -2429,6 +2485,8 @@ void releaseGpu() {
     if (gpu.skyPrefiltered) rlUnloadTexture(gpu.skyPrefiltered);
     if (gpu.prefilterFbo) rlUnloadFramebuffer(gpu.prefilterFbo);
     if (gpu.prefilter.id) UnloadShader(gpu.prefilter);
+    if (gpu.ao.id) UnloadShader(gpu.ao);
+    for (DepthTarget* t : { &gpu.aoDepth, &gpu.aoRaw, &gpu.aoDone }) unloadDepthTarget(*t);
     for (auto& [src, d] : gpu.dynamic) {
         if (d.canvas.id) UnloadRenderTexture(d.canvas);
         else if (d.tex.id) UnloadTexture(d.tex);
@@ -2543,12 +2601,13 @@ void ensureGpu() {
     gpu.resolve = LoadShaderFromMemory(nullptr, RESOLVE_FS);
     gpu.glow = LoadShaderFromMemory(nullptr, GLOW_FS);
     gpu.prefilter = LoadShaderFromMemory(nullptr, PREFILTER_FS);
+    gpu.ao = LoadShaderFromMemory(nullptr, AO_FS);
     gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
     gpu.paper = LoadShaderFromMemory(nullptr, PAPER_FS);
     gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
     gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
     gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.glow) || !IsShaderValid(gpu.prefilter) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
+    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.glow) || !IsShaderValid(gpu.prefilter) || !IsShaderValid(gpu.ao) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
         !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
         throw std::runtime_error("g3d: shader compilation failed");
     gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
@@ -4338,6 +4397,9 @@ void setSceneUniforms(const Scene& s, const Camera& cam, const Shadows& sh, Text
     SetShaderValue(lit, L.envLinear, &envLin, SHADER_UNIFORM_INT);
     {
         const int unit = PRE_SLOT, has = gpu.prefilterNow ? 1 : 0;
+        const int aoUnit = AO_SLOT, noAo = 0;
+        SetShaderValue(lit, GetShaderLocation(lit, "aoTex"), &aoUnit, SHADER_UNIFORM_INT);
+        SetShaderValue(lit, GetShaderLocation(lit, "hasAo"), &noAo, SHADER_UNIFORM_INT);
         SetShaderValue(lit, GetShaderLocation(lit, "prefilterMap"), &unit, SHADER_UNIFORM_INT);
         SetShaderValue(lit, GetShaderLocation(lit, "hasPrefilter"), &has, SHADER_UNIFORM_INT);
     }
@@ -5209,6 +5271,62 @@ void shF(const Shader& sh, const char* n, float v) { SetShaderValue(sh, GetShade
 void shI(const Shader& sh, const char* n, int v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_INT); }
 void shV2(const Shader& sh, const char* n, Vector2 v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_VEC2); }
 void shV3(const Shader& sh, const char* n, Vector3 v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_VEC3); }
+
+// Scene::ambientOcclusion into gpu.aoDone: the opaque objects' depth with the camera that is current, then the two
+// passes of AO_FS at `w` x `h` (the composition's resolution). `vp` is the viewport in the fbW x fbH target, in uv.
+// Fields are left out (their blades neither cast nor receive it), as are particles.
+void buildOcclusion(const Scene& s, const Camera& cam, const std::vector<Item>& items, int fbW, int fbH, int w, int h,
+                    int vx, int vy, int vw, int vh) {
+    DepthTarget& depth = depthTarget(gpu.aoDepth, fbW, fbH);
+    rlDrawRenderBatchActive();
+    rlEnableFramebuffer(depth.fbo);
+    rlViewport(0, 0, fbW, fbH);
+    rlEnableDepthTest();
+    rlEnableDepthMask();
+    rlClearScreenBuffers();
+    rlViewport(vx, vy, vw, vh);
+    for (const Item& it : items)
+        if (!it.particle && !it.tiles && opacityOf(it) >= 1.f) drawItem(it, Pass::Depth);
+    rlDrawRenderBatchActive();
+    rlEnableBackfaceCulling();
+    rlDisableDepthTest();                       // the targets below have depth buffers nothing clears
+    DepthTarget& raw = waterTarget(gpu.aoRaw, w, h, false, true);
+    DepthTarget& done = waterTarget(gpu.aoDone, w, h, false, true);
+    const Vector4 view{ (float)vx / fbW, (float)vy / fbH, (float)vw / fbW, (float)vh / fbH };
+    const float aspect = (float)vw / vh;
+    const float halfY = cam.orthographic ? cam.orthoHeight / 2 : std::tan(cam.fov * 0.5f * DEG2RAD);
+    const Vector2 half{ halfY * aspect, halfY }, size{ (float)w, (float)h };
+    const int unit = DEPTH_SLOT;
+    SetShaderValue(gpu.ao, GetShaderLocation(gpu.ao, "srcTex"), &unit, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.ao, GetShaderLocation(gpu.ao, "vp"), &view, SHADER_UNIFORM_VEC4);
+    shV2(gpu.ao, "halfSize", half);
+    shV2(gpu.ao, "dstSize", size);
+    shF(gpu.ao, "zNear", cam.nearPlane);
+    shF(gpu.ao, "zFar", cam.farPlane);
+    shI(gpu.ao, "ortho", cam.orthographic ? 1 : 0);
+    shF(gpu.ao, "radius", std::max(s.occlusionRadius, 1e-4f));
+    shF(gpu.ao, "strength", std::clamp(s.ambientOcclusion, 0.f, 4.f));
+    // This runs with the camera's matrices current: swap them out and back, not push and pop (rlgl's stack
+    // would hand the view matrix back as a vertex transform).
+    const Matrix projection = rlGetMatrixProjection(), modelview = rlGetMatrixModelview();
+    rlSetMatrixProjection(MatrixOrtho(0, w, h, 0, -1, 1));
+    rlSetMatrixModelview(MatrixIdentity());
+    rlDisableColorBlend();
+    for (int mode = 0; mode < 2; mode++) {
+        shI(gpu.ao, "mode", mode);
+        bindUnit(DEPTH_SLOT, mode ? raw.color : depth.depth);
+        rlEnableFramebuffer(mode ? done.fbo : raw.fbo);
+        rlViewport(0, 0, w, h);
+        BeginShaderMode(gpu.ao);
+        DrawRectangle(0, 0, w, h, WHITE);
+        EndShaderMode();
+        rlDrawRenderBatchActive();
+    }
+    rlEnableColorBlend();
+    bindUnit(DEPTH_SLOT, 0);
+    rlSetMatrixProjection(projection);
+    rlSetMatrixModelview(modelview);
+}
 
 // Fills the levels of `pre` (made on first use: 256 x 128, 16-bit float) from the environment `env`.
 void prefilterEnvironment(unsigned& pre, Texture2D env) {
@@ -6950,6 +7068,16 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     rlEnableDepthTest();
     rlEnableDepthMask();
 
+    const bool occlude = gpu.hdr && s.ambientOcclusion > 0 && dofTarget;
+    if (occlude) {
+        const int ss = std::clamp((int)std::lround(canvasScale()), 1, 4);
+        buildOcclusion(s, cam, items, fbW, fbH, std::max(1, fbW / ss), std::max(1, fbH / ss), vx, fbH - vy - vh, vw, vh);
+        rlEnableFramebuffer(dofTarget->fbo);
+        rlViewport(vx, fbH - vy - vh, vw, vh);
+        rlEnableDepthTest();
+        rlEnableDepthMask();
+    }
+
     FogHold fogHold(s, volOn);                         // the march fogs the picture (drawAir): the surfaces carry none
     setSceneUniforms(s, cam, shadows, envTex, scale);
     if (atmOn) setEarthUniforms(s);
@@ -6960,12 +7088,25 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     if (gpu.cl.shadowOn) bindUnit(CLOUD_SLOT, gpu.cl.shadowRT.texture.id);
     if (!atmOn && envTex.id && (s.sky.enabled ? s.sky.show : s.showEnvironment)) drawSkybox(cam);
     std::vector<Item> clear;
+    const int aoLoc = GetShaderLocation(gpu.lit, "hasAo"), aoOn = 1, aoOff = 0;
+    if (occlude) {
+        const Vector2 texel{ 1.f / fbW, 1.f / fbH };
+        SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "aoTexel"), &texel, SHADER_UNIFORM_VEC2);
+        bindUnit(AO_SLOT, gpu.aoDone.color);
+    }
     for (Item& it : items) {
         if (opacityOf(it) < 1.f) {
             Vector3 p = Vector3Transform({ 0, 0, 0 }, MatrixMultiply(it.world, view));
             it.viewDepth = -p.z;
             clear.push_back(it);
-        } else drawItem(it, Pass::Lit);
+        } else {
+            if (occlude) SetShaderValue(gpu.lit, aoLoc, it.tiles || it.particle ? &aoOff : &aoOn, SHADER_UNIFORM_INT);
+            drawItem(it, Pass::Lit);
+        }
+    }
+    if (occlude) {                                      // what is drawn from here on was not in the depth drawn ahead
+        SetShaderValue(gpu.lit, aoLoc, &aoOff, SHADER_UNIFORM_INT);
+        bindUnit(AO_SLOT, 0);
     }
     if (wet.ssr && dofTarget)
         drawWetReflections(items, *dofTarget, { (float)vx / fbW, (float)(fbH - vy - vh) / fbH, (float)vw / fbW, (float)vh / fbH });

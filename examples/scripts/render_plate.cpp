@@ -45,6 +45,7 @@ void plate(Registry& comps, const char* name, bool dim, bool cinematic = false, 
         s->showEnvironment = true;
         if (cinematic) { s->quality = g3d::Scene::Quality::Cinematic; s->exposure = -1; }
         s->bloom = bloom;
+        if (cinematic) s->ambientOcclusion = 1;
 
         g3d::Material ground;
         ground.color = dim ? Color{ 80, 80, 80, 255 } : Color{ 150, 150, 150, 255 };

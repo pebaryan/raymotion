@@ -1,6 +1,6 @@
 # 3D rendering quality plan (proposed for 0.18)
 
-Status: **R0 to R4 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
+Status: **R0 to R5 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
 2026-12-22 that the owner asked for. Version 0.18 and opt-in are agreed; the scope and speed decisions at the end are still open.
 
 Goal: a photorealistic quality level for `g3d` scenes, chosen per scene, with every existing composition
@@ -120,6 +120,17 @@ to linear before exposure and ACES. So blending behaves as in `Classic`, and onl
 - Seen: rough gold is much brighter and paler than before; highlights in general are stronger.
 - Not done: glTF models do not bring their own occlusion or emissive maps (nor their normal or roughness maps,
   as before). Two more textures on the lit shader, 23 declared against macOS's 16.
+
+## R5 as built
+
+- `Scene::ambientOcclusion` (0 by default) and `occlusionRadius` (0.5 world units); script
+  `ambientOcclusion(strength, radius)`, JSON `ambientOcclusion` / `occlusionRadius`. Cinematic only.
+- Opaque depth is drawn ahead, occlusion computed at composition resolution (24 samples, 4 x 4 blur) and applied
+  to sky and environment light only.
+- Checked: the floor at a box's foot goes from 205 to 177, open floor stays 204. Subtle on the porch scene.
+- Limits: grass, particles, transparent things and water neither cast nor receive it; it costs a second draw of
+  the opaque geometry (not timed); stills only, so flicker under a moving camera is not checked.
+- Seen, older than this step: a stair-stepped edge on the plate's boxes, probably shadow resolution (R6).
 
 ## Risks
 

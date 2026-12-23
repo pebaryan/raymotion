@@ -1601,6 +1601,9 @@ struct Scene {
     enum class Quality { Classic, Cinematic };
     Quality quality = Quality::Classic;
     float exposure = 0;             // Cinematic: stops added before the curve (-1 halves the light, +1 doubles it)
+    float ambientOcclusion = 0;     // Cinematic: how much sky and environment light is taken from corners, gaps and
+                                    // contacts (0: none, 1: as computed); lamps and sun are not dimmed
+    float occlusionRadius = 0.5f;   // ... and how far, in world units, a surface looks for what shuts it in
     float bloom = 0;                // Cinematic: glow from what is above white after exposure (0: none, 1: all of
                                     // that excess is spread around it); nothing darker than white glows
     int shadowMapSize = 1024;       // per atlas tile (shrunk if the atlas would pass 8192)

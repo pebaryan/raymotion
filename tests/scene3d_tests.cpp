@@ -4839,6 +4839,38 @@ static void cinematicQuality() {
         std::remove("scene3d_black.png");
     }
 
+    // Scene::ambientOcclusion darkens where a box meets the floor, not the open floor, and not what a lamp lights.
+    {
+        auto corner = [](float ao, float sun) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 3, 5 };
+            s->camera.target = { 0, 0, 0 };
+            s->environmentGenerator = [] { return GenImageColor(64, 32, WHITE); };
+            s->environmentIntensity = 0.5f;
+            s->quality = Quality::Cinematic;
+            s->ambientOcclusion = ao;
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(40, 0.2f, 40), m)->position = { 0, -0.1f, 0 };
+            s->add(g3d::Geometry::box(2, 2, 2), m)->position = { 0, 1, -1 };    // its front face stands at z 0
+            if (sun > 0) s->lights.push_back(g3d::Light::directional({ 0, 5, 5 }, WHITE, sun, false));
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto lum = [](const Image& img, Vector3 p) {
+            Camera3D cam{ { 0, 3, 5 }, { 0, 0, 0 }, { 0, 1, 0 }, 45, CAMERA_PERSPECTIVE };
+            const Vector2 q = GetWorldToScreenEx(p, cam, W, H);
+            return (int)GetImageColor(img, (int)q.x, (int)q.y).r;
+        };
+        const Image off = corner(0, 0), on = corner(1, 0);
+        const Vector3 foot{ 0, 0, 0.08f }, open{ 0, 0, 1.6f };
+        std::printf("occlusion: foot of the box %d -> %d, open floor %d -> %d\n",
+                    lum(off, foot), lum(on, foot), lum(off, open), lum(on, open));
+        CHECK(lum(on, foot) < lum(off, foot) - 25);
+        CHECK(std::abs(lum(on, open) - lum(off, open)) <= 3);
+        UnloadImage(off); UnloadImage(on);
+    }
+
     // Scene::bloom spreads only what is above white, and Cinematic depth of field averages light: a small, very
     // bright box glows round itself, and out of focus it becomes a bright disc instead of fading away.
     {
