@@ -4871,6 +4871,73 @@ static void cinematicQuality() {
         UnloadImage(off); UnloadImage(on);
     }
 
+    // Soft shadows are sharp near the contact and wider far from it; cascades reach past shadowExtent.
+    {
+        auto plates = [](float softness) {                       // seen from above: two shadows, the casters unseen
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 10, 0.001f };
+            s->camera.target = { 0, 0, 0 };
+            s->camera.orthographic = true;
+            s->camera.orthoHeight = 10;
+            s->quality = Quality::Cinematic;
+            s->shadowSoftness = softness;
+            s->shadowMapSize = 1024;
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(40, 0.2f, 40), m)->position = { 0, -0.1f, 0 };
+            g3d::Material caster = m;
+            caster.shadowOnly = true;
+            s->add(g3d::Geometry::box(3, 0.05f, 3), caster)->position = { -3.5f, 0.3f, 0 };
+            s->add(g3d::Geometry::box(3, 0.05f, 3), caster)->position = { 3.5f, 5, 0 };
+            s->lights.push_back(g3d::Light::directional({ 0, 12, 0.05f }, WHITE, 1.5f, true));
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto between = [](const Image& img, int from, int to) {  // pixels neither lit nor in full shadow, on the middle row
+            const int lit = (int)GetImageColor(img, W / 2, H / 2).r;
+            int n = 0, darkest = lit;
+            for (int x = from; x < to; x++) darkest = std::min(darkest, (int)GetImageColor(img, x, H / 2).r);
+            for (int x = from; x < to; x++) {
+                const int v = (int)GetImageColor(img, x, H / 2).r;
+                n += v > darkest + (lit - darkest) / 8 && v < lit - (lit - darkest) / 8;
+            }
+            return n;
+        };
+        const Image hard = plates(0), soft = plates(8);
+        const int hardHigh = between(hard, 0, W / 2), hardLow = between(hard, W / 2, W),      // the view is mirrored in x
+                  softHigh = between(soft, 0, W / 2), softLow = between(soft, W / 2, W);
+        std::printf("shadows: edge pixels low/high plate %d/%d hard, %d/%d soft\n", hardLow, hardHigh, softLow, softHigh);
+        CHECK(softHigh >= hardHigh + 6);
+        CHECK(softHigh >= softLow + 6);
+        CHECK(softLow <= hardLow + 4);
+        UnloadImage(hard); UnloadImage(soft);
+
+        auto far = [](int cascades) {                            // a shadow 30 units from the light's target
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 8, -22 };
+            s->camera.target = { 0, 0, -30 };
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(200, 0.2f, 200), m)->position = { 0, -0.1f, 0 };
+            g3d::Material caster = m;
+            caster.shadowOnly = true;
+            s->add(g3d::Geometry::box(3, 0.2f, 3), caster)->position = { 0, 2, -30 };
+            g3d::Light sun = g3d::Light::directional({ 0, 12, 0.05f }, WHITE, 1.2f, true);
+            sun.shadowExtent = 3;
+            sun.cascades = cascades;
+            sun.cascadeDistance = 50;
+            s->lights.push_back(sun);
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        const Image one = far(0), three = far(3);
+        const int lit = (int)GetImageColor(one, W / 2, H / 2).r, shaded = (int)GetImageColor(three, W / 2, H / 2).r;
+        std::printf("shadows: 30 units from the target %d with one map, %d with cascades\n", lit, shaded);
+        CHECK(shaded < lit - 40);
+        CHECK(std::abs((int)GetImageColor(one, 6, H / 2).r - (int)GetImageColor(three, 6, H / 2).r) <= 3);   // open floor alike
+        UnloadImage(one); UnloadImage(three);
+    }
+
     // Scene::bloom spreads only what is above white, and Cinematic depth of field averages light: a small, very
     // bright box glows round itself, and out of focus it becomes a bright disc instead of fading away.
     {

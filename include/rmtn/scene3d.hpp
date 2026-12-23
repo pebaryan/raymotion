@@ -649,6 +649,10 @@ struct Light {
     bool castShadow = false;
     float shadowExtent = 8;         // directional: half-size of the shadowed area around target
     float shadowBias = 0.02f;       // world units, on top of an automatic slope/texel bias
+    // Directional only. 0: one map over shadowExtent round target. 1..4: that many maps fitted to the camera's view
+    // out to cascadeDistance, sharp near and coarse far (each takes a tile); shadowExtent is then not used.
+    int cascades = 0;
+    float cascadeDistance = 60;
     std::function<void(int t, Light& self)> up;
 
     static Light directional(Vector3 from, Color c = WHITE, float intensity = 1, bool shadow = false);
@@ -1601,6 +1605,8 @@ struct Scene {
     enum class Quality { Classic, Cinematic };
     Quality quality = Quality::Classic;
     float exposure = 0;             // Cinematic: stops added before the curve (-1 halves the light, +1 doubles it)
+    float shadowSoftness = 0;       // Cinematic: the angular width of every light's source in degrees; shadows are
+                                    // sharp at the contact and soften with distance from it (0: the same edge everywhere)
     float ambientOcclusion = 0;     // Cinematic: how much sky and environment light is taken from corners, gaps and
                                     // contacts (0: none, 1: as computed); lamps and sun are not dimmed
     float occlusionRadius = 0.5f;   // ... and how far, in world units, a surface looks for what shuts it in

@@ -1098,6 +1098,7 @@ uniform int lightCount;
 uniform int lightType[8]; uniform vec3 lightPos[8]; uniform vec3 lightDir[8]; uniform vec3 lightColor[8];
 uniform float lightRange[8]; uniform float lightCosInner[8]; uniform float lightCosOuter[8];
 uniform int lightShadow[8]; uniform float lightBias[8];
+uniform int lightCascades[8]; uniform float shadowSpread;     // Scene::shadowSoftness: tan of half the source's width
 uniform float roughness; uniform float metalness; uniform float reflection; uniform vec3 emissive; uniform int unlit; uniform float opacity;
 uniform int receiveShadow;
 uniform int fieldOn;                                   // drawing a g3d::Field
@@ -1191,6 +1192,26 @@ float shadowAt(int tile, float bias, float ndl, vec3 ng) {
     float slope = sinL / max(ndl, 0.1);
     float b = bias + texelWorld * (1.5 + min(slope, 4.0));
     vec2 lo = r.xy + vec2(1.5 * atlasTexel), hi = r.xy + r.zw - vec2(1.5 * atlasTexel);
+    if (shadowSpread > 0.0) {                    // percentage-closer soft shadows, in atlas texels
+        vec2 at = r.xy + p.xy * r.zw;
+        float turn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) * 6.2831853;
+        float grow = texelWorld * min(slope, 4.0);                       // a sloped receiver needs more bias further out
+        float reach = clamp(shadowSpread * (zf - prm.x) / texelWorld, 1.0, 24.0), sum = 0.0, count = 0.0;
+        for (int i = 0; i < 24; i++) {                                   // what is in the way, and how far above
+            float f = sqrt((float(i) + 0.5) / 24.0), a = turn + float(i) * 2.3999632;
+            vec2 uv = clamp(at + vec2(cos(a), sin(a)) * f * reach * atlasTexel, lo, hi);
+            float z = linearDepth(texture(shadowAtlas, uv).r, prm);
+            if (zf - z > b + f * reach * grow) { sum += z; count += 1.0; }
+        }
+        if (count == 0.0) return 1.0;
+        float wide = clamp(shadowSpread * (zf - sum / count) / texelWorld, 1.0, 24.0), open = 0.0;
+        for (int i = 0; i < 32; i++) {
+            float f = sqrt((float(i) + 0.5) / 32.0), a = turn + float(i) * 2.3999632;
+            vec2 uv = clamp(at + vec2(cos(a), sin(a)) * f * wide * atlasTexel, lo, hi);
+            open += zf - linearDepth(texture(shadowAtlas, uv).r, prm) > b + f * wide * grow ? 0.0 : 1.0;
+        }
+        return open / 32.0;
+    }
     float lit = 0.0;
     for (int x = -1; x <= 1; x++)
         for (int y = -1; y <= 1; y++) {
@@ -1270,6 +1291,12 @@ float cloudShadowAt(vec3 p) {
 }
 // Light i at this fragment: `l` points to it and `ndl` is n.l; returns the attenuation
 // times shadow (0 when the light does not reach a front-facing point).
+// Whether p is inside a tile's map, with room for the filter round it.
+bool inTile(int tile, vec3 p) {
+    vec4 clip = shadowVP[tile] * vec4(p, 1.0);
+    vec3 q = clip.xyz / clip.w * 0.5 + 0.5;
+    return q.z < 1.0 && q.z > 0.0 && all(greaterThan(q.xy, vec2(0.03))) && all(lessThan(q.xy, vec2(0.97)));
+}
 float lightAt(int i, vec3 n, out vec3 l, out float ndl) {
     float atten = 1.0;
     if (lightType[i] == 0) l = -lightDir[i];
@@ -1288,6 +1315,7 @@ float lightAt(int i, vec3 n, out vec3 l, out float ndl) {
     if (ndl <= 0.0 || atten <= 0.0) return 0.0;
     if (lightShadow[i] >= 0 && receiveShadow == 1) {
         int tile = lightShadow[i] + (lightType[i] == 1 ? cubeFace(fragPos - lightPos[i]) : 0);
+        for (int c = 1; c < lightCascades[i] && !inTile(tile, fragPos); c++) tile++;    // the smallest map that has it
         vec3 ng = normalize(fragNormal);
         atten *= shadowAt(tile, lightBias[i], ndl, dot(ng, l) < 0.0 ? -ng : ng);
     }
@@ -3917,6 +3945,7 @@ struct Tile { Matrix vp; Vector4 rect, params; };
 struct Shadows {
     std::vector<Tile> tiles;
     int lightTile[MAX_LIGHTS];           // first tile of each light, -1 = unshadowed
+    int cascades[MAX_LIGHTS];            // maps of a cascaded directional light, else 0
 };
 
 // Loads a light-view camera into rlgl and returns its view-projection; `params` gets
@@ -3940,17 +3969,20 @@ Matrix loadTileCamera(Vector3 eye, Vector3 target, Vector3 up, bool perspective,
     return MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
 }
 
-Shadows renderShadows(const Scene& s, const std::vector<Item>& items) {
+Shadows renderShadows(const Scene& s, const std::vector<Item>& items, const Camera& cam, float aspect) {
     Shadows out;
     std::fill(std::begin(out.lightTile), std::end(out.lightTile), -1);
+    std::fill(std::begin(out.cascades), std::end(out.cascades), 0);
     const int count = std::min((int)s.lights.size(), MAX_LIGHTS);
     int tilesNeeded = 0;
     for (int i = 0; i < count; i++) {
         const Light& l = s.lights[(size_t)i];
         if (!l.castShadow) continue;
-        int n = l.type == Light::Type::Point ? 6 : 1;
+        const int maps = l.type == Light::Type::Directional ? std::clamp(l.cascades, 0, 4) : 0;
+        int n = l.type == Light::Type::Point ? 6 : std::max(maps, 1);
         if (tilesNeeded + n > MAX_TILES) break;
         out.lightTile[i] = tilesNeeded;
+        out.cascades[i] = maps;
         tilesNeeded += n;
     }
     if (!tilesNeeded) return out;
@@ -3985,7 +4017,40 @@ Shadows renderShadows(const Scene& s, const std::vector<Item>& items) {
         Vector3 dir = Vector3Subtract(l.target, l.position);
         const float dist = std::max(0.01f, Vector3Length(dir));
         dir = Vector3Scale(dir, 1 / dist);
-        if (l.type == Light::Type::Directional) {
+        if (l.type == Light::Type::Directional && out.cascades[i] > 0) {
+            // Each slice of the view gets a map round the sphere that holds it: its size does not change as the
+            // camera turns, and it moves in whole texels, so edges do not crawl.
+            const Vector3 fwd = Vector3Normalize(Vector3Subtract(cam.target, cam.position));
+            const Vector3 up = safeUp(dir, { 0, 1, 0 }), right = Vector3Normalize(Vector3CrossProduct(dir, up)), over = Vector3CrossProduct(right, dir);
+            const int maps = out.cascades[i];
+            const float nearest = std::max(cam.nearPlane, 0.5f), furthest = std::max(l.cascadeDistance, nearest * 2);
+            float from = cam.nearPlane;
+            for (int k = 1; k <= maps; k++) {
+                const float share = (float)k / maps;
+                const float to = 0.3f * (nearest + (furthest - nearest) * share) + 0.7f * nearest * std::pow(furthest / nearest, share);
+                float mid, radius;
+                if (cam.orthographic) {
+                    const float h = cam.orthoHeight / 2, deep = (to - from) / 2;
+                    mid = (from + to) / 2;
+                    radius = std::sqrt(deep * deep + h * h * (1 + aspect * aspect));
+                } else {
+                    const float t = std::tan(cam.fov * 0.5f * DEG2RAD), k2 = t * t * (1 + aspect * aspect);
+                    if (k2 >= (to - from) / (to + from)) { mid = to; radius = to * std::sqrt(k2); }
+                    else {
+                        mid = 0.5f * (from + to) * (1 + k2);
+                        radius = 0.5f * std::sqrt((to - from) * (to - from) + 2 * (from * from + to * to) * k2 + (from + to) * (from + to) * k2 * k2);
+                    }
+                }
+                radius *= 1.08f;                                        // room for the filter at the rim
+                Vector3 centre = Vector3Add(cam.position, Vector3Scale(fwd, mid));
+                const float texel = 2 * radius / tile, cx = Vector3DotProduct(centre, right), cy = Vector3DotProduct(centre, over);
+                centre = Vector3Add(centre, Vector3Add(Vector3Scale(right, std::floor(cx / texel) * texel - cx),
+                                                       Vector3Scale(over, std::floor(cy / texel) * texel - cy)));
+                const float back = radius + std::max(furthest, 50.f);   // what stands between the sun and the slice
+                renderTile(Vector3Subtract(centre, Vector3Scale(dir, back)), centre, up, false, radius, 0.01f, back + radius);
+                from = to;
+            }
+        } else if (l.type == Light::Type::Directional) {
             // Pulled back so everything within shadowExtent of the target is in front of it.
             const float back = dist + 2.0f * l.shadowExtent;
             renderTile(Vector3Subtract(l.target, Vector3Scale(dir, back)), l.target, safeUp(dir, { 0, 1, 0 }),
@@ -4365,6 +4430,11 @@ void setSceneUniforms(const Scene& s, const Camera& cam, const Shadows& sh, Text
     SetShaderValueV(lit, L.cosInner, cin, SHADER_UNIFORM_FLOAT, MAX_LIGHTS);
     SetShaderValueV(lit, L.cosOuter, cosOut, SHADER_UNIFORM_FLOAT, MAX_LIGHTS);
     SetShaderValueV(lit, L.lightShadow, sh.lightTile, SHADER_UNIFORM_INT, MAX_LIGHTS);
+    SetShaderValueV(lit, GetShaderLocation(lit, "lightCascades"), sh.cascades, SHADER_UNIFORM_INT, MAX_LIGHTS);
+    {
+        const float spread = gpu.hdr && s.shadowSoftness > 0 ? std::tan(0.5f * std::min(s.shadowSoftness, 90.f) * DEG2RAD) : 0.f;
+        SetShaderValue(lit, GetShaderLocation(lit, "shadowSpread"), &spread, SHADER_UNIFORM_FLOAT);
+    }
     SetShaderValueV(lit, L.lightBias, bias, SHADER_UNIFORM_FLOAT, MAX_LIGHTS);
     SetShaderValue(lit, L.fogColor, &fog, SHADER_UNIFORM_VEC3);
     SetShaderValue(lit, L.fogNear, &s.fogNear, SHADER_UNIFORM_FLOAT);
@@ -6087,6 +6157,7 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
         SetShaderValueV(m, GetShaderLocation(m, "lightCosInner"), cin, SHADER_UNIFORM_FLOAT, MAX_LIGHTS);
         SetShaderValueV(m, GetShaderLocation(m, "lightCosOuter"), cosOut, SHADER_UNIFORM_FLOAT, MAX_LIGHTS);
         SetShaderValueV(m, GetShaderLocation(m, "lightShadow"), sh.lightTile, SHADER_UNIFORM_INT, MAX_LIGHTS);
+        SetShaderValueV(m, GetShaderLocation(m, "lightCascades"), sh.cascades, SHADER_UNIFORM_INT, MAX_LIGHTS);
         SetShaderValueV(m, GetShaderLocation(m, "lightBias"), bias, SHADER_UNIFORM_FLOAT, MAX_LIGHTS);
         if (!sh.tiles.empty()) {
             Matrix vps[MAX_TILES];
@@ -7008,7 +7079,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
 
     rlMatrixMode(RL_PROJECTION);
     rlPushMatrix();
-    const Shadows shadows = renderShadows(s, items);
+    const Shadows shadows = renderShadows(s, items, cam, vp.height > 0 ? vp.width / vp.height : 1.f);
     items.erase(std::remove_if(items.begin(), items.end(), [](const Item& it) { return it.obj->material.shadowOnly; }), items.end());
     gpu.pr.drops = gpu.pr.splashes = 0;
     PrecipFrame precip = precipFrame(s);
@@ -8180,7 +8251,8 @@ void render(Scene& s, int t, const Ctx& c, Rectangle viewport, Camera* camera) {
             const Vector3 d = Vector3Subtract(l.target, l.position);
             if (Vector3Length(d) > 1e-6f) {
                 cull.shadowDirs.push_back(Vector3Normalize(d));
-                cull.footprints.push_back({ l.target, Vector3Normalize(d), l.shadowExtent });
+                if (l.cascades > 0) cull.footprints.push_back({ cam.position, Vector3Normalize(d), l.cascadeDistance });
+                else cull.footprints.push_back({ l.target, Vector3Normalize(d), l.shadowExtent });
             }
         }
     }

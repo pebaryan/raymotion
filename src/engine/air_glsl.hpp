@@ -49,6 +49,7 @@ uniform int scatterLights; uniform int lightCount;
 uniform int lightType[8]; uniform vec3 lightPos[8]; uniform vec3 lightDir[8]; uniform vec3 lightColor[8];
 uniform float lightRange[8]; uniform float lightCosInner[8]; uniform float lightCosOuter[8];
 uniform int lightShadow[8]; uniform float lightBias[8];
+uniform int lightCascades[8];
 
 // ---- the fog, as the lit shader has it: how much of the way to distance d along dir is fog (0 clear, 1 opaque)
 float fogAt(vec3 dir, float d) {
@@ -104,6 +105,17 @@ float shadowAtP(int tile, float bias, vec3 p) {
     }
     return lit * 0.25;
 }
+// The tile of a directional light's cascades that holds p (its only tile when it has none).
+int cascadeTile(int light, vec3 p) {
+    int tile = lightShadow[light];
+    for (int c = 1; c < lightCascades[light]; c++) {
+        vec4 clip = shadowVP[tile] * vec4(p, 1.0);
+        vec3 q = clip.xyz / clip.w * 0.5 + 0.5;
+        if (q.z < 1.0 && all(greaterThan(q.xy, vec2(0.03))) && all(lessThan(q.xy, vec2(0.97)))) break;
+        tile++;
+    }
+    return tile;
+}
 int cubeFace(vec3 d) {
     vec3 a = abs(d);
     if (a.x >= a.y && a.x >= a.z) return d.x > 0.0 ? 0 : 1;
@@ -155,7 +167,7 @@ void main() {
         qPrev = q; bPrev = b;
         if (w <= 0.0) continue;
         float vis = 1.0;
-        if (sun >= 0 && lightShadow[sun] >= 0) vis = shadowAtP(lightShadow[sun], lightBias[sun], p);
+        if (sun >= 0 && lightShadow[sun] >= 0) vis = shadowAtP(cascadeTile(sun, p), lightBias[sun], p);
         if (cloudShadowOn == 1 && cloudShadowLight == sun) vis *= cloudVisAt(p);
         sumLit += w * (ambientK + (1.0 - ambientK) * mix(1.0, vis * shape, sunGain));
         if (scatterLights == 1) {
@@ -170,7 +182,7 @@ void main() {
                 if (lightRange[k] > 0.0) { float kk = clamp(1.0 - dist * dist / (lightRange[k] * lightRange[k]), 0.0, 1.0); atten = kk * kk; }
                 if (lightType[k] == 2) atten *= smoothstep(lightCosOuter[k], lightCosInner[k], dot(-l, lightDir[k]));
                 if (atten <= 0.0) continue;
-                if (lightShadow[k] >= 0) atten *= shadowAtP(lightShadow[k] + (lightType[k] == 1 ? cubeFace(p - lightPos[k]) : 0), lightBias[k], p);
+                if (lightShadow[k] >= 0) atten *= shadowAtP(lightType[k] == 1 ? lightShadow[k] + cubeFace(p - lightPos[k]) : cascadeTile(k, p), lightBias[k], p);
                 acc += lightColor[k] * (atten * phaseShape(dot(dir, l)));
             }
             lights += w * 0.5 * acc;

@@ -1,6 +1,6 @@
 # 3D rendering quality plan (proposed for 0.18)
 
-Status: **R0 to R5 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
+Status: **R0 to R6 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
 2026-12-22 that the owner asked for. Version 0.18 and opt-in are agreed; the scope and speed decisions at the end are still open.
 
 Goal: a photorealistic quality level for `g3d` scenes, chosen per scene, with every existing composition
@@ -131,6 +131,20 @@ to linear before exposure and ACES. So blending behaves as in `Classic`, and onl
 - Limits: grass, particles, transparent things and water neither cast nor receive it; it costs a second draw of
   the opaque geometry (not timed); stills only, so flicker under a moving camera is not checked.
 - Seen, older than this step: a stair-stepped edge on the plate's boxes, probably shadow resolution (R6).
+
+## R6 as built
+
+- `Scene::shadowSoftness` (degrees, 0 by default, Cinematic): a blocker search and a wider filter, so an edge is
+  sharp at its contact and softens with height. Affects every shadowing light.
+- `Light::cascades` and `cascadeDistance` (directional, either quality, 0 by default): up to four maps fitted to
+  the view, rounded to whole texels. The smallest map that holds a point is used, in the air march too.
+- Script `shadowSoftness(degrees)`, `shadowCascades(light, count, distance)`; JSON `shadowSoftness`, `cascades`,
+  `cascadeDistance`.
+- Checked: a plate 5 up has an 11-pixel edge and one 0.3 up stays sharp; a shadow 30 units from the light's
+  target appears with cascades and not without.
+- Limits: the soft edge is capped at 24 texels, so it stops widening; it is sampled with per-pixel noise. Stability
+  under a moving camera (the step's "done when") is by construction and **not checked in motion**; the change of
+  sharpness between cascades is not blended.
 
 ## Risks
 
