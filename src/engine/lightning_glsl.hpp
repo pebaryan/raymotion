@@ -27,6 +27,7 @@ in vec4 fragColor;
 out vec4 finalColor;
 uniform vec3 glowCol;
 uniform vec3 coreCol;
+uniform int hdrOut;
 void main() {
     float r = length(fragTexCoord);
     if (r >= 1.0) discard;
@@ -35,7 +36,7 @@ void main() {
     float halo = exp(-r * 2.2) * (1.0 - smoothstep(0.35, 1.0, r));
     float core = 1.0 - smoothstep(c * 0.3, c, r);
     vec3 col = glowCol * (glow * 0.9 + halo * 0.35) * gs * b + coreCol * core * b;
-    finalColor = vec4(pow(clamp(col, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+    finalColor = vec4(pow(clamp(col, 0.0, hdrOut == 1 ? 1e4 : 1.0), vec3(1.0 / 2.2)), 1.0);
 }
 )";
 

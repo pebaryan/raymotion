@@ -1549,6 +1549,7 @@ struct Scene {
     // `environmentFaces`, which wins over `environmentGenerator`.
     std::vector<std::string> environmentFaces;
     std::function<Image()> environmentGenerator;    // used when no file or faces are set; called once
+    std::shared_ptr<const void> environmentMade;    // the renderer's: tells this scene's generated image from a freed scene's
     float environmentIntensity = 1;
     float environmentRotation = 0;  // degrees about +y
     bool showEnvironment = false;   // also draw it as the backdrop
@@ -1588,6 +1589,14 @@ struct Scene {
     // sky's colour (fogMode, fogDensity and fogFromSky are replaced; fogHeight and fogFalloff stay).
     // true keeps the scene's own fog.
     bool ownFog = false;
+    // Classic (the default): colours are clipped to 0..1 as they are drawn. Cinematic: the scene is drawn into a
+    // floating-point image that keeps what is brighter than white, and one filmic (ACES) curve maps it to the
+    // picture at the end. The curve applies to everything in the scene, flat and unlit colours too; `background`
+    // and the 2D content round the scene are left alone. Not applied, the scene drawing as Classic: planet ground
+    // (Material::earth, which has its own exposure) and cutPaper.
+    enum class Quality { Classic, Cinematic };
+    Quality quality = Quality::Classic;
+    float exposure = 0;             // Cinematic: stops added before the curve (-1 halves the light, +1 doubles it)
     int shadowMapSize = 1024;       // per atlas tile (shrunk if the atlas would pass 8192)
     // Culling (Object3D::cullRadius) keeps an out-of-view subtree whose shadow can fall into
     // view. It assumes shadows land no lower than this y, so it needs only follow the light

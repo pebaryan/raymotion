@@ -1,0 +1,105 @@
+# 3D rendering quality plan (proposed for 0.18)
+
+Status: **R0 and R1 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
+2026-12-22 that the owner asked for. Version 0.18 and opt-in are agreed; the scope and speed decisions at the end are still open.
+
+Goal: a photorealistic quality level for `g3d` scenes, chosen per scene, with every existing composition
+rendering as it does today.
+
+## Audit
+
+Read from `src/engine/scene3d.cpp`, `filters.cpp`, `render.cpp` and `include/rmtn/scene3d.hpp`, with one
+test plate (`out/audit/plate.cpp`, `plate.png`, `plate-dim.png`; local, not tracked). It covers the general
+3D path. The planet, ocean and cloud renderers were not audited one by one.
+
+| Item | Today | Gap |
+| --- | --- | --- |
+| Frame format | the lit shader gamma-encodes and clamps to RGBA8 | highlights are lost before any post-processing |
+| Image lighting | equirectangular PNG/JPG/`.hdr`; blur by mip level; Karis BRDF approximation | no irradiance or specular prefilter |
+| Direct light | normalised Blinn-Phong, constant specular colour | no GGX, no Fresnel; 8 lights |
+| Material maps | base colour, normal, glTF metallic-roughness | no occlusion or emissive map |
+| Occlusion | none (a baked share of light in impostor normal maps only) | no contact darkening |
+| Shadows | atlas, 1024 px per tile, 3x3 filter | no cascades, no distance-dependent softness |
+| Reflections | sky/environment; planar on water; screen-space on wet ground | nothing else reflects the scene |
+| Tone mapping, bloom | `Filter::film`, a 2D filter after the clamp | works on reconstructed highlights |
+| Depth of field | gather blur on RGBA8 | bright points do not form bokeh |
+| Anti-aliasing | 2x supersampling by default, box filter on encoded values | averaging is not in linear light |
+| Motion blur | sub-frame accumulation in a float target, off by default | only motion read through `frameTime` blurs |
+| Atmosphere | sky, height fog, volumetric shafts, clouds | none found that blocks this plan |
+
+Seen on the plate:
+
+- A bright sun turns the ground and the white boxes flat white.
+- Spheres and boxes show no darkening where they meet the ground.
+- The spheres show angular bright patches. The likely cause is the mip blur of the environment; **not yet
+  confirmed**.
+- The ground, at roughness 0.35, reflects none of the objects on it.
+
+## Rules
+
+1. **Opt-in.** A new `Scene::quality` (name to settle), default `Classic`. In `Classic` the pixels of
+   existing tests and films do not change. Each step is checked against stills taken before it.
+2. A frame stays a pure function of `t`. No temporal anti-aliasing, no exposure that adapts over frames.
+   Jitter, where needed, is hashed from the pixel.
+3. A scene still composites over 2D content (`background = BLANK`), so the float target keeps alpha.
+4. Every new option has a script binding, a test that can fail, and an off/on still in its review.
+
+## Steps
+
+| # | Step | Contents | Done when |
+| --- | --- | --- | --- |
+| R0 | Baseline | the test plate as a tracked test composition; stills of existing 3D showcases; frame times | the stills and times are recorded |
+| R1 | Linear HDR | RGBA16F scene target; one resolve pass with exposure and ACES; every scene shader writes linear (lit, water, particles, splats, lines, sky, clouds) | a value of 4.0 and one of 1.0 differ after tone mapping; `Classic` unchanged |
+| R2 | HDR post | bloom and depth of field on the float image; supersample resolve in linear light | a small bright source blooms and makes a disc out of focus |
+| R3 | Image lighting | prefiltered specular mips (GGX) and diffuse irradiance, computed once per environment; animated skies need a cheap update | the angular patches are gone; a white sphere in a white environment reads white |
+| R4 | Materials | GGX + Smith + Schlick Fresnel; energy balance between diffuse and specular; occlusion and emissive maps | a roughness ramp matches a reference render by eye and in highlight width |
+| R5 | Occlusion | screen-space ambient occlusion on indirect light only | contact and gap darkening on the plate, none on open ground |
+| R6 | Shadows | cascades for directional lights; contact-hardening soft shadows | sharp at the contact, soft far off, stable under a moving camera |
+| R7 | Reflections | the wet-ground ray march for any material, fading to the environment | the plate's ground reflects the spheres; no smearing at screen edges |
+| R8 | Release | `docs/rendering.md`, bindings, one demo reel per headline feature | QC as AGENTS.md requires |
+
+Order: R0, R1, R2, R3, R4, R5, R6, R7, R8. R1 comes first because R2, R3, R4 and R7 build on it. R6 and R7
+are the two to drop if the release has to be smaller.
+
+## R0: the baseline
+
+`python tools/render_baseline.py save --bin <build>` writes one still and its time for 38 compositions (14
+built in, 22 scripts, the two test plates of `examples/scripts/render_plate.cpp`); `check` compares a new
+render with them. Stills stay in `out/render-baseline/`, because they depend on the GPU.
+
+- With the renderer unchanged, all 38 match with no pixel different, and a one-level change to one pixel is
+  reported.
+- Slowest stills on the owner's machine, from a cold process: `osm_city` 45-48 s, `planet_descent` 27-29 s,
+  `far-and-near` 21 s, `weather-day` 18 s, `flora` 17 s, `flora_forest` 15 s, `forest_light` 13 s. Most of the
+  rest take under 3.5 s. These include start-up and asset generation, so they are not frame rates.
+- Not covered: one frame per composition only (40% of its duration), and no motion blur or `--ss` variants.
+
+## R1 as built
+
+`Scene::quality = Cinematic` and `Scene::exposure`; `Classic` is the default. It differs from the step table
+above: the shaders still write gamma-encoded colour, now without the clip at 1, and the last pass turns it back
+to linear before exposure and ACES. So blending behaves as in `Classic`, and only the clamps changed.
+
+- The procedural sky is floating point in this mode, and its sun disc is 8 times white (1.4 in `Classic`).
+- Depth of field runs before the curve, on the floating-point picture (it still averages encoded values).
+- Planet ground and cutPaper scenes stay `Classic`.
+- Everything else in the scene goes through the curve, unlit and emissive colours too: porch_rain's windows
+  turn from orange to a duller yellow. R4 (emissive strength) is where that is answered.
+- Not yet handled: PNG/JPG environments are 8-bit, and their white maps to about 90% grey at exposure 0.
+
+## Risks
+
+- **R1 is the widest change.** Several shaders encode their own output, and line art, unlit colours, toon,
+  hatch and cut paper expect colours to come through exactly. Those styles stay outside tone mapping, or
+  get exposure 0 and no curve.
+- **Cost.** Float targets at 2x supersampling, occlusion and reflections add GPU time and memory. CI renders
+  with software GL, where some suites already take a long time.
+- **Animated environments** (time of day, weather) re-run the prefilter in R3 each time the sky changes.
+
+## To decide
+
+1. **Version:** 0.18, after 0.17 ships, or later in the backlog (natural disasters, human animation).
+2. **Scope:** R0-R8, or stop after R5 and take shadows and reflections later.
+3. **Target:** real-time-game look at today's render speed, or the best picture even if a frame takes much
+   longer. This changes the choices in R5-R7.
+4. **Default:** whether new scenes should eventually default to the new quality level.

@@ -116,6 +116,17 @@ void first(int t) { }
         self.assertIn("unknown media::mix option", check(mix='"{\\"duck\\":-9}"'))
         self.assertIn("duckDb must be a number", check(mix='"{\\"duckDb\\":3}"'))
 
+    def test_scene_quality_settings(self):
+        script = '''void configure(Composition &inout c) { c.name = "q"; c.w = 64; c.h = 32; c.duration = 1; scene(0, 1, "first"); }
+void first(int t) { g3d::Scene3D@ s = g3d::scene(); s.quality("NAME"); s.exposure(STOPS); }
+'''
+        def run(name="cinematic", stops="-1"):
+            self.path.write_text(script.replace("NAME", name).replace("STOPS", stops))
+            return self.run_cli("still", "q", "--at", "0", "--png", self.cwd / "q.png", "--script", self.path, ok=None)
+
+        self.assertIn("classic or cinematic", run(name="filmic"))
+        self.assertIn("-16..16", run(stops="99"))
+
     def test_list_from_other_directory(self):
         self.assertIn("64x32", self.run_cli("--script", self.path, "list"))
         self.assertFalse((self.cwd / "out").exists())

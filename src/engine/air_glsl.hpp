@@ -184,6 +184,7 @@ void main() {
 // The composite, one fragment per pixel: the march's image brought up to size (a depth-aware filter that also averages
 // away the march's jitter), added to the picture, then the aerial perspective on whatever has a depth.
 const char* AIR_COMPOSITE_BODY = R"(
+uniform int hdrOut;
 uniform sampler2D sceneTex; uniform sampler2D depthTex; uniform sampler2D lowTex;
 uniform int volOn; uniform int filterOn;
 uniform int aerialOn; uniform float aerialK; uniform float aerialH; uniform vec3 aerialRGB;
@@ -236,7 +237,7 @@ void main() {
     }
     // A fixed dither (interleaved gradient noise, half a level either way): dark fog's gradients must not show 8-bit contours.
     float dn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
-    finalColor = vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)) + vec3(dn * step(0.01, src.a) / 255.0), src.a);
+    finalColor = vec4(pow(clamp(c, 0.0, hdrOut == 1 ? 1e4 : 1.0), vec3(1.0 / 2.2)) + vec3(dn * step(0.01, src.a) / 255.0), src.a);
 }
 )";
 

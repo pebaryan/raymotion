@@ -4694,6 +4694,76 @@ static void mapForestTests() {
     }
 }
 
+// Scene::quality: an environment of a known linear value shows what each mode does to what is above white.
+static Image constantSky(float value) {
+    float* p = (float*)MemAlloc(64 * 32 * 4 * sizeof(float));
+    for (int i = 0; i < 64 * 32; i++) { p[4 * i] = p[4 * i + 1] = p[4 * i + 2] = value; p[4 * i + 3] = 1; }
+    return Image{ p, 64, 32, 1, PIXELFORMAT_UNCOMPRESSED_R32G32B32A32 };
+}
+static void cinematicQuality() {
+    using Quality = g3d::Scene::Quality;
+    // Each call frees its scene, so a later one may sit at the same address: it must still get its own sky.
+    auto centre = [](float value, Quality q, float exposure, bool dof = false) {
+        auto s = std::make_shared<g3d::Scene>();
+        s->camera.position = { 0, 0, 5 };
+        s->environmentGenerator = [value] { return constantSky(value); };
+        s->showEnvironment = true;
+        s->quality = q;
+        s->exposure = exposure;
+        if (dof) { s->camera.dof.aperture = 1; s->camera.dof.focusDistance = 5; s->camera.dof.maxBlur = 6; }
+        Comp c = sceneComp(s);
+        const Image img = render(c, 0);
+        const int v = GetImageColor(img, W / 2, H / 2).r;
+        UnloadImage(img);
+        return v;
+    };
+    CHECK(centre(1, Quality::Classic, 0) == 255);
+    CHECK(centre(4, Quality::Classic, 0) == 255);                       // clipped: the same as 1
+    CHECK(std::abs(centre(1, Quality::Cinematic, 0) - 231) <= 3);       // ACES(1) = 0.804, encoded
+    CHECK(std::abs(centre(4, Quality::Cinematic, 0) - 252) <= 3);       // ACES(4) = 0.974
+    CHECK(std::abs(centre(1, Quality::Cinematic, -1) - 206) <= 3);      // ACES(0.5) = 0.616
+    CHECK(std::abs(centre(2, Quality::Cinematic, -1) - 231) <= 3);      // exposure is in stops
+    CHECK(std::abs(centre(4, Quality::Cinematic, 0, true) - 252) <= 3); // through depth of field, still above white
+
+    // The procedural sky is painted deeper than 8 bits: the sun's disc stays far above white, so two stops down it
+    // is still the brightest thing (an 8-bit sky would have clipped it to 1, which shows as ACES(0.25) = 137).
+    auto sun = [](Quality q) {
+        auto s = std::make_shared<g3d::Scene>();
+        s->camera.position = { 0, 0, 5 };
+        s->camera.target = { 0, 0.25f, 0 };                             // look at the sun
+        s->sky.enabled = true;
+        s->sky.sunDirection = { 0, 0.05f, -1 };                         // 3 degrees up: the disc fades out at the horizon itself
+        s->sky.sunColor = WHITE;
+        s->sky.sunSize = 6;
+        s->quality = q;
+        s->exposure = -2;
+        Comp c = sceneComp(s);
+        const Image img = render(c, 0);
+        const int v = GetImageColor(img, W / 2, H / 2).r;
+        std::printf("sun through the %s sky: %d\n", q == Quality::Classic ? "classic" : "cinematic", v);
+        UnloadImage(img);
+        return v;
+    };
+    CHECK(sun(Quality::Classic) == 255);
+    CHECK(sun(Quality::Cinematic) >= 225);                              // ACES(8 / 4 = 2) = 0.915, encoded 245
+    CHECK(sun(Quality::Classic) == 255);                                // and back: the sky target is remade as 8-bit
+
+    // What the scene does not cover keeps its colour: `background` is not put through the curve.
+    for (Quality q : { Quality::Classic, Quality::Cinematic }) {
+        auto s = std::make_shared<g3d::Scene>();
+        s->camera.position = { 0, 0, 5 };
+        s->quality = q;
+        s->add(g3d::Geometry::box(1, 1, 1), unlit(WHITE));
+        Comp c = sceneComp(s, Color{ 40, 90, 160, 255 });
+        const Image img = render(c, 0);
+        CHECK(close(GetImageColor(img, 2, 2), Color{ 40, 90, 160, 255 }, 0));
+        const int box = GetImageColor(img, W / 2, H / 2).r;
+        CHECK(q == Quality::Classic ? box == 255 : std::abs(box - 231) <= 3);
+        CHECK(allOpaque(img));
+        UnloadImage(img);
+    }
+}
+
 int main() try {
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
@@ -4744,6 +4814,7 @@ int main() try {
     environmentPoles(dir);
     cubeSkybox(dir);
     skyAndFog();
+    cinematicQuality();
     depthOfField();
     determinism();
     toonShading();

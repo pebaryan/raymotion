@@ -1242,7 +1242,8 @@ vec3 envBRDF(vec3 spec, float rough, float ndv) {
     return spec * ab.x + ab.y;
 }
 
-vec4 encode(vec3 c, float a) { return vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), a); }
+uniform int hdrOut;          // Scene::quality Cinematic: values above white are kept for the tone curve
+vec4 encode(vec3 c, float a) { return vec4(pow(clamp(c, 0.0, hdrOut == 1 ? 1e4 : 1.0), vec3(1.0 / 2.2)), a); }
 
 // How much of the sun gets through the clouds to p: the shadow map is the transmittance on the plane
 // y = cloudShadowMap.w, so p is carried along the sun's rays to that plane first (a hill is shadowed
@@ -1771,6 +1772,26 @@ void main() {
 }
 )";
 
+// Scene::quality Cinematic: the floating-point picture (gamma-encoded, premultiplied, values above 1 kept) to the
+// canvas: back to linear, exposure, ACES (Narkowicz), encode. A fixed dither keeps gradients free of bands.
+const char* RESOLVE_FS = R"(#version 330
+in vec2 fragTexCoord; in vec4 fragColor;
+uniform sampler2D texture0; uniform float exposure;
+out vec4 finalColor;
+void main() {
+    vec4 p = texture(texture0, fragTexCoord);
+    float peak = max(p.r, max(p.g, p.b));
+    float a = clamp(p.a, 0.0, 1.0);
+    float cover = max(a, min(peak, 1.0));               // glows over nothing have colour and no alpha
+    if (cover <= 0.0) discard;
+    vec3 lin = pow(max(p.rgb / cover, 0.0), vec3(2.2)) * exp2(exposure);
+    vec3 m = clamp(lin * (2.51 * lin + 0.03) / (lin * (2.43 * lin + 0.59) + 0.14), 0.0, 1.0);
+    float dn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
+    vec3 s = clamp(pow(m, vec3(1.0 / 2.2)) + dn / 255.0 * step(1e-5, m), 0.0, 1.0);
+    finalColor = vec4(s * cover, a);
+}
+)";
+
 // Scene::cutPaper: the finished picture re-cut as layered paper. In and out are premultiplied by alpha.
 const char* PAPER_FS = R"(#version 330
 in vec2 fragTexCoord; in vec4 fragColor;
@@ -1983,6 +2004,7 @@ float fbm(vec2 x) {
     for (int i = 0; i < 5; i++) { v += a * vnoise(x); x = x * 2.03 + vec2(17.1, 9.3); a *= 0.5; }
     return v;
 }
+uniform int hdrOut;
 void main() {
     vec2 uv = gl_FragCoord.xy / size;
     float phi = (uv.x - 0.5) * 2.0 * PI, theta = uv.y * PI;
@@ -2017,8 +2039,9 @@ void main() {
     }
     // The sun's glow, then the disc (hidden below the horizon).
     c += sunColor * sunGlow * (0.25 * pow(max(toSun, 0.0), 48.0) + 0.6 * pow(max(toSun, 0.0), 600.0));
-    if (sunCos < 1.0) c = mix(c, sunColor * 1.4, smoothstep(sunCos - 0.00002, sunCos + 0.00002, toSun) * smoothstep(-0.01, 0.01, h));
-    finalColor = vec4(pow(clamp(c, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+    if (sunCos < 1.0) c = mix(c, sunColor * (hdrOut == 1 ? 8.0 : 1.4),                                 // Cinematic: the disc is far above white
+        smoothstep(sunCos - 0.00002, sunCos + 0.00002, toSun) * smoothstep(-0.01, 0.01, h));
+    finalColor = vec4(pow(clamp(c, 0.0, hdrOut == 1 ? 1e4 : 1.0), vec3(1.0 / 2.2)), 1.0);
 }
 )";
 
@@ -2058,7 +2081,7 @@ struct LineLocs { int depthTex, texel, zNear, zFar, ortho, pixelWorld, pxScale, 
 constexpr int MAX_STYLES = 64;
 
 // An offscreen target with a sampleable depth texture (for depth of field).
-struct DepthTarget { unsigned int fbo = 0, color = 0, depth = 0; int w = 0, h = 0; };
+struct DepthTarget { unsigned int fbo = 0, color = 0, depth = 0; int w = 0, h = 0; bool hdr = false; };
 
 // Volumetric clouds (Scene::clouds): shaders and baked noise made lazily at the first cloud frame.
 struct CloudGpu {
@@ -2129,6 +2152,7 @@ struct Gpu {
     std::map<uint64_t, BodyMesh> bodyMeshes;    // the meshes of Scene::waterBodies, by shape (waterBodyKey)
     SkyLocs S{};
     RenderTexture skyTarget{};          // the procedural sky, remade each frame
+    bool skyHdr = false;                // ... as floating point (Cinematic)
     DofLocs D{};
     GbufLocs G{};
     LineLocs N{};
@@ -2164,10 +2188,13 @@ struct Gpu {
     unsigned int atlasFbo = 0, atlasTex = 0;
     int atlasSize = 0;
     DepthTarget sceneTarget, lineTarget;
+    DepthTarget hdrTarget;               // Cinematic with depth of field: the blurred picture, before the curve
+    Shader resolve{};                    // Cinematic: the tone curve
+    bool hdr = false;                    // the scene being drawn is Cinematic
     DepthTarget reflTarget, refrTarget;  // the water's mirrored scene, and the opaque scene copied for the water to look through
     Mesh skyCube{};
     std::map<std::string, Texture2D> textures;
-    std::map<const Scene*, Texture2D> generated;    // environmentGenerator results
+    std::map<const void*, std::pair<std::weak_ptr<const void>, Texture2D>> generated;    // environmentGenerator results, by Scene::environmentMade
     struct Dynamic { DynamicTexturePtr keep; Texture2D tex{}; RenderTexture canvas{}; long long made = LLONG_MIN; unsigned version = 0; };
     std::map<const DynamicTexture*, Dynamic> dynamic;   // Material::dynamicMap textures
     int frame = 0;                                      // the frame being drawn (for dynamic maps)
@@ -2236,13 +2263,15 @@ void releaseGpu() {
     }
     if (gpu.atlasFbo) rlUnloadFramebuffer(gpu.atlasFbo);
     unloadDepthTarget(gpu.sceneTarget);
+    unloadDepthTarget(gpu.hdrTarget);
+    if (gpu.resolve.id) UnloadShader(gpu.resolve);
     unloadDepthTarget(gpu.lineTarget);
     unloadDepthTarget(gpu.reflTarget);
     unloadDepthTarget(gpu.refrTarget);
     if (gpu.skyCube.vertexCount) UnloadMesh(gpu.skyCube);
     for (auto& pair : gpu.ocean.tex) for (unsigned id : pair) if (id) rlUnloadTexture(id);
     for (auto& [path, tex] : gpu.textures) UnloadTexture(tex);
-    for (auto& [scene, tex] : gpu.generated) UnloadTexture(tex);
+    for (auto& [token, made] : gpu.generated) UnloadTexture(made.second);
     for (auto& [src, d] : gpu.dynamic) {
         if (d.canvas.id) UnloadRenderTexture(d.canvas);
         else if (d.tex.id) UnloadTexture(d.tex);
@@ -2350,12 +2379,13 @@ void ensureGpu() {
     const std::string depthFs = spliceShader(DEPTH_FS);
     gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
     gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
+    gpu.resolve = LoadShaderFromMemory(nullptr, RESOLVE_FS);
     gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
     gpu.paper = LoadShaderFromMemory(nullptr, PAPER_FS);
     gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
     gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
     gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
+    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
         !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
         throw std::runtime_error("g3d: shader compilation failed");
     gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
@@ -2418,21 +2448,21 @@ bool ensureAtlas(int size) {
     return true;
 }
 
-DepthTarget& depthTarget(DepthTarget& t, int w, int h) {
-    if (t.fbo && t.w == w && t.h == h) return t;
+DepthTarget& depthTarget(DepthTarget& t, int w, int h, bool hdr = false) {
+    if (t.fbo && t.w == w && t.h == h && t.hdr == hdr) return t;
     unloadDepthTarget(t);
     t.fbo = rlLoadFramebuffer();
-    t.color = rlLoadTexture(nullptr, w, h, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
+    t.color = rlLoadTexture(nullptr, w, h, hdr ? RL_PIXELFORMAT_UNCOMPRESSED_R16G16B16A16 : PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, 1);
     t.depth = rlLoadTextureDepth(w, h, false);
     rlFramebufferAttach(t.fbo, t.color, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
     rlFramebufferAttach(t.fbo, t.depth, RL_ATTACHMENT_DEPTH, RL_ATTACHMENT_TEXTURE2D, 0);
     const bool ok = rlFramebufferComplete(t.fbo);
     rlDisableFramebuffer();
     if (!ok) { unloadDepthTarget(t); throw std::runtime_error("g3d: offscreen depth target incomplete"); }
-    t.w = w; t.h = h;
+    t.w = w; t.h = h; t.hdr = hdr;
     return t;
 }
-DepthTarget& sceneTarget(int w, int h) { return depthTarget(gpu.sceneTarget, w, h); }
+DepthTarget& sceneTarget(int w, int h) { return depthTarget(gpu.sceneTarget, w, h, gpu.hdr); }
 // The line pass reads ids and styles: no filtering between texels.
 DepthTarget& lineTarget(int w, int h) {
     const bool fresh = !(gpu.lineTarget.fbo && gpu.lineTarget.w == w && gpu.lineTarget.h == h);
@@ -2573,9 +2603,17 @@ Texture2D renderSky(const Scene& s, double frame, unsigned int callerFbo, int fb
     Sky k = s.weather.enabled ? inWeather(s.sky, s.weather, frame) : s.sky;     // with the weather worked in
     if (s.clouds.enabled) k.clouds = 0;         // the volumetric layer replaces the flat painted one
     const int w = std::clamp(k.resolution, 32, 4096), h = w / 2;
-    if (gpu.skyTarget.texture.width != w) {
+    if (gpu.skyTarget.texture.width != w || gpu.skyHdr != gpu.hdr) {
         if (gpu.skyTarget.id) UnloadRenderTexture(gpu.skyTarget);
         gpu.skyTarget = LoadRenderTexture(w, h);
+        if (gpu.hdr) {                          // the same target with 16-bit float colour
+            const unsigned deep = rlLoadTexture(nullptr, w, h, RL_PIXELFORMAT_UNCOMPRESSED_R16G16B16A16, 1);
+            rlFramebufferAttach(gpu.skyTarget.id, deep, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, 0);
+            rlUnloadTexture(gpu.skyTarget.texture.id);
+            gpu.skyTarget.texture.id = deep;    // .format stays 8-bit: it is what tells the shaders "gamma-encoded"
+            if (!rlFramebufferComplete(gpu.skyTarget.id)) throw std::runtime_error("g3d: floating-point sky target incomplete");
+        }
+        gpu.skyHdr = gpu.hdr;
     }
     rlDrawRenderBatchActive();
     rlEnableFramebuffer(gpu.skyTarget.id);
@@ -2613,6 +2651,7 @@ Texture2D renderSky(const Scene& s, double frame, unsigned int callerFbo, int fb
     SetShaderValue(gpu.sky, S.cloudOffset, &off, SHADER_UNIFORM_VEC2);
     SetShaderValue(gpu.sky, S.frame, &f, SHADER_UNIFORM_FLOAT);
     SetShaderValue(gpu.sky, S.seed, &seed, SHADER_UNIFORM_FLOAT);
+    { const int on = gpu.hdr ? 1 : 0; SetShaderValue(gpu.sky, GetShaderLocation(gpu.sky, "hdrOut"), &on, SHADER_UNIFORM_INT); }
     BeginShaderMode(gpu.sky);
     DrawRectangle(0, 0, w, h, WHITE);
     EndShaderMode();
@@ -2757,7 +2796,7 @@ Image loadEnvironmentFaces(const std::vector<std::string>& files) {
     return cubeToEquirect(faces);
 }
 
-Texture2D environmentTexture(const Scene& s) {
+Texture2D environmentTexture(Scene& s) {
     if (!s.environment.empty()) return texture(s.environment, true);
     if (!s.environmentFaces.empty()) {
         std::string key = "cube:";
@@ -2773,14 +2812,20 @@ Texture2D environmentTexture(const Scene& s) {
         return tex;
     }
     if (!s.environmentGenerator) return Texture2D{};
-    auto it = gpu.generated.find(&s);
-    if (it != gpu.generated.end()) return it->second;
+    if (s.environmentMade) {
+        const auto it = gpu.generated.find(s.environmentMade.get());
+        if (it != gpu.generated.end() && it->second.first.lock() == s.environmentMade) return it->second.second;
+    }
+    for (auto it = gpu.generated.begin(); it != gpu.generated.end();)        // the images of scenes that are gone
+        if (it->second.first.expired()) { UnloadTexture(it->second.second); it = gpu.generated.erase(it); }
+        else ++it;
     Image img = s.environmentGenerator();
     Texture2D tex = LoadTextureFromImage(img);
     UnloadImage(img);
     if (!IsTextureValid(tex)) throw std::runtime_error("g3d: environment generator produced no image");
     prepareEnvironmentTexture(tex);
-    gpu.generated[&s] = tex;
+    s.environmentMade = std::make_shared<char>();
+    gpu.generated[s.environmentMade.get()] = { s.environmentMade, tex };
     return tex;
 }
 
@@ -4145,6 +4190,19 @@ void drawSkybox(const Camera& cam) {
     SetShaderValue(gpu.lit, gpu.L.skybox, &zero, SHADER_UNIFORM_INT);
 }
 
+// Cinematic: `src` through the tone curve into the currently bound target (2D state, composition units).
+void compositeResolve(const DepthTarget& src, float exposure, float scale) {
+    SetShaderValue(gpu.resolve, GetShaderLocation(gpu.resolve, "exposure"), &exposure, SHADER_UNIFORM_FLOAT);
+    rlSetBlendFactorsSeparate(RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
+    BeginBlendMode(BLEND_CUSTOM_SEPARATE);
+    BeginShaderMode(gpu.resolve);
+    const Texture2D color{ src.color, src.w, src.h, 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8 };
+    DrawTexturePro(color, { 0, 0, (float)src.w, -(float)src.h }, { 0, 0, src.w / scale, src.h / scale }, { 0, 0 }, 0, WHITE);
+    EndShaderMode();
+    EndBlendMode();
+    rlDrawRenderBatchActive();
+}
+
 // Blurs `src` by depth into the currently bound target (2D state, composition units).
 void compositeDof(const DepthTarget& src, const Camera& cam, float scale, Vector2 viewY) {
     const auto& D = gpu.D;
@@ -5269,6 +5327,7 @@ void drawBolts(const Scene& s, const Camera& cam, const std::vector<LightningAct
     rlSetBlendFactorsSeparate(RL_ONE, RL_ONE, RL_ZERO, RL_ONE, RL_MAX, RL_FUNC_ADD);
     BeginBlendMode(BLEND_CUSTOM_SEPARATE);
     rlSetTexture(rlGetTextureIdDefault());
+    shI(gpu.bolt, "hdrOut", gpu.hdr ? 1 : 0);
     BeginShaderMode(gpu.bolt);
     shV3(gpu.bolt, "glowCol", linear3(l.color));
     shV3(gpu.bolt, "coreCol", { 1.f, 0.97f, 0.92f });
@@ -5465,7 +5524,7 @@ void drawClouds(const Scene& s, const CloudFrame& f, const Camera& cam, const De
     shV2(u, "vpSize", { (float)vw, (float)vh });
     shV2(u, "zNF", { cam.nearPlane, cam.farPlane });
     shF(u, "logFar", gpu.logDepth && s.atmosphere.compare != 4 ? cam.farPlane : 0.f);
-    shI(u, "lowTex", CLOUD_LOW_SLOT);
+    shI(u, "hdrOut", gpu.hdr ? 1 : 0); shI(u, "lowTex", CLOUD_LOW_SLOT);
     shF(u, "denoiseOn", f.c.denoise ? 1.f : 0.f);
     shI(u, "depthTex", DEPTH_SLOT);
     bindUnit(CLOUD_LOW_SLOT, g.lowTex);
@@ -5656,7 +5715,7 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
     const Shader& c = g.comp;
     camera(c, { (float)lw, (float)lh });
     setAirEnvironment(c, s, envTex);
-    shI(c, "volOn", vol ? 1 : 0); shI(c, "filterOn", 1);
+    shI(c, "hdrOut", gpu.hdr ? 1 : 0); shI(c, "volOn", vol ? 1 : 0); shI(c, "filterOn", 1);
     shI(c, "aerialOn", aerial ? 1 : 0);
     const AerialPerspective& a = s.aerial;
     shF(c, "aerialK", std::max(a.strength, 0.f) / 30000.f); shF(c, "aerialH", std::max(a.scaleHeight, 10.f));
@@ -5926,9 +5985,9 @@ Camera mirroredCamera(const Camera& cam, float level) {
     return m;
 }
 // An offscreen target that is read back as a texture: linear filtering, clamped, with `mips` the colour's chain.
-DepthTarget& waterTarget(DepthTarget& slot, int w, int h, bool mips) {
-    const bool fresh = !(slot.fbo && slot.w == w && slot.h == h);
-    DepthTarget& t = depthTarget(slot, w, h);
+DepthTarget& waterTarget(DepthTarget& slot, int w, int h, bool mips, bool hdr = false) {
+    const bool fresh = !(slot.fbo && slot.w == w && slot.h == h && slot.hdr == hdr);
+    DepthTarget& t = depthTarget(slot, w, h, hdr);
     if (fresh) {
         rlTextureParameters(t.color, RL_TEXTURE_MIN_FILTER, mips ? RL_TEXTURE_FILTER_MIP_LINEAR : RL_TEXTURE_FILTER_LINEAR);
         rlTextureParameters(t.color, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
@@ -6089,7 +6148,7 @@ void renderReflection(Scene& s, const Camera& cam, const Camera& mirror, const W
                       const Shadows& shadows, Texture2D envTex, float scale, const CloudFrame* clouds, int vw, int vh) {
     const float q = wv.water.reflections == Water::Reflections::Half ? 0.5f : wv.water.reflections == Water::Reflections::Quarter ? 0.25f : 1.f;
     const int rw = std::max(16, (int)std::lround(vw * q)), rh = std::max(16, (int)std::lround(vh * q));
-    DepthTarget& rt = waterTarget(gpu.reflTarget, rw, rh, true);
+    DepthTarget& rt = waterTarget(gpu.reflTarget, rw, rh, true, gpu.hdr);
     const long long blades = gpu.fieldBlades, shadowBlades = gpu.fieldShadowBlades, bodies = gpu.instanceBodies, tris = gpu.instanceTriangles;
     const Vector3 savedView = gpu.viewCam;
     rlDrawRenderBatchActive();
@@ -6146,14 +6205,14 @@ void renderReflection(Scene& s, const Camera& cam, const Camera& mirror, const W
     rlLoadIdentity();
     if (clouds) drawClouds(s, *clouds, mirror, rt, rw, rh, 0, 0, rw, rh, true);
     int mips = 0;
-    rlGenTextureMipmaps(rt.color, rw, rh, RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, &mips);
+    rlGenTextureMipmaps(rt.color, rw, rh, rt.hdr ? RL_PIXELFORMAT_UNCOMPRESSED_R16G16B16A16 : RL_PIXELFORMAT_UNCOMPRESSED_R8G8B8A8, &mips);
     gpu.fieldBlades = blades; gpu.fieldShadowBlades = shadowBlades; gpu.instanceBodies = bodies; gpu.instanceTriangles = tris;
     gpu.viewCam = savedView;
 }
 
 // Copies the colour and depth of `src` (the opaque scene so far) into the refraction target.
 DepthTarget& copyScene(const DepthTarget& src) {
-    DepthTarget& dst = waterTarget(gpu.refrTarget, src.w, src.h, false);
+    DepthTarget& dst = waterTarget(gpu.refrTarget, src.w, src.h, false, src.hdr);
     rlDrawRenderBatchActive();
     rlBindFramebuffer(RL_READ_FRAMEBUFFER, src.fbo);
     rlBindFramebuffer(RL_DRAW_FRAMEBUFFER, dst.fbo);
@@ -6480,6 +6539,8 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     }
     useLogDepth(s.logDepth && !cam.orthographic);
     const bool atmOn = atmosphereActive(s, cam);
+    gpu.hdr = s.quality == Scene::Quality::Cinematic && !atmOn && !s.cutPaper.enabled;
+    { const int on = gpu.hdr ? 1 : 0; SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "hdrOut"), &on, SHADER_UNIFORM_INT); }
     gpu.atmo.earthActive = false;
     if (atmOn) ensureAtmosphere(s);
     if (gpu.logDepth) {                          // depth = log2(1 + w) * logC: the far plane is the 1.0 end of it
@@ -6569,7 +6630,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         if (off > std::atan(std::sqrt(tx * tx + ty * ty)) * RAD2DEG + 56.f) bow.strength = 0;     // the bow's whole ring lies behind the view
     }
     const bool volOn = volumetricActive(s, cam), aerialOn = aerialActive(s, cam);       // light in the air: both read the opaque depth
-    if (dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn || s.depthPicture.want || s.cutPaper.enabled) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
+    if (gpu.hdr || dof || cloudsOn || refractOn || wet.ssr || !bodies.empty() || !bolts.empty() || bow.strength > 0.002f || volOn || aerialOn || atmOn || s.depthPicture.want || s.cutPaper.enabled) {         // clouds and the water need the opaque depth as a texture: draw into the depth target
         dofTarget = &sceneTarget(fbW, fbH);
         rlEnableFramebuffer(dofTarget->fbo);
         rlViewport(0, 0, fbW, fbH);
@@ -6733,9 +6794,20 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         compositeLines(s, cam, *lt, styles, vh, scale, t);
     }
     if (dofTarget) {
-        rlEnableFramebuffer(target.id);
+        const DepthTarget* blurred = nullptr;            // Cinematic depth of field: blurred first, then the curve
+        if (gpu.hdr && dof) {
+            blurred = &depthTarget(gpu.hdrTarget, fbW, fbH, true);
+            rlEnableFramebuffer(blurred->fbo);
+            rlClearColor(0, 0, 0, 0);
+            rlClearScreenBuffers();
+        } else rlEnableFramebuffer(target.id);
         rlScalef(scale, scale, 1.f);                    // the 2D state drawOffscreen bound
-        if (dof) compositeDof(*dofTarget, cam, scale, { (float)(fbH - vy - vh) / fbH, (float)vh / fbH });
+        if (blurred) {
+            compositeDof(*dofTarget, cam, scale, { (float)(fbH - vy - vh) / fbH, (float)vh / fbH });
+            rlEnableFramebuffer(target.id);
+            compositeResolve(*blurred, s.exposure, scale);
+        } else if (gpu.hdr) compositeResolve(*dofTarget, s.exposure, scale);
+        else if (dof) compositeDof(*dofTarget, cam, scale, { (float)(fbH - vy - vh) / fbH, (float)vh / fbH });
         else {                                          // clouds only: the depth target is copied over (premultiplied)
             rlSetBlendFactorsSeparate(RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
             BeginBlendMode(BLEND_CUSTOM_SEPARATE);
