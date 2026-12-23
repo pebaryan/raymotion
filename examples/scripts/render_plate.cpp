@@ -94,9 +94,11 @@ void bokeh(Registry& comps) {
         ball.color = { 190, 40, 40, 255 };
         ball.roughness = 0.3f;
         s->add(g3d::Geometry::sphere(0.7f), ball)->position = { 0, 1.2f, 0 };
-        g3d::Material lamp;                         // no light reaches these: emissive alone, so 1 at most
+        g3d::Material lamp;                         // no light reaches these: emissive alone, above white
         lamp.color = WHITE;
         lamp.roughness = 0.25f;
+        lamp.emissive = WHITE;
+        lamp.emissiveStrength = 5;
         for (int i = 0; i < 24; i++) {
             const float x = (float)rrange(1, i, -8, 8), y = (float)rrange(2, i, 0.2, 5), z = (float)rrange(3, i, -22, -12);
             s->add(g3d::Geometry::sphere(0.09f), lamp)->position = { x, y, z };

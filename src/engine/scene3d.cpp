@@ -1118,6 +1118,7 @@ uniform vec3 hatchInk; uniform float hatchSpacing; uniform float hatchAngle; uni
 uniform float translucency; uniform vec3 translucencyColor;
 uniform sampler2D texture1; uniform int hasRoughnessMap;        // glTF metallic-roughness: g, b
 uniform sampler2D texture2; uniform int hasNormalMap; uniform float normalScale; uniform vec2 normalTile; uniform int vertexTrans;
+uniform sampler2D occlusionTex; uniform int hasOcclusionMap; uniform sampler2D emissiveTex; uniform int hasEmissiveMap;
 out vec4 finalColor;
 //@WATER_COMMON@
 //@CUTOUT_FS@
@@ -1630,6 +1631,18 @@ void main() {
         float sunVis = 1.0;                                         // baked self-shadow, and the spread of the normals a texel stands for
         if (hasNormalMap == 2) { vec4 bk = textureGrad(texture2, fragTexCoord, texDx, texDy); sunVis = bk.a * (255.0 / 127.0); spreadCos = clamp(length(bk.xyz * 2.0 - 1.0), 0.0, 1.0); }
         int sunI = earthOn == 1 ? (earthSunLight >= 0 ? earthSunLight : 0) : -1;
+        // Cinematic: GGX with Smith's visibility and Schlick's Fresnel, in place of the normalised Blinn-Phong.
+        bool ggx = hdrOut == 1 && earthOn != 1;
+        float a2 = 1.0, ndvG = max(dot(n, v), 1e-4);
+        vec3 comp = vec3(1.0);                                    // gives back what one bounce on rough facets loses
+        if (ggx) {
+            float a = max(rough, 0.045);
+            a2 = a * a * a * a;
+            a2 += 2.0 * (1.0 - spreadCos) / max(spreadCos, 0.05);                          // the normals a texel stands for
+            vec3 dnx = dFdx(n), dny = dFdy(n);
+            a2 = min(a2 + min(0.5 * (dot(dnx, dnx) + dot(dny, dny)), 0.18), 1.0);           // and those a pixel does
+            comp = 1.0 + specColor * (1.0 / clamp(envBRDF(vec3(1.0), rough, ndvG).r, 0.3, 1.0) - 1.0);
+        }
         if (earthOn == 1) {                                          // sky light on the ground: bluish, fading through twilight
             vec3 skyAmb = vec3(0.16, 0.24, 0.40) * sqrt(airmassT(max(earthMu, 0.02)));       // the sky's light is reddened by the same air path
             color = diffColor * lightColor[sunI] * skyAmb * smoothstep(0.0, 0.25, earthMu) * (0.55 + 0.45 * earthShade);
@@ -1648,12 +1661,14 @@ void main() {
             // average the whole sky and ground together.
             float blurLod = max(envMaxLod - 4.0, 0.0);
             if (hasPrefilter == 1) {                                 // what is mirrored is not also diffused
-                vec3 mirrored = envBRDF(specColor, rough, ndv) * reflection;
+                vec3 mirrored = envBRDF(specColor, rough, ndv) * comp * reflection;
                 vec3 seen = prefiltered(r, clamp(rough * 4.0 - 1.0, 0.0, 3.0));
                 if (rough < 0.25) seen = mix(env(r, rough * blurLod), seen, rough * 4.0);   // sharper than level 0
                 color = diffColor * max(1.0 - mirrored, 0.0) * prefiltered(n, 4.0) + seen * mirrored;
             } else color = diffColor * env(n, blurLod) + env(r, rough * blurLod) * envBRDF(specColor, rough, ndv) * reflection;
         } else color = mix(groundColor, skyColor, n.y * spreadCos * 0.5 + 0.5) * albedo;
+        if (hasOcclusionMap == 1) color *= textureGrad(occlusionTex, fragTexCoord, uvDx, uvDy).r;   // so far only indirect light
+
 
         float shininess = exp2(10.0 * (1.0 - rough) + 1.0);
         if (earthOn == 1) shininess = mix(shininess, earthShin, earthSea);        // the sea's lobe from the wind (Cox-Munk slope variance)
@@ -1675,10 +1690,17 @@ void main() {
                 continue;
             }
             vec3 h = normalize(l + v);
-            float spec = pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.1327;
+            float spec = ggx ? 0.0 : pow(max(dot(n, h), 0.0), shininess) * (shininess + 8.0) / 25.1327;
             vec3 lightTint = vec3(1.0);
             if (earthOn == 1 && i == sunI) { vec3 at = airmassT(earthMu); lightTint = mix(pow(at, vec3(0.3)), at, 1.0 - smoothstep(0.0, 0.25, earthMu)) * earthShade; }   // barely a tint with the sun 20 degrees up   // the sun through the air and under the clouds
-            color += (diffColor + specColor * spec) * lightColor[i] * waterLight(i) * atten * ndl * lightTint;
+            vec3 bounce = diffColor + specColor * spec;
+            if (ggx) {                                        // light colours carry a factor of pi: D is pi times GGX's
+                float nh = max(dot(n, h), 0.0), d = nh * nh * (a2 - 1.0) + 1.0, nl = max(ndl, 1e-4);
+                float vis = 0.5 / (nl * sqrt(ndvG * ndvG * (1.0 - a2) + a2) + ndvG * sqrt(nl * nl * (1.0 - a2) + a2));
+                vec3 F = specColor + (1.0 - specColor) * pow(1.0 - max(dot(v, h), 0.0), 5.0);
+                bounce = diffColor * (1.0 - F) + min(F * (a2 / (d * d)) * vis * comp, vec3(2000.0));
+            }
+            color += bounce * lightColor[i] * waterLight(i) * atten * ndl * lightTint;
         }
         if (wetOn == 1 && wetMat == 1 && gFilm > 0.0) {             // the film of water: a Fresnel mirror of the sky
             float c = max(dot(n, v), 1e-3);
@@ -1686,7 +1708,7 @@ void main() {
             color += wetSky(reflect(-v, n), blur) * (wetFresnel(c, gPuddle) * gFilm * (1.0 - gSnow));
         }
     }
-    color += emissive;
+    color += hasEmissiveMap == 1 ? emissive * pow(textureGrad(emissiveTex, fragTexCoord, uvDx, uvDy).rgb, vec3(2.2)) : emissive;
     if (earthOn == 1) color += earthEmit;
     if (clipEdge.a > 0.0) color += clipEdge.rgb * (1.0 - smoothstep(0.0, clipEdge.a, cutDist));
     color = waterTint(color);
@@ -2251,6 +2273,7 @@ struct Gpu {
     CloudGpu cl;
     AirGpu air;
     AtmoGpu atmo;
+    int hasOcclusionMap = -1, hasEmissiveMap = -1;
     int earthOn = -1;                    // the lit program's earthOn: whether this material is the planet's surface
     int earthTile = -1;                  // and its earthTile: 0 the global maps, 1, 2 and 3 a planet::tiles tile
     CloudLitLocs cll;
@@ -2482,6 +2505,10 @@ void buildLit(bool logDepth) {
     gpu.C = { loc("clipPlane"), loc("clipEdge") };
     auto gloc = [](const char* name) { return GetShaderLocation(gpu.gbuf, name); };
     gpu.G = { gloc("objectId"), gloc("lineStyle"), gloc("skinned"), gloc("boneMatrices") };
+    gpu.lit.locs[SHADER_LOC_MAP_OCCLUSION] = loc("occlusionTex");        // before the instanced copy takes the locations
+    gpu.lit.locs[SHADER_LOC_MAP_EMISSION] = loc("emissiveTex");
+    gpu.hasOcclusionMap = loc("hasOcclusionMap");
+    gpu.hasEmissiveMap = loc("hasEmissiveMap");
     {
         const Shader* base[3] = { &gpu.lit, &gpu.depth, &gpu.gbuf };
         for (int i = 0; i < 3; i++) {
@@ -3345,7 +3372,7 @@ void setBones(int loc, int skinnedLoc, const Shader& sh, const Model* model, int
 void setMaterial(const g3d::Material& m) {
     const Shader& sh = gpu.lit;
     int unlit = m.unlit ? 1 : 0, receive = m.receiveShadow ? 1 : 0;
-    Vector3 em = linear(m.emissive);
+    Vector3 em = linear(m.emissive, std::max(m.emissiveStrength, 0.f));
     SetShaderValue(sh, gpu.L.roughness, &m.roughness, SHADER_UNIFORM_FLOAT);
     SetShaderValue(sh, gpu.L.metalness, &m.metalness, SHADER_UNIFORM_FLOAT);
     SetShaderValue(sh, gpu.L.reflection, &m.reflection, SHADER_UNIFORM_FLOAT);
@@ -3366,6 +3393,11 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.L.translucencyColor, &tc, SHADER_UNIFORM_VEC3);
     SetShaderValue(sh, gpu.L.hasRoughnessMap, &hasRough, SHADER_UNIFORM_INT);
     SetShaderValue(sh, gpu.L.hasNormalMap, &hasNormal, SHADER_UNIFORM_INT);
+    {
+        const int hasOcc = m.occlusionMap.empty() ? 0 : 1, hasEm = m.emissiveMap.empty() ? 0 : 1;
+        SetShaderValue(sh, gpu.hasOcclusionMap, &hasOcc, SHADER_UNIFORM_INT);
+        SetShaderValue(sh, gpu.hasEmissiveMap, &hasEm, SHADER_UNIFORM_INT);
+    }
     SetShaderValue(sh, gpu.L.normalScale, &normalScale, SHADER_UNIFORM_FLOAT);
     const Vector2 tile{ std::max(m.normalTile.x, 1e-4f), std::max(m.normalTile.y, 1e-4f) };
     const int vertexTrans = m.vertexTranslucency ? 1 : 0;
@@ -3420,6 +3452,8 @@ void setMaps(Pass pass, const g3d::Material& m, ::Material& mat) {
     const bool lit = pass == Pass::Lit;
     mat.maps[MATERIAL_MAP_METALNESS].texture = lit && !m.roughnessMap.empty() ? texture(m.roughnessMap) : whiteTexture();
     mat.maps[MATERIAL_MAP_NORMAL].texture = lit ? normalMapOf(m) : whiteTexture();
+    mat.maps[MATERIAL_MAP_OCCLUSION].texture = lit && !m.occlusionMap.empty() ? texture(m.occlusionMap) : whiteTexture();
+    mat.maps[MATERIAL_MAP_EMISSION].texture = lit && !m.emissiveMap.empty() ? texture(m.emissiveMap) : whiteTexture();
 }
 
 void bindUnit(int slot, unsigned int id);
@@ -3533,6 +3567,13 @@ void drawField(const Item& it, Pass pass) {
         mapOf(o.material).id,
         lit && !o.material.roughnessMap.empty() ? texture(o.material.roughnessMap).id : rlGetTextureIdDefault(),
         lit ? normalMapOf(o.material).id : rlGetTextureIdDefault() };
+    for (int map : { MATERIAL_MAP_OCCLUSION, MATERIAL_MAP_EMISSION }) {     // units 4 and 5, as DrawMesh uses
+        const std::string& file = map == MATERIAL_MAP_OCCLUSION ? o.material.occlusionMap : o.material.emissiveMap;
+        if (!lit || file.empty()) continue;
+        rlActiveTextureSlot(map);
+        rlEnableTexture(texture(file).id);
+        rlSetUniform(sh.locs[SHADER_LOC_MAP_DIFFUSE + map], &map, SHADER_UNIFORM_INT, 1);
+    }
     const int samplerLocs[3] = { sh.locs[SHADER_LOC_MAP_DIFFUSE], sh.locs[SHADER_LOC_MAP_METALNESS], sh.locs[SHADER_LOC_MAP_NORMAL] };
     for (int u = 0; u < 3; u++) {
         rlActiveTextureSlot(u);

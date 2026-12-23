@@ -4781,6 +4781,64 @@ static void cinematicQuality() {
         UnloadImage(even); UnloadImage(halved);
     }
 
+    // Cinematic materials: GGX highlights, no light lost on rough metal, occlusion and emissive maps.
+    {
+        auto ball = [](const g3d::Material& m, float env, float sun) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->environmentGenerator = [] { return GenImageColor(128, 64, WHITE); };
+            s->environmentIntensity = env;
+            s->quality = Quality::Cinematic;
+            s->add(g3d::Geometry::sphere(1.f, 96, 48), m);
+            if (sun > 0) s->lights.push_back(g3d::Light::directional({ 0, 3, 10 }, WHITE, sun, false));
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto centre = [](const Image& img) { return (int)GetImageColor(img, W / 2, H / 2).r; };
+        g3d::Material metal;
+        metal.color = WHITE; metal.metalness = 1; metal.roughness = 1;
+        Image full = ball(metal, 1, 0);
+        std::printf("materials: rough white metal in white %d\n", centre(full));
+        CHECK(std::abs(centre(full) - 231) <= 4);
+        UnloadImage(full);
+        // The highlight: brighter and narrower on the smoother metal.
+        int peak[2], wide[2];
+        for (int k = 0; k < 2; k++) {
+            metal.roughness = k ? 0.6f : 0.3f;
+            Image img = ball(metal, 0, 0.004f * 4);
+            peak[k] = 0; wide[k] = 0;
+            for (int y = 0; y < H; y++) peak[k] = std::max(peak[k], (int)GetImageColor(img, W / 2, y).r);
+            for (int y = 0; y < H; y++) wide[k] += (int)GetImageColor(img, W / 2, y).r > peak[k] / 2;
+            UnloadImage(img);
+        }
+        std::printf("materials: highlight peak %d/%d, width %d/%d at roughness 0.3/0.6\n", peak[0], peak[1], wide[0], wide[1]);
+        CHECK(peak[0] > peak[1] + 20);
+        CHECK(wide[0] < wide[1]);
+        // Occlusion takes the environment's light away, not the lamp's; the emissive map masks the glow.
+        Image black = GenImageColor(8, 8, BLACK);
+        ExportImage(black, "scene3d_black.png");
+        UnloadImage(black);
+        g3d::Material matte;
+        matte.color = WHITE; matte.roughness = 1; matte.occlusionMap = "scene3d_black.png";
+        Image dark = ball(matte, 1, 0), lamp = ball(matte, 1, 1);
+        std::printf("materials: occluded %d, occluded under a lamp %d\n", centre(dark), centre(lamp));
+        CHECK(centre(dark) < 10);
+        CHECK(centre(lamp) > 150);
+        UnloadImage(dark); UnloadImage(lamp);
+        g3d::Material glow = unlit(BLACK);
+        glow.unlit = false;
+        glow.emissive = WHITE;
+        glow.emissiveStrength = 4;
+        Image lit = ball(glow, 0, 0);
+        glow.emissiveMap = "scene3d_black.png";
+        Image masked = ball(glow, 0, 0);
+        std::printf("materials: emissive at 4 times %d, masked by a black map %d\n", centre(lit), centre(masked));
+        CHECK(centre(lit) >= 248);
+        CHECK(centre(masked) < 10);
+        UnloadImage(lit); UnloadImage(masked);
+        std::remove("scene3d_black.png");
+    }
+
     // Scene::bloom spreads only what is above white, and Cinematic depth of field averages light: a small, very
     // bright box glows round itself, and out of focus it becomes a bright disc instead of fading away.
     {

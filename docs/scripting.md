@@ -739,7 +739,8 @@ Materials for leaves, grass and other thin surfaces: the JSON keys `alphaCutoff`
 whose alpha is below it are holes, in the picture, the shadows and the ink lines),
 `translucency` (0 and up) with `translucencyColor` (light from behind showing through),
 `normalMap` with `normalScale` (a tangent-space normal map, OpenGL convention, no tangents
-needed) and `roughnessMap` (glTF metallic-roughness: green scales roughness, blue
+needed), `occlusionMap` (red channel dims sky and environment light), `emissiveMap` (masks `emissive`),
+`emissiveStrength` (above 1 is brighter than white) and `roughnessMap` (glTF metallic-roughness: green scales roughness, blue
 metalness). `Material3D` sets them with `alphaCutoff(cutoff)`, `translucency(amount, color)`,
 `normalMap(file, scale)` and `roughnessMap(file)`, and reads them with `alphaCutoffValue`,
 `translucencyValue`, `translucencyColorValue`, `normalMapPath`, `normalScaleValue` and

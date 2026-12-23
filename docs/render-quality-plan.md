@@ -1,6 +1,6 @@
 # 3D rendering quality plan (proposed for 0.18)
 
-Status: **R0 to R3 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
+Status: **R0 to R4 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
 2026-12-22 that the owner asked for. Version 0.18 and opt-in are agreed; the scope and speed decisions at the end are still open.
 
 Goal: a photorealistic quality level for `g3d` scenes, chosen per scene, with every existing composition
@@ -109,6 +109,17 @@ to linear before exposure and ACES. So blending behaves as in `Classic`, and onl
   measured.
 - Found while doing it, not caused by it and not verified on a Mac: the lit shader declares 21 textures (20
   before R3), and macOS allows 16 per shader.
+
+## R4 as built
+
+- Cinematic lit surfaces use GGX with Smith visibility and Schlick Fresnel in place of Blinn-Phong, give back the
+  single-bounce loss on rough metals, and widen highlights under a pixel to limit shimmer.
+- `Material::occlusionMap`, `emissiveMap` and `emissiveStrength` (both quality levels; script methods and JSON keys).
+- Checked: rough white metal in white reads 230 against a 231 background; highlight narrows from 27 to 9 pixels
+  from roughness 0.6 to 0.3. Not compared against a reference renderer, which the step table asked for.
+- Seen: rough gold is much brighter and paler than before; highlights in general are stronger.
+- Not done: glTF models do not bring their own occlusion or emissive maps (nor their normal or roughness maps,
+  as before). Two more textures on the lit shader, 23 declared against macOS's 16.
 
 ## Risks
 

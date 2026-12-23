@@ -146,6 +146,7 @@ struct Material {
     float reflection = 1.0f;        // scales the sky/environment mirrored in it (not its diffuse
                                     // sky light): glass that reflects a dusk sky under a low sky.lighting
     Color emissive = BLACK;         // added light, unaffected by lighting
+    float emissiveStrength = 1;     // times `emissive`; above 1 it is brighter than white (Cinematic: it blooms)
     float opacity = 1.0f;           // < 1: drawn after opaque objects, back to front
     bool unlit = false;             // flat base colour (no lights, shadows or fog)
     bool doubleSided = false;
@@ -179,6 +180,9 @@ struct Material {
     // `roughnessMap` is glTF's metallic-roughness texture: green multiplies `roughness`,
     // blue multiplies `metalness`. Standard shading only.
     std::string normalMap;
+    // In the mesh's uv, standard shading: `occlusionMap`'s red channel (glTF) dims the light of the sky and
+    // environment, not of lamps and sun; `emissiveMap`'s colour multiplies `emissive`.
+    std::string occlusionMap, emissiveMap;
     DynamicTexturePtr dynamicNormalMap;     // or one made by code (wins over `normalMap`)
     float normalScale = 1;
     // How many times the normal map repeats across the mesh's uv 0..1, per axis: a small tileable
