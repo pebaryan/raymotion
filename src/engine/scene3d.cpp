@@ -40,6 +40,7 @@ constexpr int MAX_BONES = 128;
 constexpr int MAX_TILES = 16;            // shadow-atlas tiles per scene
 constexpr int MAX_ATLAS = 8192;
 constexpr int ENV_SLOT = 13, SHADOW_SLOT = 14, DEPTH_SLOT = 15;   // material maps use units 0..11
+constexpr int PRE_SLOT = 29;                                    // Cinematic: the prefiltered environment
 // Volumetric clouds. The lit shader reads the cloud shadow map from unit 11 (a material map slot the
 // engine never fills); the cloud passes, which are not lit, use units 4..8 (raylib's batch owns 0..3).
 constexpr int CLOUD_SLOT = 11, CLOUD_SHAPE_SLOT = 4, CLOUD_DETAIL_SLOT = 5, CLOUD_WEATHER_SLOT = 6, CLOUD_LOW_SLOT = 7, CLOUD_BLUE_SLOT = 8;
@@ -1242,6 +1243,14 @@ vec3 envBRDF(vec3 spec, float rough, float ndv) {
     return spec * ab.x + ab.y;
 }
 
+// Cinematic: the environment prefiltered (PREFILTER_FS), linear and without intensity. Levels 0..3 are GGX at
+// roughness 0.25, 0.5, 0.75 and 1; level 4 is the irradiance over pi, so a white environment gives 1.
+uniform sampler2D prefilterMap; uniform int hasPrefilter;
+vec3 prefiltered(vec3 d, float lod) {
+    float u = atan(d.z, d.x) / (2.0 * PI) + 0.5 + envRotation;
+    float v = acos(clamp(d.y, -1.0, 1.0)) / PI;
+    return textureLod(prefilterMap, vec2(u, v), lod).rgb * envIntensity;
+}
 uniform int hdrOut;          // Scene::quality Cinematic: values above white are kept for the tone curve
 vec4 encode(vec3 c, float a) { return vec4(pow(clamp(c, 0.0, hdrOut == 1 ? 1e4 : 1.0), vec3(1.0 / 2.2)), a); }
 
@@ -1638,7 +1647,12 @@ void main() {
             // Blur by mip level, stopping where the image is still about 16 x 8: smaller mips
             // average the whole sky and ground together.
             float blurLod = max(envMaxLod - 4.0, 0.0);
-            color = diffColor * env(n, blurLod) + env(r, rough * blurLod) * envBRDF(specColor, rough, ndv) * reflection;
+            if (hasPrefilter == 1) {                                 // what is mirrored is not also diffused
+                vec3 mirrored = envBRDF(specColor, rough, ndv) * reflection;
+                vec3 seen = prefiltered(r, clamp(rough * 4.0 - 1.0, 0.0, 3.0));
+                if (rough < 0.25) seen = mix(env(r, rough * blurLod), seen, rough * 4.0);   // sharper than level 0
+                color = diffColor * max(1.0 - mirrored, 0.0) * prefiltered(n, 4.0) + seen * mirrored;
+            } else color = diffColor * env(n, blurLod) + env(r, rough * blurLod) * envBRDF(specColor, rough, ndv) * reflection;
         } else color = mix(groundColor, skyColor, n.y * spreadCos * 0.5 + 0.5) * albedo;
 
         float shininess = exp2(10.0 * (1.0 - rough) + 1.0);
@@ -1811,6 +1825,64 @@ void main() {
     float dn = fract(52.9829189 * fract(dot(vec2(block), vec2(0.06711056, 0.00583715)))) - 0.5;
     vec3 s = clamp(pow(m, vec3(1.0 / 2.2)) + dn / 255.0 * step(1e-5, m), 0.0, 1.0);
     finalColor = vec4(s * cover, alpha / n);
+}
+)";
+
+// Cinematic image lighting: one level of the prefiltered environment from the equirectangular image (whose mips
+// keep a few samples from turning into noise). `rough` below 0 asks for the irradiance. Every result is a
+// weighted mean, so a white environment stays exactly white.
+const char* PREFILTER_FS = R"(#version 330
+uniform sampler2D srcTex; uniform int srcLinear; uniform float rough; uniform vec2 dstSize;
+out vec4 finalColor;
+const float PI = 3.14159265359;
+vec3 source(vec3 d, float lod) {
+    vec3 c = textureLod(srcTex, vec2(atan(d.z, d.x) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI), lod).rgb;
+    return srcLinear == 1 ? c : pow(max(c, 0.0), vec3(2.2));
+}
+vec3 dirAt(vec2 uv) {
+    float phi = (uv.x - 0.5) * 2.0 * PI, theta = uv.y * PI;
+    return vec3(sin(theta) * cos(phi), cos(theta), sin(theta) * sin(phi));
+}
+float radicalInverse(uint b) {
+    b = (b << 16u) | (b >> 16u);
+    b = ((b & 0x55555555u) << 1u) | ((b & 0xAAAAAAAAu) >> 1u);
+    b = ((b & 0x33333333u) << 2u) | ((b & 0xCCCCCCCCu) >> 2u);
+    b = ((b & 0x0F0F0F0Fu) << 4u) | ((b & 0xF0F0F0F0u) >> 4u);
+    b = ((b & 0x00FF00FFu) << 8u) | ((b & 0xFF00FF00u) >> 8u);
+    return float(b) * 2.3283064365386963e-10;
+}
+void main() {
+    vec3 n = dirAt(gl_FragCoord.xy / dstSize), sum = vec3(0.0);
+    float total = 0.0;
+    vec2 size = vec2(textureSize(srcTex, 0));
+    if (rough < 0.0) {                                   // irradiance: every direction, by cosine and solid angle
+        float lod = max(log2(size.x / 64.0), 0.0);
+        for (int j = 0; j < 32; j++)
+            for (int i = 0; i < 64; i++) {
+                vec2 uv = (vec2(i, j) + 0.5) / vec2(64.0, 32.0);
+                vec3 l = dirAt(uv);
+                float w = max(dot(n, l), 0.0) * sin(uv.y * PI);
+                if (w <= 0.0) continue;
+                sum += source(l, lod) * w; total += w;
+            }
+    } else {                                             // GGX importance sampling, seen head on
+        const int COUNT = 128;
+        float a = rough * rough, a2 = a * a;
+        vec3 t = normalize(cross(abs(n.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0), n)), b = cross(n, t);
+        float texel = 4.0 * PI / (size.x * size.y);
+        for (int i = 0; i < COUNT; i++) {
+            float e1 = (float(i) + 0.5) / float(COUNT), e2 = radicalInverse(uint(i));
+            float ct = sqrt((1.0 - e2) / (1.0 + (a2 - 1.0) * e2)), st = sqrt(max(1.0 - ct * ct, 0.0)), phi = 2.0 * PI * e1;
+            vec3 h = t * (st * cos(phi)) + b * (st * sin(phi)) + n * ct;
+            vec3 l = 2.0 * dot(n, h) * h - n;
+            float nl = dot(n, l);
+            if (nl <= 0.0) continue;
+            float d = ct * ct * (a2 - 1.0) + 1.0, pdf = a2 / (PI * d * d) * 0.25;
+            float lod = max(0.5 * log2(1.0 / (float(COUNT) * pdf * texel)) + 1.0, 0.0);
+            sum += source(l, lod) * nl; total += nl;
+        }
+    }
+    finalColor = vec4(sum / max(total, 1e-6), 1.0);
 }
 )";
 
@@ -2242,6 +2314,9 @@ struct Gpu {
     DepthTarget hdrTarget;               // Cinematic with depth of field: the blurred picture, before the curve
     Shader resolve{};                    // Cinematic: the tone curve
     Shader glow{};                       // Scene::bloom
+    Shader prefilter{};                  // Cinematic image lighting
+    std::map<unsigned, unsigned> prefiltered;   // ... by environment texture
+    unsigned skyPrefiltered = 0, prefilterFbo = 0, prefilterNow = 0;   // prefilterNow: this frame's, 0 for none
     DepthTarget glowTargets[6];          // halved again at each level
     bool hdr = false;                    // the scene being drawn is Cinematic
     DepthTarget reflTarget, refrTarget;  // the water's mirrored scene, and the opaque scene copied for the water to look through
@@ -2327,6 +2402,10 @@ void releaseGpu() {
     for (auto& pair : gpu.ocean.tex) for (unsigned id : pair) if (id) rlUnloadTexture(id);
     for (auto& [path, tex] : gpu.textures) UnloadTexture(tex);
     for (auto& [token, made] : gpu.generated) UnloadTexture(made.second);
+    for (auto& [env, pre] : gpu.prefiltered) rlUnloadTexture(pre);
+    if (gpu.skyPrefiltered) rlUnloadTexture(gpu.skyPrefiltered);
+    if (gpu.prefilterFbo) rlUnloadFramebuffer(gpu.prefilterFbo);
+    if (gpu.prefilter.id) UnloadShader(gpu.prefilter);
     for (auto& [src, d] : gpu.dynamic) {
         if (d.canvas.id) UnloadRenderTexture(d.canvas);
         else if (d.tex.id) UnloadTexture(d.tex);
@@ -2436,12 +2515,13 @@ void ensureGpu() {
     gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
     gpu.resolve = LoadShaderFromMemory(nullptr, RESOLVE_FS);
     gpu.glow = LoadShaderFromMemory(nullptr, GLOW_FS);
+    gpu.prefilter = LoadShaderFromMemory(nullptr, PREFILTER_FS);
     gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
     gpu.paper = LoadShaderFromMemory(nullptr, PAPER_FS);
     gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
     gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
     gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.glow) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
+    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.glow) || !IsShaderValid(gpu.prefilter) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
         !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
         throw std::runtime_error("g3d: shader compilation failed");
     gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
@@ -2879,7 +2959,11 @@ Texture2D environmentTexture(Scene& s) {
         if (it != gpu.generated.end() && it->second.first.lock() == s.environmentMade) return it->second.second;
     }
     for (auto it = gpu.generated.begin(); it != gpu.generated.end();)        // the images of scenes that are gone
-        if (it->second.first.expired()) { UnloadTexture(it->second.second); it = gpu.generated.erase(it); }
+        if (it->second.first.expired()) {
+            const auto pre = gpu.prefiltered.find(it->second.second.id);      // the id may be given out again
+            if (pre != gpu.prefiltered.end()) { rlUnloadTexture(pre->second); gpu.prefiltered.erase(pre); }
+            UnloadTexture(it->second.second); it = gpu.generated.erase(it);
+        }
         else ++it;
     Image img = s.environmentGenerator();
     Texture2D tex = LoadTextureFromImage(img);
@@ -4211,6 +4295,11 @@ void setSceneUniforms(const Scene& s, const Camera& cam, const Shadows& sh, Text
     const float backdrop = s.sky.enabled ? 1.f / std::max(intensity, 1e-4f) : 1.f;
     SetShaderValue(lit, L.hasEnv, &hasEnv, SHADER_UNIFORM_INT);
     SetShaderValue(lit, L.envLinear, &envLin, SHADER_UNIFORM_INT);
+    {
+        const int unit = PRE_SLOT, has = gpu.prefilterNow ? 1 : 0;
+        SetShaderValue(lit, GetShaderLocation(lit, "prefilterMap"), &unit, SHADER_UNIFORM_INT);
+        SetShaderValue(lit, GetShaderLocation(lit, "hasPrefilter"), &has, SHADER_UNIFORM_INT);
+    }
     SetShaderValue(lit, L.envMaxLod, &maxLod, SHADER_UNIFORM_FLOAT);
     SetShaderValue(lit, L.envIntensity, &intensity, SHADER_UNIFORM_FLOAT);
     SetShaderValue(lit, L.backdropScale, &backdrop, SHADER_UNIFORM_FLOAT);
@@ -5079,6 +5168,34 @@ void shF(const Shader& sh, const char* n, float v) { SetShaderValue(sh, GetShade
 void shI(const Shader& sh, const char* n, int v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_INT); }
 void shV2(const Shader& sh, const char* n, Vector2 v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_VEC2); }
 void shV3(const Shader& sh, const char* n, Vector3 v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_VEC3); }
+
+// Fills the levels of `pre` (made on first use: 256 x 128, 16-bit float) from the environment `env`.
+void prefilterEnvironment(unsigned& pre, Texture2D env) {
+    if (!pre) {
+        Texture2D t{};
+        t.id = rlLoadTexture(nullptr, 256, 128, RL_PIXELFORMAT_UNCOMPRESSED_R16G16B16A16, 1);
+        t.width = 256; t.height = 128; t.mipmaps = 1; t.format = RL_PIXELFORMAT_UNCOMPRESSED_R16G16B16A16;
+        GenTextureMipmaps(&t);                              // allocates the levels
+        SetTextureFilter(t, TEXTURE_FILTER_TRILINEAR);
+        SetTextureWrap(t, TEXTURE_WRAP_REPEAT);
+        rlTextureParameters(t.id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+        pre = t.id;
+    }
+    if (!gpu.prefilterFbo) gpu.prefilterFbo = rlLoadFramebuffer();
+    const int unit = DEPTH_SLOT, linear = isFloatFormat(env.format) ? 1 : 0;
+    SetShaderValue(gpu.prefilter, GetShaderLocation(gpu.prefilter, "srcTex"), &unit, SHADER_UNIFORM_INT);
+    shI(gpu.prefilter, "srcLinear", linear);
+    rlDrawRenderBatchActive();
+    for (int level = 0; level <= 4; level++) {
+        const int w = 256 >> level, h = 128 >> level;
+        rlFramebufferAttach(gpu.prefilterFbo, pre, RL_ATTACHMENT_COLOR_CHANNEL0, RL_ATTACHMENT_TEXTURE2D, level);
+        shF(gpu.prefilter, "rough", level == 4 ? -1.f : 0.25f * (level + 1));
+        shV2(gpu.prefilter, "dstSize", { (float)w, (float)h });
+        bindUnit(DEPTH_SLOT, env.id);
+        cloudPass(gpu.prefilter, gpu.prefilterFbo, 0, 0, w, h);
+    }
+    bindUnit(DEPTH_SLOT, 0);
+}
 
 bool colorTarget(unsigned& fbo, unsigned& tex, int& cw, int& ch, int w, int h) {
     if (fbo && cw == w && ch == h) return true;
@@ -6299,6 +6416,7 @@ void renderReflection(Scene& s, const Camera& cam, const Camera& mirror, const W
     SetShaderValue(gpu.lit, gpu.W.reflClip, &one, SHADER_UNIFORM_INT);
     bindUnit(SHADOW_SLOT, shadows.tiles.empty() ? 0 : gpu.atlasTex);
     bindUnit(ENV_SLOT, envTex.id);
+    bindUnit(PRE_SLOT, gpu.prefilterNow);
     if (gpu.cl.shadowOn) bindUnit(CLOUD_SLOT, gpu.cl.shadowRT.texture.id);
     std::vector<Item> clear;
     for (Item& it : mirrorItems) {
@@ -6315,6 +6433,7 @@ void renderReflection(Scene& s, const Camera& cam, const Camera& mirror, const W
     rlSetCullFace(RL_CULL_FACE_BACK);
     bindUnit(SHADOW_SLOT, 0);
     bindUnit(ENV_SLOT, 0);
+    bindUnit(PRE_SLOT, 0);
     bindUnit(CLOUD_SLOT, 0);
     SetShaderValue(gpu.lit, gpu.W.reflClip, &zero, SHADER_UNIFORM_INT);
     rlDrawRenderBatchActive();
@@ -6703,6 +6822,17 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     }
     const Texture2D envTex = s.sky.enabled ? renderSky(s, ft, target.id, target.texture.width, target.texture.height)
                                            : environmentTexture(s);
+    gpu.prefilterNow = 0;
+    if (gpu.hdr && envTex.id) {                          // a sky changes with the frame; other environments are kept
+        if (s.sky.enabled) { prefilterEnvironment(gpu.skyPrefiltered, envTex); gpu.prefilterNow = gpu.skyPrefiltered; }
+        else {
+            unsigned& pre = gpu.prefiltered[envTex.id];
+            if (!pre) prefilterEnvironment(pre, envTex);
+            gpu.prefilterNow = pre;
+        }
+        rlEnableFramebuffer(target.id);
+        rlViewport(0, 0, target.texture.width, target.texture.height);
+    }
     gpu.cl.shadowOn = false;
     const bool cloudsOn = cloudsActive(s, cam);
     CloudFrame cloudNow;
@@ -6785,6 +6915,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     if (refractOn && s.water.enabled) { const int skipTint = 2; SetShaderValue(gpu.lit, gpu.W.refrMode, &skipTint, SHADER_UNIFORM_INT); }    // what is under the water is absorbed once, by the surface that looks through it
     bindUnit(SHADOW_SLOT, shadows.tiles.empty() ? 0 : gpu.atlasTex);
     bindUnit(ENV_SLOT, envTex.id);
+    bindUnit(PRE_SLOT, gpu.prefilterNow);
     if (gpu.cl.shadowOn) bindUnit(CLOUD_SLOT, gpu.cl.shadowRT.texture.id);
     if (!atmOn && envTex.id && (s.sky.enabled ? s.sky.show : s.showEnvironment)) drawSkybox(cam);
     std::vector<Item> clear;
@@ -6884,6 +7015,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
 
     bindUnit(SHADOW_SLOT, 0);
     bindUnit(ENV_SLOT, 0);
+    bindUnit(PRE_SLOT, 0);
     bindUnit(CLOUD_SLOT, 0);
     releaseEarthUnits();
     bindUnit(WET_OCC_SLOT, 0);

@@ -4748,6 +4748,39 @@ static void cinematicQuality() {
     CHECK(sun(Quality::Cinematic) >= 225);                              // ACES(8 / 4 = 2) = 0.915, encoded 245
     CHECK(sun(Quality::Classic) == 255);                                // and back: the sky target is remade as 8-bit
 
+    // Image lighting is prefiltered: a white matte sphere in a white environment reads as the environment does
+    // (nothing lost, nothing added), and under a sky that is light above and black below the light follows the normal.
+    {
+        auto ball = [](bool halved) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->environmentGenerator = [halved] {
+                Image img = GenImageColor(128, 64, WHITE);
+                if (halved) ImageDrawRectangle(&img, 0, 32, 128, 32, BLACK);
+                return img;
+            };
+            s->environmentIntensity = 1;
+            s->showEnvironment = true;
+            s->quality = Quality::Cinematic;
+            g3d::Material m;
+            m.color = WHITE;
+            m.roughness = 1;
+            s->add(g3d::Geometry::sphere(1.f), m);
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        const Image even = ball(false), halved = ball(true);
+        auto red = [](const Image& img, int dy) { return (int)GetImageColor(img, W / 2, H / 2 + dy).r; };
+        const int back = (int)GetImageColor(even, 4, 4).r;
+        std::printf("image light: white sphere %d %d %d against %d; half sky: top %d middle %d bottom %d\n",
+                    red(even, -20), red(even, 0), red(even, 20), back, red(halved, -20), red(halved, 0), red(halved, 20));
+        for (int dy : { -20, 0, 20 }) CHECK(std::abs(red(even, dy) - back) <= 3);
+        CHECK(red(halved, -20) > red(halved, 0) + 8);
+        CHECK(red(halved, 0) > red(halved, 20) + 8);
+        CHECK(std::abs(red(halved, 0) - 205) <= 12);      // half the sky: linear 0.5 through the curve
+        UnloadImage(even); UnloadImage(halved);
+    }
+
     // Scene::bloom spreads only what is above white, and Cinematic depth of field averages light: a small, very
     // bright box glows round itself, and out of focus it becomes a bright disc instead of fading away.
     {

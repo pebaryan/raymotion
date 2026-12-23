@@ -1,6 +1,6 @@
 # 3D rendering quality plan (proposed for 0.18)
 
-Status: **R0, R1 and R2 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
+Status: **R0 to R3 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
 2026-12-22 that the owner asked for. Version 0.18 and opt-in are agreed; the scope and speed decisions at the end are still open.
 
 Goal: a photorealistic quality level for `g3d` scenes, chosen per scene, with every existing composition
@@ -96,6 +96,19 @@ to linear before exposure and ACES. So blending behaves as in `Classic`, and onl
 - Limits: bokeh discs show a scalloped edge and a faint central dot at a 34 px radius; emissive colours stop at
   white, so lamps do not bloom until R4; a very small bright source may shimmer in motion (not checked, stills
   only).
+
+## R3 as built
+
+- Cinematic only. Each environment is prefiltered on the GPU into one 256 x 128, 16-bit float texture: GGX at
+  roughness 0.25, 0.5, 0.75 and 1 (128 samples), then irradiance in the last level. A procedural sky is redone
+  every frame; other environments once.
+- Lit surfaces take reflection and soft light from it, and what is mirrored is no longer also diffused.
+- The angular patches on the plate are gone, so the mip blur was their cause. A white matte sphere in a white
+  environment matches the background.
+- Limits: water, particles and fog still read the plain mips; rough metals lose some energy (R4); render cost not
+  measured.
+- Found while doing it, not caused by it and not verified on a Mac: the lit shader declares 21 textures (20
+  before R3), and macOS allows 16 per shader.
 
 ## Risks
 
