@@ -1694,6 +1694,13 @@ void main() {
                 vec3 mirrored = envBRDF(specColor, rough, ndv) * comp * reflection;
                 vec3 seen = prefiltered(r, clamp(rough * 4.0 - 1.0, 0.0, 3.0));
                 if (rough < 0.25) seen = mix(env(r, rough * blurLod), seen, rough * 4.0);   // sharper than level 0
+                if (ssrPass == 2) {                                  // the picture itself, where the ray finds it
+                    float take = screenMirror * (1.0 - smoothstep(0.2, 0.6, rough));
+                    if (take > 0.0) {
+                        vec4 found = mirrorTrace(fragPos + ng * 0.02, r, rough);
+                        seen = mix(seen, found.rgb, found.a * take);
+                    }
+                }
                 color = diffColor * max(1.0 - mirrored, 0.0) * prefiltered(n, 4.0) + seen * mirrored;
             } else color = diffColor * env(n, blurLod) + env(r, rough * blurLod) * envBRDF(specColor, rough, ndv) * reflection;
         } else color = mix(groundColor, skyColor, n.y * spreadCos * 0.5 + 0.5) * albedo;
@@ -6966,6 +6973,36 @@ void setWetUniforms(const Scene& s, const WetFrame& w, const PrecipFrame& pf) {
     I("rippleSeed", (int)(pf.d.seed * 2654435761u + g.seed));
 }
 
+// Scene::screenReflections: a copy of the opaque picture, then the smooth opaque meshes drawn again over themselves,
+// each replacing environment reflection with what its ray finds in the copy.
+void drawScreenReflections(const std::vector<Item>& items, const DepthTarget& scene, const Vector4& map, float strength) {
+    const Matrix vpm = MatrixMultiply(rlGetMatrixModelview(), rlGetMatrixProjection());
+    const DepthTarget& copy = copyScene(scene);
+    SetShaderValueMatrix(gpu.lit, gpu.W.reflVP, vpm);
+    SetShaderValueMatrix(gpu.lit, gpu.W.refrInvVP, MatrixInvert(vpm));
+    SetShaderValue(gpu.lit, gpu.W.refrMap, &map, SHADER_UNIFORM_VEC4);
+    SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "screenMirror"), &strength, SHADER_UNIFORM_FLOAT);
+    bindUnit(REFR_COLOR_SLOT, copy.color);
+    bindUnit(REFR_DEPTH_SLOT, copy.depth);
+    const int on = 2, off = 0;
+    SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "ssrPass"), &on, SHADER_UNIFORM_INT);
+    rlDrawRenderBatchActive();
+    rlDisableDepthMask();
+    rlDisableColorBlend();                              // the same surfaces again: they replace themselves
+    for (const Item& it : items) {
+        const g3d::Material& m = it.obj->material;
+        if (it.tiles || it.particle || opacityOf(it) < 1.f || m.unlit || m.shading != Shading::Standard) continue;
+        if (m.roughness >= 0.6f && m.roughnessMap.empty()) continue;
+        drawItem(it, Pass::Lit);
+    }
+    rlDrawRenderBatchActive();
+    rlEnableColorBlend();
+    rlEnableDepthMask();
+    SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "ssrPass"), &off, SHADER_UNIFORM_INT);
+    bindUnit(REFR_COLOR_SLOT, 0);
+    bindUnit(REFR_DEPTH_SLOT, 0);
+}
+
 // The scene's reflection in flat wet ground and puddles: a copy of the opaque picture, then the plain opaque meshes
 // drawn again over it (the depth test keeps what is the nearest surface), each fragment on flat wet ground marching
 // its reflected ray through the copy and blending in what it finds by the film's Fresnel. Rays that find nothing leave the
@@ -7175,6 +7212,9 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
             drawItem(it, Pass::Lit);
         }
     }
+    if (gpu.hdr && s.screenReflections > 0 && dofTarget && gpu.prefilterNow && !gpu.logDepth)
+        drawScreenReflections(items, *dofTarget, { (float)vx / fbW, (float)(fbH - vy - vh) / fbH, (float)vw / fbW, (float)vh / fbH },
+                              std::min(s.screenReflections, 1.f));
     if (occlude) {                                      // what is drawn from here on was not in the depth drawn ahead
         SetShaderValue(gpu.lit, aoLoc, &aoOff, SHADER_UNIFORM_INT);
         bindUnit(AO_SLOT, 0);

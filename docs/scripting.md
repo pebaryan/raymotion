@@ -688,7 +688,7 @@ Planet scale (`docs/planet.md`): `Scene3D.planetCamera(lon, lat, altitude, headi
 with a filmic (ACES) curve, so what is brighter than white keeps its shape; `exposure(stops)` (JSON `"exposure"`)
 adds light before the curve. The default, `"classic"`, clips at white. The curve applies to everything in the
 scene, flat and unlit colours too. Planet ground and cutPaper scenes are always classic. In cinematic, `bloom(strength)`
-(JSON `"bloom"`, 0 by default) makes what is above white glow, `shadowSoftness(degrees)` widens shadows away
+(JSON `"bloom"`, 0 by default) makes what is above white glow, `screenReflections(strength)` lets smooth surfaces mirror the scene itself, `shadowSoftness(degrees)` widens shadows away
 from their contact (and `shadowCascades(light, count, distance)` fits a sun's maps to the view, in either quality), and `ambientOcclusion(strength, radius)`
 
 Planet surface (`docs/planet.md`, "S3: the surface"): `Scene3D.planetTerrain(heightScale = 1, procedural = true, seed = 1)`, `planetDem(folder, encoding = "terrarium")` (`"mapbox"` for Mapbox-RGB), `planetDemAscii(path)` and `planetRaster(folder)` stage the terrain heights (Terrarium or Mapbox-RGB XYZ PNG folders, an ESRI ASCII grid; the first source that covers a place wins, else procedural relief) and the imagery (XYZ PNG/JPG folders, or a PMTiles or MBTiles file of pictures), and `planetTiles(pixelError = 3, maxLevel = 17)` then adds the cube-sphere tile layer in place of `planetGround` (call the staging functions first; a missing folder or file is an error naming the path). `planetHeight(lon, lat)` returns the terrain height in metres there, for putting a camera or an anchor above ground. See `examples/scripts/planet_terrain.as`.

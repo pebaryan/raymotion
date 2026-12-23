@@ -55,7 +55,8 @@ uniform float wetPuddles; uniform float wetPuddleSize; uniform int wetSeed;
 uniform int wetGrass; uniform int wetDebug;
 uniform int wetOccOn; uniform mat4 wetOccVP; uniform float wetOccRange; uniform sampler2D wetOcc;   // the rain's depth map from above
 const int SHELTER_TAPS = 16;
-uniform int ssrPass;                                            // 1: the second draw, which blends in the scene's reflection
+uniform int ssrPass;                                            // 1: the second draw, which blends in the scene's reflection (2: Scene::screenReflections)
+uniform float screenMirror;
 float gWet = 0.0, gPuddle = 0.0, gSnow = 0.0, gFilm = 0.0;     // what weatherSurface() found at this fragment
 
 float wlat(ivec2 c) { return rrnd(rhsh(uint(c.x) * 73856093u ^ uint(c.y) * 19349663u ^ uint(wetSeed) * 2654435761u)); }
@@ -176,6 +177,51 @@ void weatherSurface(vec3 ng, inout vec3 n, inout vec3 albedo, float foot) {
 // pass). Steps grow by 18%, 32 of them (about 80 m); a ray point is a hit where it is just behind the picture's
 // surface (within a thickness that grows with distance), then bisected. rgb is the colour (encoded) there, a how
 // sure the hit is (0: leaves the picture, finds nothing, or lands on the sky).
+// Scene::screenReflections: what the ray from o finds in the picture, in linear light, and how sure of it (a; 0:
+// nothing). Finer and longer than the wet ground's trace, and blurred with distance for a surface of that roughness.
+vec4 mirrorTrace(vec3 o, vec3 r, float rough) {
+    float s = 0.0, st = 0.04, lo = 0.0, hi = 0.0;
+    bool hit = false;
+    float jitter = fract(52.9829189 * fract(dot(floor(gl_FragCoord.yx), vec2(0.06711056, 0.00583715))));
+    for (int i = 0; i < 64; i++) {
+        float s1 = s + st * (i == 0 ? 0.5 + jitter : 1.0);      // a dithered start: steps do not line up into bands
+        vec4 c = reflVP * vec4(o + r * s1, 1.0);
+        vec2 u = c.xy / max(c.w, 1e-3) * 0.5 + 0.5;
+        if (c.w < 1e-3 || u.x < 0.0 || u.x > 1.0 || u.y < 0.0 || u.y > 1.0) return vec4(0.0);
+        float d = refrDepthAt(u);
+        if (d < 0.99999) {
+            float gap = c.w - (reflVP * vec4(refrWorld(u, d), 1.0)).w;
+            if (gap > 0.0 && gap < st * 2.0 + 0.3) { lo = s; hi = s1; hit = true; break; }
+        }
+        s = s1; st *= 1.085;
+    }
+    if (!hit) return vec4(0.0);
+    for (int i = 0; i < 6; i++) {
+        float mid = 0.5 * (lo + hi);
+        vec4 c = reflVP * vec4(o + r * mid, 1.0);
+        vec2 u = c.xy / max(c.w, 1e-3) * 0.5 + 0.5;
+        float d = refrDepthAt(u);
+        if (d < 0.99999 && c.w > (reflVP * vec4(refrWorld(u, d), 1.0)).w) hi = mid; else lo = mid;
+    }
+    vec4 c = reflVP * vec4(o + r * hi, 1.0);
+    vec2 uv = c.xy / max(c.w, 1e-3) * 0.5 + 0.5;
+    // A real crossing closes in on the surface; a ray that only passed behind something ends at its outline, still
+    // far behind it.
+    float behind = c.w - (reflVP * vec4(refrWorld(uv, refrDepthAt(uv)), 1.0)).w;
+    float sure = 1.0 - smoothstep(0.08, 0.25, behind);
+    if (sure <= 0.0) return vec4(0.0);
+    float wide = min(rough * rough * hi / max(c.w, 1e-3), 0.05);      // the lobe's footprint, in uv
+    float turn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) * 6.2831853;
+    vec3 sum = vec3(0.0); float cover = 0.0;
+    for (int i = 0; i < 12; i++) {
+        float f = sqrt((float(i) + 0.5) / 12.0), a = turn + float(i) * 2.3999632;
+        vec2 u = clamp(uv + vec2(cos(a), sin(a)) * f * wide, 0.0, 1.0);
+        vec4 sc = textureLod(refrColor, refrMap.xy + u * refrMap.zw, 0.0);
+        sum += pow(max(sc.rgb / max(sc.a, 1e-3), 0.0), vec3(2.2)) * sc.a; cover += sc.a;
+    }
+    float edge = smoothstep(0.0, 0.1, min(min(uv.x, 1.0 - uv.x), min(uv.y, 1.0 - uv.y)));
+    return vec4(sum / max(cover, 1e-4), cover / 12.0 * edge * sure);
+}
 vec4 ssrTrace(vec3 o, vec3 r) {
     float s = 0.0, st = 0.05, lo = 0.0, hi = 0.0;
     bool hit = false;

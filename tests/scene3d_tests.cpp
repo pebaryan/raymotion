@@ -4938,6 +4938,39 @@ static void cinematicQuality() {
         UnloadImage(one); UnloadImage(three);
     }
 
+    // Scene::screenReflections: a smooth floor mirrors the box standing on it, not only the white environment.
+    {
+        auto floorWith = [](float reflections, float roughness) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 2, 6 };
+            s->camera.target = { 0, 0.5f, 0 };
+            s->environmentGenerator = [] { return GenImageColor(64, 32, WHITE); };
+            s->environmentIntensity = 1;
+            s->quality = Quality::Cinematic;
+            s->screenReflections = reflections;
+            g3d::Material floor;
+            floor.color = WHITE; floor.metalness = 1; floor.roughness = roughness;
+            s->add(g3d::Geometry::box(30, 0.2f, 30), floor)->position = { 0, -0.1f, 0 };
+            s->add(g3d::Geometry::box(1.5f, 1.5f, 1.5f), unlit({ 200, 20, 20, 255 }))->position = { 0, 0.75f, 0 };
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto at = [](const Image& img, Vector3 p) {
+            Camera3D cam{ { 0, 2, 6 }, { 0, 0.5f, 0 }, { 0, 1, 0 }, 45, CAMERA_PERSPECTIVE };
+            const Vector2 q = GetWorldToScreenEx(p, cam, W, H);
+            return GetImageColor(img, (int)q.x, (int)q.y);
+        };
+        const Image off = floorWith(0, 0.05f), on = floorWith(1, 0.05f), rough = floorWith(1, 0.9f), roughOff = floorWith(0, 0.9f);
+        const Vector3 before{ 0, 0, 1.2f }, aside{ 3, 0, 1.2f };
+        std::printf("reflections: floor before the box green %d -> %d, aside %d -> %d, rough %d -> %d\n",
+                    at(off, before).g, at(on, before).g, at(off, aside).g, at(on, aside).g, at(roughOff, before).g, at(rough, before).g);
+        CHECK(at(on, before).g < at(off, before).g - 60);      // red, mirrored, where white was
+        CHECK(at(on, before).r > at(on, before).g + 40);
+        CHECK(std::abs((int)at(on, aside).g - (int)at(off, aside).g) <= 3);
+        CHECK(std::abs((int)at(rough, before).g - (int)at(roughOff, before).g) <= 3);
+        UnloadImage(off); UnloadImage(on); UnloadImage(rough); UnloadImage(roughOff);
+    }
+
     // Scene::bloom spreads only what is above white, and Cinematic depth of field averages light: a small, very
     // bright box glows round itself, and out of focus it becomes a bright disc instead of fading away.
     {

@@ -1605,6 +1605,8 @@ struct Scene {
     enum class Quality { Classic, Cinematic };
     Quality quality = Quality::Classic;
     float exposure = 0;             // Cinematic: stops added before the curve (-1 halves the light, +1 doubles it)
+    float screenReflections = 0;    // Cinematic: how much of what a smooth surface mirrors is taken from the picture
+                                    // itself, where it is there, instead of the environment (0..1). Needs one.
     float shadowSoftness = 0;       // Cinematic: the angular width of every light's source in degrees; shadows are
                                     // sharp at the contact and soften with distance from it (0: the same edge everywhere)
     float ambientOcclusion = 0;     // Cinematic: how much sky and environment light is taken from corners, gaps and
