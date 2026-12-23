@@ -4748,6 +4748,54 @@ static void cinematicQuality() {
     CHECK(sun(Quality::Cinematic) >= 225);                              // ACES(8 / 4 = 2) = 0.915, encoded 245
     CHECK(sun(Quality::Classic) == 255);                                // and back: the sky target is remade as 8-bit
 
+    // Scene::bloom spreads only what is above white, and Cinematic depth of field averages light: a small, very
+    // bright box glows round itself, and out of focus it becomes a bright disc instead of fading away.
+    {
+        // A small white matte box driven far above white by a strong light.
+        auto bright = [](float bloom, float intensity, bool dof = false) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->quality = Quality::Cinematic;
+            s->bloom = bloom;
+            g3d::Material m;
+            m.color = WHITE;
+            m.roughness = 1;
+            s->add(g3d::Geometry::box(0.2f, 0.2f, 0.2f), m);
+            s->lights.push_back(g3d::Light::directional({ 0, 0, 10 }, WHITE, intensity, false));
+            if (dof) { s->camera.dof.aperture = 1; s->camera.dof.focusDistance = 2; s->camera.dof.maxBlur = 24; }
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto ring = [](const Image& img) { return (int)GetImageColor(img, W / 2 + 14, H / 2).r; };   // beside the box
+        Image none = bright(0, 40), glow = bright(1, 40), dim = bright(1, 0.5f);
+        std::printf("bloom: beside the box %d without, %d with, %d under a dim light\n", ring(none), ring(glow), ring(dim));
+        CHECK(ring(none) == 0);
+        CHECK(ring(glow) > 20);
+        CHECK(ring(dim) == 0);                                          // nothing under white glows
+        CHECK(GetImageColor(glow, 4, 4).r < ring(glow));                // and it falls off with distance
+        UnloadImage(none); UnloadImage(glow); UnloadImage(dim);
+        // Out of focus: the light is averaged as light, so the disc stays bright past the box's own edge. (Averaging
+        // encoded values, a box at 40 would fade like one at 1.)
+        Image soft = bright(0, 40, true), white = bright(0, 1.2f, true);
+        std::printf("bokeh: beside the box %d at 40 times, %d at 1.2 times\n", ring(soft), ring(white));
+        CHECK(ring(soft) > ring(white) + 60);
+        UnloadImage(soft); UnloadImage(white);
+        // Supersampled, with bloom: the whole frame is still written (the bloom passes must not lose the 2D scale).
+        {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->environmentGenerator = [] { return constantSky(1); };
+            s->showEnvironment = true;
+            s->quality = Quality::Cinematic;
+            s->bloom = 0.5f;
+            Comp c = sceneComp(s);
+            const Image img = render(c, 0, 2);
+            for (Vector2 at : { Vector2{ 1, 1 }, Vector2{ W - 2.f, 1 }, Vector2{ 1, H - 2.f }, Vector2{ W - 2.f, H - 2.f } })
+                CHECK(std::abs((int)GetImageColor(img, (int)at.x, (int)at.y).r - 231) <= 3);
+            UnloadImage(img);
+        }
+    }
+
     // What the scene does not cover keeps its colour: `background` is not put through the curve.
     for (Quality q : { Quality::Classic, Quality::Cinematic }) {
         auto s = std::make_shared<g3d::Scene>();

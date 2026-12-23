@@ -1597,6 +1597,8 @@ struct Scene {
     enum class Quality { Classic, Cinematic };
     Quality quality = Quality::Classic;
     float exposure = 0;             // Cinematic: stops added before the curve (-1 halves the light, +1 doubles it)
+    float bloom = 0;                // Cinematic: glow from what is above white after exposure (0: none, 1: all of
+                                    // that excess is spread around it); nothing darker than white glows
     int shadowMapSize = 1024;       // per atlas tile (shrunk if the atlas would pass 8192)
     // Culling (Object3D::cullRadius) keeps an out-of-view subtree whose shadow can fall into
     // view. It assumes shadows land no lower than this y, so it needs only follow the light

@@ -1,6 +1,6 @@
 # 3D rendering quality plan (proposed for 0.18)
 
-Status: **R0 and R1 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
+Status: **R0, R1 and R2 built** (2026-12-23), on local branch `v0.18-render`. Written by Claude from an audit on
 2026-12-22 that the owner asked for. Version 0.18 and opt-in are agreed; the scope and speed decisions at the end are still open.
 
 Goal: a photorealistic quality level for `g3d` scenes, chosen per scene, with every existing composition
@@ -86,6 +86,16 @@ to linear before exposure and ACES. So blending behaves as in `Classic`, and onl
 - Everything else in the scene goes through the curve, unlit and emissive colours too: porch_rain's windows
   turn from orange to a duller yellow. R4 (emissive strength) is where that is answered.
 - Not yet handled: PNG/JPG environments are 8-bit, and their white maps to about 90% grey at exposure 0.
+
+## R2 as built
+
+- `Scene::bloom` (0 by default): only light above white after exposure glows, through a chain of up to six
+  halved floating-point images whose first is half the composition's resolution.
+- Cinematic depth of field averages linear light and takes about 256 samples instead of 64.
+- The last pass tone-maps each supersampled pixel and averages them in linear light.
+- Limits: bokeh discs show a scalloped edge and a faint central dot at a 34 px radius; emissive colours stop at
+  white, so lamps do not bloom until R4; a very small bright source may shimmer in motion (not checked, stills
+  only).
 
 ## Risks
 

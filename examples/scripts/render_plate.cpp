@@ -3,6 +3,8 @@
 //   render-plate      a strong sun and a softbox: highlights far above white
 //   render-plate-dim  nothing near white: contact shadows and reflections can be judged
 //   render-plate-cinematic  render-plate with Scene::quality Cinematic, one stop down
+//   render-plate-bloom      the same with Scene::bloom
+//   render-bokeh            small bright balls behind the point in focus (Cinematic, bloom and depth of field)
 //   raymotion still render-plate --script examples/scripts/render_plate.cpp --png plate.png
 #include "rmtn/raymotion.hpp"
 
@@ -28,12 +30,12 @@ Image hdrSky(bool softbox) {
     return Image{ p, w, h, 1, PIXELFORMAT_UNCOMPRESSED_R32G32B32A32 };
 }
 
-void plate(Registry& comps, const char* name, bool dim, bool cinematic = false) {
+void plate(Registry& comps, const char* name, bool dim, bool cinematic = false, float bloom = 0) {
     Comp c;
     c.name = name;
     c.duration = 1;
     c.background = BLACK;
-    c.build = [dim, cinematic](Comp& comp, const Json&) {
+    c.build = [dim, cinematic, bloom](Comp& comp, const Json&) {
         comp.roots.clear();
         auto s = std::make_shared<g3d::Scene>();
         s->camera.position = { 0, 4.2f, 11 };
@@ -42,6 +44,7 @@ void plate(Registry& comps, const char* name, bool dim, bool cinematic = false) 
         s->environmentGenerator = [dim] { return hdrSky(!dim); };
         s->showEnvironment = true;
         if (cinematic) { s->quality = g3d::Scene::Quality::Cinematic; s->exposure = -1; }
+        s->bloom = bloom;
 
         g3d::Material ground;
         ground.color = dim ? Color{ 80, 80, 80, 255 } : Color{ 150, 150, 150, 255 };
@@ -69,10 +72,47 @@ void plate(Registry& comps, const char* name, bool dim, bool cinematic = false) 
     comps.push_back(std::move(c));
 }
 
+
+void bokeh(Registry& comps) {
+    Comp c;
+    c.name = "render-bokeh";
+    c.duration = 1;
+    c.background = BLACK;
+    c.build = [](Comp& comp, const Json&) {
+        comp.roots.clear();
+        auto s = std::make_shared<g3d::Scene>();
+        s->camera.position = { 0, 1.6f, 6 };
+        s->camera.target = { 0, 1.2f, 0 };
+        s->camera.fov = 34;
+        s->camera.dof.focusDistance = 6;
+        s->camera.dof.aperture = 1.2f;
+        s->camera.dof.maxBlur = 34;
+        s->background = { 8, 10, 20, 255 };
+        s->quality = g3d::Scene::Quality::Cinematic;
+        s->bloom = 0.25f;
+        g3d::Material ball;
+        ball.color = { 190, 40, 40, 255 };
+        ball.roughness = 0.3f;
+        s->add(g3d::Geometry::sphere(0.7f), ball)->position = { 0, 1.2f, 0 };
+        g3d::Material lamp;                         // no light reaches these: emissive alone, so 1 at most
+        lamp.color = WHITE;
+        lamp.roughness = 0.25f;
+        for (int i = 0; i < 24; i++) {
+            const float x = (float)rrange(1, i, -8, 8), y = (float)rrange(2, i, 0.2, 5), z = (float)rrange(3, i, -22, -12);
+            s->add(g3d::Geometry::sphere(0.09f), lamp)->position = { x, y, z };
+        }
+        s->lights.push_back(g3d::Light::directional({ 2, 3, 6 }, { 255, 236, 200, 255 }, 9, false));
+        addRoot(comp.roots, 0, 1)->fn = g3d::draw(s);
+    };
+    comps.push_back(std::move(c));
+}
+
 }
 
 void registerComps(Registry& comps) {
     plate(comps, "render-plate", false);
     plate(comps, "render-plate-dim", true);
     plate(comps, "render-plate-cinematic", false, true);
+    plate(comps, "render-plate-bloom", false, true, 0.3f);
+    bokeh(comps);
 }

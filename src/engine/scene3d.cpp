@@ -1738,7 +1738,9 @@ uniform sampler2D texture0; uniform sampler2D depthTex;
 uniform vec2 texel; uniform float zNear; uniform float zFar; uniform int ortho;
 uniform float focus; uniform float aperture; uniform float maxBlur; uniform float radStep;
 uniform float tanTilt; uniform float tanHalfFov; uniform vec2 viewY;   // viewY: the viewport's bottom and height in uv
+uniform int hdrOut;
 out vec4 finalColor;
+vec4 light(vec2 uv) { vec4 t = texture(texture0, uv); return hdrOut == 1 ? vec4(pow(max(t.rgb, 0.0), vec3(2.2)), t.a) : t; }
 float depthAt(vec2 uv) {
     float d = texture(depthTex, uv).r;
     if (ortho == 1) return zNear + d * (zFar - zNear);
@@ -1754,12 +1756,12 @@ float focusAt(vec2 uv) {
 float blurSize(float z, vec2 uv) { float f = focusAt(uv); return clamp(aperture * abs(z - f) / max(z, 1e-4), 0.0, 1.0) * maxBlur; }
 void main() {
     float cz = depthAt(fragTexCoord), cs = blurSize(cz, fragTexCoord);
-    vec4 sum = texture(texture0, fragTexCoord);
+    vec4 sum = light(fragTexCoord);
     float tot = 1.0, radius = radStep, ang = 0.0;
     for (int i = 0; i < 512; i++) {
         if (radius >= maxBlur) break;
         vec2 tc = clamp(fragTexCoord + vec2(cos(ang), sin(ang)) * texel * radius, 0.5 * texel, 1.0 - 0.5 * texel);
-        vec4 sc = texture(texture0, tc);
+        vec4 sc = light(tc);
         float sz = depthAt(tc), ss = blurSize(sz, tc);
         if (sz > cz) ss = clamp(ss, 0.0, cs * 2.0);       // sharp things in front stay sharp
         float m = smoothstep(radius - 0.5, radius + 0.5, ss);
@@ -1768,7 +1770,9 @@ void main() {
         radius += radStep / radius;
         ang += 2.39996323;
     }
-    finalColor = sum / tot * fragColor;
+    vec4 avg = sum / tot;
+    if (hdrOut == 1) avg.rgb = pow(max(avg.rgb, 0.0), vec3(1.0 / 2.2));
+    finalColor = avg * fragColor;
 }
 )";
 
@@ -1777,18 +1781,65 @@ void main() {
 const char* RESOLVE_FS = R"(#version 330
 in vec2 fragTexCoord; in vec4 fragColor;
 uniform sampler2D texture0; uniform float exposure;
+uniform sampler2D glowTex; uniform float glow; uniform int ss;
 out vec4 finalColor;
+float peakOf(vec3 c) { return max(c.r, max(c.g, c.b)); }
 void main() {
-    vec4 p = texture(texture0, fragTexCoord);
-    float peak = max(p.r, max(p.g, p.b));
-    float a = clamp(p.a, 0.0, 1.0);
-    float cover = max(a, min(peak, 1.0));               // glows over nothing have colour and no alpha
+    // The picture and its target are the same size. The ss x ss subpixels of one output pixel are tone mapped one by
+    // one and averaged in linear light; all of them then get that value, so the canvas's box filter returns it.
+    ivec2 block = ivec2(gl_FragCoord.xy) / ss, size = textureSize(texture0, 0);
+    vec3 add = vec3(0.0);
+    if (glow > 0.0) add = texture(glowTex, (vec2(block * ss) + 0.5 * float(ss)) / vec2(size)).rgb * glow;
+    vec3 sum = vec3(0.0); float alpha = 0.0, covered = 0.0;
+    for (int j = 0; j < ss; j++)
+        for (int i = 0; i < ss; i++) {
+            vec4 p = texelFetch(texture0, min(block * ss + ivec2(i, j), size - 1), 0);
+            float a = clamp(p.a, 0.0, 1.0);
+            float cover = max(a, min(peakOf(p.rgb), 1.0));          // glows over nothing have colour and no alpha
+            vec3 lin = cover > 0.0 ? pow(max(p.rgb / cover, 0.0), vec3(2.2)) * exp2(exposure) : vec3(0.0);
+            vec3 total = lin * cover + add;                         // premultiplied, linear
+            float c = max(cover, min(pow(peakOf(total), 1.0 / 2.2), 1.0));
+            alpha += a;
+            if (c <= 0.0) continue;
+            vec3 x = total / c;
+            sum += clamp(x * (2.51 * x + 0.03) / (x * (2.43 * x + 0.59) + 0.14), 0.0, 1.0) * c;
+            covered += c;
+        }
+    float n = float(ss * ss), cover = covered / n;
     if (cover <= 0.0) discard;
-    vec3 lin = pow(max(p.rgb / cover, 0.0), vec3(2.2)) * exp2(exposure);
-    vec3 m = clamp(lin * (2.51 * lin + 0.03) / (lin * (2.43 * lin + 0.59) + 0.14), 0.0, 1.0);
-    float dn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) - 0.5;
+    vec3 m = clamp(sum / covered, 0.0, 1.0);
+    float dn = fract(52.9829189 * fract(dot(vec2(block), vec2(0.06711056, 0.00583715)))) - 0.5;
     vec3 s = clamp(pow(m, vec3(1.0 / 2.2)) + dn / 255.0 * step(1e-5, m), 0.0, 1.0);
-    finalColor = vec4(s * cover, a);
+    finalColor = vec4(s * cover, alpha / n);
+}
+)";
+
+// Scene::bloom: the light above white, down a chain of halved images and back up (each level adds the one below).
+// mode 0 takes the excess over white from the picture, 1 halves a level, 2 is the tent that adds a level upwards.
+const char* GLOW_FS = R"(#version 330
+uniform sampler2D srcTex; uniform int mode; uniform float exposure; uniform vec2 dstSize; uniform int taps;
+out vec4 finalColor;
+vec3 at(vec2 uv) { return texture(srcTex, uv).rgb; }
+void main() {
+    vec2 uv = gl_FragCoord.xy / dstSize, t = 1.0 / vec2(textureSize(srcTex, 0));
+    vec3 c = vec3(0.0);
+    if (mode == 0) {                                     // taps x taps bilinear samples cover the source pixels
+        for (int j = 0; j < taps; j++)
+            for (int i = 0; i < taps; i++) {
+                vec3 v = at(uv + (vec2(i, j) * 2.0 + 1.0 - float(taps)) * t);
+                c += max(pow(max(v, 0.0), vec3(2.2)) * exp2(exposure) - 1.0, 0.0);
+            }
+        c /= float(taps * taps);
+    } else if (mode == 1) {                              // 13 taps: no blocky halo from a small source
+        c = at(uv) * 0.125;
+        c += (at(uv + t * vec2(-2, 2)) + at(uv + t * vec2(2, 2)) + at(uv + t * vec2(-2, -2)) + at(uv + t * vec2(2, -2))) * 0.03125;
+        c += (at(uv + t * vec2(0, 2)) + at(uv + t * vec2(-2, 0)) + at(uv + t * vec2(2, 0)) + at(uv + t * vec2(0, -2))) * 0.0625;
+        c += (at(uv + t * vec2(-1, 1)) + at(uv + t * vec2(1, 1)) + at(uv + t * vec2(-1, -1)) + at(uv + t * vec2(1, -1))) * 0.125;
+    } else {
+        for (int j = -1; j <= 1; j++)
+            for (int i = -1; i <= 1; i++) c += at(uv + vec2(i, j) * t) * float((2 - abs(i)) * (2 - abs(j))) / 16.0;
+    }
+    finalColor = vec4(c, 1.0);
 }
 )";
 
@@ -2190,6 +2241,8 @@ struct Gpu {
     DepthTarget sceneTarget, lineTarget;
     DepthTarget hdrTarget;               // Cinematic with depth of field: the blurred picture, before the curve
     Shader resolve{};                    // Cinematic: the tone curve
+    Shader glow{};                       // Scene::bloom
+    DepthTarget glowTargets[6];          // halved again at each level
     bool hdr = false;                    // the scene being drawn is Cinematic
     DepthTarget reflTarget, refrTarget;  // the water's mirrored scene, and the opaque scene copied for the water to look through
     Mesh skyCube{};
@@ -2265,6 +2318,8 @@ void releaseGpu() {
     unloadDepthTarget(gpu.sceneTarget);
     unloadDepthTarget(gpu.hdrTarget);
     if (gpu.resolve.id) UnloadShader(gpu.resolve);
+    if (gpu.glow.id) UnloadShader(gpu.glow);
+    for (DepthTarget& t : gpu.glowTargets) unloadDepthTarget(t);
     unloadDepthTarget(gpu.lineTarget);
     unloadDepthTarget(gpu.reflTarget);
     unloadDepthTarget(gpu.refrTarget);
@@ -2380,12 +2435,13 @@ void ensureGpu() {
     gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
     gpu.dof = LoadShaderFromMemory(nullptr, DOF_FS);
     gpu.resolve = LoadShaderFromMemory(nullptr, RESOLVE_FS);
+    gpu.glow = LoadShaderFromMemory(nullptr, GLOW_FS);
     gpu.line = LoadShaderFromMemory(nullptr, LINE_FS);
     gpu.paper = LoadShaderFromMemory(nullptr, PAPER_FS);
     gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
     gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
     gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
+    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.glow) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
         !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
         throw std::runtime_error("g3d: shader compilation failed");
     gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
@@ -2460,6 +2516,12 @@ DepthTarget& depthTarget(DepthTarget& t, int w, int h, bool hdr = false) {
     rlDisableFramebuffer();
     if (!ok) { unloadDepthTarget(t); throw std::runtime_error("g3d: offscreen depth target incomplete"); }
     t.w = w; t.h = h; t.hdr = hdr;
+    if (hdr) {                              // read between texels by bloom and depth of field
+        rlTextureParameters(t.color, RL_TEXTURE_MIN_FILTER, RL_TEXTURE_FILTER_LINEAR);
+        rlTextureParameters(t.color, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
+        rlTextureParameters(t.color, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_CLAMP);
+        rlTextureParameters(t.color, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_CLAMP);
+    }
     return t;
 }
 DepthTarget& sceneTarget(int w, int h) { return depthTarget(gpu.sceneTarget, w, h, gpu.hdr); }
@@ -4190,9 +4252,64 @@ void drawSkybox(const Camera& cam) {
     SetShaderValue(gpu.lit, gpu.L.skybox, &zero, SHADER_UNIFORM_INT);
 }
 
-// Cinematic: `src` through the tone curve into the currently bound target (2D state, composition units).
-void compositeResolve(const DepthTarget& src, float exposure, float scale) {
+DepthTarget& waterTarget(DepthTarget& slot, int w, int h, bool mips, bool hdr = false);
+// One full-target pass of GLOW_FS from `src` into `dst`, replacing it or adding to it.
+void glowPass(unsigned src, const DepthTarget& dst, int mode, bool add) {
+    rlDrawRenderBatchActive();
+    rlEnableFramebuffer(dst.fbo);
+    rlViewport(0, 0, dst.w, dst.h);
+    rlMatrixMode(RL_PROJECTION);
+    rlPushMatrix();
+    rlLoadIdentity();
+    rlOrtho(0, dst.w, dst.h, 0, -1, 1);
+    rlMatrixMode(RL_MODELVIEW);
+    rlPushMatrix();
+    rlLoadIdentity();
+    const int unit = DEPTH_SLOT;
+    const Vector2 size{ (float)dst.w, (float)dst.h };
+    SetShaderValue(gpu.glow, GetShaderLocation(gpu.glow, "srcTex"), &unit, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.glow, GetShaderLocation(gpu.glow, "mode"), &mode, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.glow, GetShaderLocation(gpu.glow, "dstSize"), &size, SHADER_UNIFORM_VEC2);
+    bindUnit(DEPTH_SLOT, src);
+    rlSetBlendFactors(RL_ONE, add ? RL_ONE : RL_ZERO, RL_FUNC_ADD);
+    BeginBlendMode(BLEND_CUSTOM);
+    BeginShaderMode(gpu.glow);
+    DrawRectangle(0, 0, dst.w, dst.h, WHITE);
+    EndShaderMode();
+    EndBlendMode();
+    rlDrawRenderBatchActive();
+    bindUnit(DEPTH_SLOT, 0);
+    rlMatrixMode(RL_MODELVIEW);
+    rlPopMatrix();
+    rlMatrixMode(RL_PROJECTION);
+    rlPopMatrix();
+    rlMatrixMode(RL_MODELVIEW);
+}
+
+// Scene::bloom: builds the glow of `src` and returns how many levels went into its first image (0: none). The first
+// level is half the composition's resolution whatever the supersampling, so the glow looks the same at any.
+int buildGlow(const DepthTarget& src, float exposure, int ss) {
+    int levels = 0, w = src.w / (2 * ss), h = src.h / (2 * ss);
+    for (; levels < 6 && std::min(w, h) >= 8; levels++, w /= 2, h /= 2) waterTarget(gpu.glowTargets[levels], w, h, false, true);
+    if (!levels) return 0;
+    SetShaderValue(gpu.glow, GetShaderLocation(gpu.glow, "exposure"), &exposure, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(gpu.glow, GetShaderLocation(gpu.glow, "taps"), &ss, SHADER_UNIFORM_INT);
+    glowPass(src.color, gpu.glowTargets[0], 0, false);
+    for (int i = 1; i < levels; i++) glowPass(gpu.glowTargets[i - 1].color, gpu.glowTargets[i], 1, false);
+    for (int i = levels - 2; i >= 0; i--) glowPass(gpu.glowTargets[i + 1].color, gpu.glowTargets[i], 2, true);
+    return levels;
+}
+
+// Cinematic: `src` through the tone curve into the currently bound target `dst` (2D state, composition units), which
+// is the same size. `levels` is what buildGlow returned.
+void compositeResolve(const DepthTarget& src, float exposure, float bloom, int levels, int ss, float scale) {
+    const float glow = levels > 0 ? bloom / (float)levels : 0.f;
+    const int unit = DEPTH_SLOT;
     SetShaderValue(gpu.resolve, GetShaderLocation(gpu.resolve, "exposure"), &exposure, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(gpu.resolve, GetShaderLocation(gpu.resolve, "glow"), &glow, SHADER_UNIFORM_FLOAT);
+    SetShaderValue(gpu.resolve, GetShaderLocation(gpu.resolve, "glowTex"), &unit, SHADER_UNIFORM_INT);
+    SetShaderValue(gpu.resolve, GetShaderLocation(gpu.resolve, "ss"), &ss, SHADER_UNIFORM_INT);
+    bindUnit(DEPTH_SLOT, glow > 0 ? gpu.glowTargets[0].color : 0);
     rlSetBlendFactorsSeparate(RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
     BeginBlendMode(BLEND_CUSTOM_SEPARATE);
     BeginShaderMode(gpu.resolve);
@@ -4201,6 +4318,7 @@ void compositeResolve(const DepthTarget& src, float exposure, float scale) {
     EndShaderMode();
     EndBlendMode();
     rlDrawRenderBatchActive();
+    bindUnit(DEPTH_SLOT, 0);
 }
 
 // Blurs `src` by depth into the currently bound target (2D state, composition units).
@@ -4208,7 +4326,7 @@ void compositeDof(const DepthTarget& src, const Camera& cam, float scale, Vector
     const auto& D = gpu.D;
     const Camera::DepthOfField& d = cam.dof;
     const float maxBlur = std::max(1.f, d.maxBlur * scale);
-    const float radStep = std::max(0.5f, maxBlur * maxBlur / 128.f);        // about 64 taps
+    const float radStep = std::max(0.5f, maxBlur * maxBlur / (gpu.hdr ? 512.f : 128.f));   // about 64 taps; 256 so a bright point makes a smooth disc
     const Vector2 texel{ 1.f / src.w, 1.f / src.h };
     const int ortho = cam.orthographic ? 1 : 0;
     SetShaderValue(gpu.dof, D.texel, &texel, SHADER_UNIFORM_VEC2);
@@ -4223,6 +4341,7 @@ void compositeDof(const DepthTarget& src, const Camera& cam, float scale, Vector
     SetShaderValue(gpu.dof, D.tanTilt, &tanTilt, SHADER_UNIFORM_FLOAT);
     SetShaderValue(gpu.dof, D.tanHalfFov, &tanHalf, SHADER_UNIFORM_FLOAT);
     SetShaderValue(gpu.dof, D.viewY, &viewY, SHADER_UNIFORM_VEC2);
+    { const int on = gpu.hdr ? 1 : 0; SetShaderValue(gpu.dof, GetShaderLocation(gpu.dof, "hdrOut"), &on, SHADER_UNIFORM_INT); }
     bindUnit(DEPTH_SLOT, src.depth);
     // Premultiplied "over" the target (which may already hold the scene background).
     rlSetBlendFactorsSeparate(RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
@@ -5985,7 +6104,7 @@ Camera mirroredCamera(const Camera& cam, float level) {
     return m;
 }
 // An offscreen target that is read back as a texture: linear filtering, clamped, with `mips` the colour's chain.
-DepthTarget& waterTarget(DepthTarget& slot, int w, int h, bool mips, bool hdr = false) {
+DepthTarget& waterTarget(DepthTarget& slot, int w, int h, bool mips, bool hdr) {
     const bool fresh = !(slot.fbo && slot.w == w && slot.h == h && slot.hdr == hdr);
     DepthTarget& t = depthTarget(slot, w, h, hdr);
     if (fresh) {
@@ -6795,6 +6914,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     }
     if (dofTarget) {
         const DepthTarget* blurred = nullptr;            // Cinematic depth of field: blurred first, then the curve
+        const int ss = std::clamp((int)std::lround(canvasScale()), 1, 4);
         if (gpu.hdr && dof) {
             blurred = &depthTarget(gpu.hdrTarget, fbW, fbH, true);
             rlEnableFramebuffer(blurred->fbo);
@@ -6804,9 +6924,16 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
         rlScalef(scale, scale, 1.f);                    // the 2D state drawOffscreen bound
         if (blurred) {
             compositeDof(*dofTarget, cam, scale, { (float)(fbH - vy - vh) / fbH, (float)vh / fbH });
+        }
+        if (gpu.hdr) {
+            const DepthTarget& picture = blurred ? *blurred : *dofTarget;
+            const int levels = s.bloom > 0 ? buildGlow(picture, s.exposure, ss) : 0;
             rlEnableFramebuffer(target.id);
-            compositeResolve(*blurred, s.exposure, scale);
-        } else if (gpu.hdr) compositeResolve(*dofTarget, s.exposure, scale);
+            rlViewport(0, 0, fbW, fbH);
+            rlLoadIdentity();                            // the bloom passes leave the 2D scale behind: set it again
+            rlScalef(scale, scale, 1.f);
+            compositeResolve(picture, s.exposure, s.bloom, levels, ss, scale);
+        }
         else if (dof) compositeDof(*dofTarget, cam, scale, { (float)(fbH - vy - vh) / fbH, (float)vh / fbH });
         else {                                          // clouds only: the depth target is copied over (premultiplied)
             rlSetBlendFactorsSeparate(RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_ONE, RL_ONE_MINUS_SRC_ALPHA, RL_FUNC_ADD, RL_FUNC_ADD);
