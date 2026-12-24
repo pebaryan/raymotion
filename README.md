@@ -337,6 +337,10 @@ addRoot(c.roots, 0, 240)->fn = g3d::draw(scene);                          // ful
 addRoot(c.roots, 60, 180)->fn = g3d::draw(scene, {1376, 716, 480, 300}, topCamera);  // inset view
 ```
 
+* **Cinematic quality** (`Scene::quality`, off by default; [docs/rendering.md](docs/rendering.md)):
+  light brighter than white with filmic tone mapping, bloom and bokeh, prefiltered image
+  lighting and GGX materials, ambient occlusion, soft shadows and screen-space reflections.
+  Directional lights also take shadow cascades, in either quality.
 * Shapes (box, sphere, plane, cylinder, cone, torus, torus knot) and model files
   (`g3d::loadModel`: glTF/GLB, OBJ, IQM, M3D, VOX) with their textures; glTF skeletal
   animations play on the GPU (`object->animation`, `animationFrame`).

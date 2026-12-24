@@ -61,6 +61,10 @@ Seen on the plate:
 Order: R0, R1, R2, R3, R4, R5, R6, R7, R8. R1 comes first because R2, R3, R4 and R7 build on it. R6 and R7
 are the two to drop if the release has to be smaller.
 
+Status, 2026-12-24: R0-R7 are committed on `v0.18-render`. For R8, `docs/rendering.md`, the bindings and the three
+demo reels are built; their QC reviews (`docs/*-demo-qc.md`) say revise or approve after the owner watches. 0.18 is
+not released.
+
 ## R0: the baseline
 
 `python tools/render_baseline.py save --bin <build>` writes one still and its time for 38 compositions (14
