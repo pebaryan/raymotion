@@ -1832,7 +1832,7 @@ void main() {
     float cz = depthAt(fragTexCoord), cs = blurSize(cz, fragTexCoord);
     vec4 sum = light(fragTexCoord);
     float tot = 1.0, radius = radStep, ang = 0.0;
-    for (int i = 0; i < 512; i++) {
+    for (int i = 0; i < 2048; i++) {
         if (radius >= maxBlur) break;
         vec2 tc = clamp(fragTexCoord + vec2(cos(ang), sin(ang)) * texel * radius, 0.5 * texel, 1.0 - 0.5 * texel);
         vec4 sc = light(tc);
@@ -1888,10 +1888,13 @@ void main() {
 }
 )";
 
-// Scene::ambientOcclusion, from a depth image drawn ahead of the picture. mode 0: how shut in each point is, by
-// samples on a spiral turned per pixel; mode 1: the 4 x 4 mean that removes the turning, kept to one surface.
+// Scene::ambientOcclusion, from depth images drawn ahead of the picture: the nearest faces (srcTex) and the nearest
+// back faces (backTex), which between them say how thick each thing is. mode 0: the share of rays over each point
+// that run into something, 16 rays per pixel, different in each pixel of a 4 x 4 block; mode 1: the mean of such a
+// block, kept to one surface. Rays, not visible points, so that what the camera cannot see (the underside of a ball)
+// still shades the floor below it.
 const char* AO_FS = R"(#version 330
-uniform sampler2D srcTex; uniform int mode; uniform vec2 dstSize; uniform vec4 vp;   // vp: the viewport in uv
+uniform sampler2D srcTex; uniform sampler2D backTex; uniform int mode; uniform vec2 dstSize; uniform vec4 vp;   // vp: the viewport in uv
 uniform vec2 halfSize; uniform float zNear; uniform float zFar; uniform int ortho;   // halfSize: of the view at z 1 (ortho: of the view)
 uniform float radius; uniform float strength;
 out vec4 finalColor;
@@ -1921,20 +1924,33 @@ void main() {
     vec2 t = max(1.0 / size, 1.0 / dstSize);
     vec3 l = p - at(uv - vec2(t.x, 0)), r = at(uv + vec2(t.x, 0)) - p, d = p - at(uv - vec2(0, t.y)), u = at(uv + vec2(0, t.y)) - p;
     vec3 n = normalize(cross(abs(u.z) < abs(d.z) ? u : d, abs(r.z) < abs(l.z) ? r : l));   // towards the eye
-    float reach = radius / (halfSize.y * (ortho == 1 ? 1.0 : p.z)) * 0.5 * vp.w * size.y;  // in depth texels
-    reach = min(reach, 0.15 * vp.w * size.y);
-    float turn = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715)))) * 6.2831853;
-    float shut = 0.0;
-    const int COUNT = 24;
-    for (int i = 0; i < COUNT; i++) {
-        float f = (float(i) + 0.5) / float(COUNT), a = turn + float(i) * 2.3999632;
-        vec2 s = uv + vec2(cos(a), sin(a)) * max(f * reach, 1.5) / size;
-        if (any(lessThan(s, vp.xy)) || any(greaterThan(s, vp.xy + vp.zw))) continue;
-        vec3 v = at((floor(s * size) + 0.5) / size) - p;
-        float len = length(v);
-        shut += max(dot(n, v) / max(len, 1e-5) - 0.08, 0.0) * clamp(1.0 - len * len / (radius * radius), 0.0, 1.0);
+    vec3 side = normalize(cross(abs(n.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0), n)), other = cross(n, side);
+    ivec2 cell = ivec2(gl_FragCoord.xy) & 3;
+    float turn = (float(cell.x * 4 + cell.y) + 0.5) / 16.0;
+    float jitter = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy), vec2(0.06711056, 0.00583715))));
+    float bias = 0.01 * radius + 0.001 * p.z, hits = 0.0;
+    const int RAYS = 16, STEPS = 8;
+    for (int i = 0; i < RAYS; i++) {                     // cosine-weighted over the hemisphere
+        float u = (float(i) + fract(turn * 7.0)) / float(RAYS), a = float(i) * 2.3999632 + turn * 6.2831853;
+        vec3 dir = (side * cos(a) + other * sin(a)) * sqrt(u) + n * sqrt(1.0 - u);
+        for (int j = 0; j < STEPS; j++) {
+            float f = (float(j) + jitter) / float(STEPS), len = radius * f * f + bias;
+            vec3 q = p + n * bias + dir * len;
+            if (q.z <= zNear) break;
+            vec2 ndc = q.xy / (halfSize * (ortho == 1 ? 1.0 : q.z));
+            vec2 s = vp.xy + (ndc * 0.5 + 0.5) * vp.zw;
+            if (any(lessThan(s, vp.xy)) || any(greaterThan(s, vp.xy + vp.zw))) break;
+            s = (floor(s * size) + 0.5) / size;
+            float d = textureLod(srcTex, s, 0.0).r;
+            if (d >= 1.0) continue;
+            float front = depthOf(d);
+            if (q.z <= front + bias) continue;
+            float e = textureLod(backTex, s, 0.0).r;     // none behind it: an open sheet
+            float back = e >= 1.0 ? front + 0.25 * radius : max(depthOf(e), front + 0.02 * radius);
+            if (q.z < back) { float far = len / radius; hits += max(1.0 - far * far, 0.0); break; }
+        }
     }
-    float ao = clamp(1.0 - strength * shut * 4.0 / float(COUNT), 0.0, 1.0);
+    float ao = pow(max(1.0 - hits / float(RAYS), 0.0), 1.7 * strength);   // lifts light occlusion without crushing heavy
     finalColor = vec4(ao, p.z / zFar, 0.0, 1.0);
 }
 )";
@@ -2428,7 +2444,7 @@ struct Gpu {
     Shader glow{};                       // Scene::bloom
     Shader prefilter{};                  // Cinematic image lighting
     Shader ao{};                         // Scene::ambientOcclusion
-    DepthTarget aoDepth, aoRaw, aoDone;  // the depth drawn ahead, and the occlusion before and after the blur
+    DepthTarget aoDepth, aoBack, aoRaw, aoDone;   // depth drawn ahead (near faces, back faces); occlusion before and after the blur
     std::map<unsigned, unsigned> prefiltered;   // ... by environment texture
     unsigned skyPrefiltered = 0, prefilterFbo = 0, prefilterNow = 0;   // prefilterNow: this frame's, 0 for none
     DepthTarget glowTargets[6];          // halved again at each level
@@ -2521,7 +2537,7 @@ void releaseGpu() {
     if (gpu.prefilterFbo) rlUnloadFramebuffer(gpu.prefilterFbo);
     if (gpu.prefilter.id) UnloadShader(gpu.prefilter);
     if (gpu.ao.id) UnloadShader(gpu.ao);
-    for (DepthTarget* t : { &gpu.aoDepth, &gpu.aoRaw, &gpu.aoDone }) unloadDepthTarget(*t);
+    for (DepthTarget* t : { &gpu.aoDepth, &gpu.aoBack, &gpu.aoRaw, &gpu.aoDone }) unloadDepthTarget(*t);
     for (auto& [src, d] : gpu.dynamic) {
         if (d.canvas.id) UnloadRenderTexture(d.canvas);
         else if (d.tex.id) UnloadTexture(d.tex);
@@ -4595,7 +4611,7 @@ void compositeDof(const DepthTarget& src, const Camera& cam, float scale, Vector
     const auto& D = gpu.D;
     const Camera::DepthOfField& d = cam.dof;
     const float maxBlur = std::max(1.f, d.maxBlur * scale);
-    const float radStep = std::max(0.5f, maxBlur * maxBlur / (gpu.hdr ? 512.f : 128.f));   // about 64 taps; 256 so a bright point makes a smooth disc
+    const float radStep = std::max(0.5f, maxBlur * maxBlur / (gpu.hdr ? 2048.f : 128.f));   // about 64 taps; about 1000 so a bright point makes a smooth disc
     const Vector2 texel{ 1.f / src.w, 1.f / src.h };
     const int ortho = cam.orthographic ? 1 : 0;
     SetShaderValue(gpu.dof, D.texel, &texel, SHADER_UNIFORM_VEC2);
@@ -5349,12 +5365,10 @@ void shI(const Shader& sh, const char* n, int v) { SetShaderValue(sh, GetShaderL
 void shV2(const Shader& sh, const char* n, Vector2 v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_VEC2); }
 void shV3(const Shader& sh, const char* n, Vector3 v) { SetShaderValue(sh, GetShaderLocation(sh, n), &v, SHADER_UNIFORM_VEC3); }
 
-// Scene::ambientOcclusion into gpu.aoDone: the opaque objects' depth with the camera that is current, then the two
-// passes of AO_FS at `w` x `h` (the composition's resolution). `vp` is the viewport in the fbW x fbH target, in uv.
-// Fields are left out (their blades neither cast nor receive it), as are particles.
-void buildOcclusion(const Scene& s, const Camera& cam, const std::vector<Item>& items, int fbW, int fbH, int w, int h,
-                    int vx, int vy, int vw, int vh) {
-    DepthTarget& depth = depthTarget(gpu.aoDepth, fbW, fbH);
+// The opaque objects' depth with the camera that is current, in an fbW x fbH target: the nearest faces, or with
+// `backs` the nearest back faces (a double-sided mesh has both in one place). Fields are left out, as are particles.
+void buildDepth(DepthTarget& slot, bool backs, const std::vector<Item>& items, int fbW, int fbH, int vx, int vy, int vw, int vh) {
+    DepthTarget& depth = depthTarget(slot, fbW, fbH);
     rlDrawRenderBatchActive();
     rlEnableFramebuffer(depth.fbo);
     rlViewport(0, 0, fbW, fbH);
@@ -5362,10 +5376,19 @@ void buildOcclusion(const Scene& s, const Camera& cam, const std::vector<Item>& 
     rlEnableDepthMask();
     rlClearScreenBuffers();
     rlViewport(vx, vy, vw, vh);
+    if (backs) rlSetCullFace(RL_CULL_FACE_FRONT);
     for (const Item& it : items)
         if (!it.particle && !it.tiles && opacityOf(it) >= 1.f) drawItem(it, Pass::Depth);
     rlDrawRenderBatchActive();
+    if (backs) rlSetCullFace(RL_CULL_FACE_BACK);
     rlEnableBackfaceCulling();
+}
+
+// Scene::ambientOcclusion into gpu.aoDone, from gpu.aoDepth and gpu.aoBack as built for this camera: the two
+// passes of AO_FS at `w` x `h` (the composition's resolution). `vp` is the viewport in the fbW x fbH target, in uv.
+// Fields are left out (their blades neither cast nor receive it), as are particles.
+void buildOcclusion(const Scene& s, const Camera& cam, int fbW, int fbH, int w, int h, int vx, int vy, int vw, int vh) {
+    const DepthTarget& depth = gpu.aoDepth;
     rlDisableDepthTest();                       // the targets below have depth buffers nothing clears
     DepthTarget& raw = waterTarget(gpu.aoRaw, w, h, false, true);
     DepthTarget& done = waterTarget(gpu.aoDone, w, h, false, true);
@@ -5375,6 +5398,9 @@ void buildOcclusion(const Scene& s, const Camera& cam, const std::vector<Item>& 
     const Vector2 half{ halfY * aspect, halfY }, size{ (float)w, (float)h };
     const int unit = DEPTH_SLOT;
     SetShaderValue(gpu.ao, GetShaderLocation(gpu.ao, "srcTex"), &unit, SHADER_UNIFORM_INT);
+    const int backUnit = REFL_SLOT;             // free here: the water's mirror binds it later
+    SetShaderValue(gpu.ao, GetShaderLocation(gpu.ao, "backTex"), &backUnit, SHADER_UNIFORM_INT);
+    bindUnit(REFL_SLOT, gpu.aoBack.depth);
     SetShaderValue(gpu.ao, GetShaderLocation(gpu.ao, "vp"), &view, SHADER_UNIFORM_VEC4);
     shV2(gpu.ao, "halfSize", half);
     shV2(gpu.ao, "dstSize", size);
@@ -5401,6 +5427,7 @@ void buildOcclusion(const Scene& s, const Camera& cam, const std::vector<Item>& 
     }
     rlEnableColorBlend();
     bindUnit(DEPTH_SLOT, 0);
+    bindUnit(REFL_SLOT, 0);
     rlSetMatrixProjection(projection);
     rlSetMatrixModelview(modelview);
 }
@@ -6984,6 +7011,7 @@ void drawScreenReflections(const std::vector<Item>& items, const DepthTarget& sc
     SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "screenMirror"), &strength, SHADER_UNIFORM_FLOAT);
     bindUnit(REFR_COLOR_SLOT, copy.color);
     bindUnit(REFR_DEPTH_SLOT, copy.depth);
+    bindUnit(REFL_SLOT, gpu.aoBack.depth);              // mirrorTrace reads the back faces through reflTex
     const int on = 2, off = 0;
     SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "ssrPass"), &on, SHADER_UNIFORM_INT);
     rlDrawRenderBatchActive();
@@ -6999,6 +7027,7 @@ void drawScreenReflections(const std::vector<Item>& items, const DepthTarget& sc
     rlEnableColorBlend();
     rlEnableDepthMask();
     SetShaderValue(gpu.lit, GetShaderLocation(gpu.lit, "ssrPass"), &off, SHADER_UNIFORM_INT);
+    bindUnit(REFL_SLOT, 0);
     bindUnit(REFR_COLOR_SLOT, 0);
     bindUnit(REFR_DEPTH_SLOT, 0);
 }
@@ -7177,9 +7206,16 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
     rlEnableDepthMask();
 
     const bool occlude = gpu.hdr && s.ambientOcclusion > 0 && dofTarget;
+    const bool mirrors = gpu.hdr && s.screenReflections > 0 && dofTarget && gpu.prefilterNow && !gpu.logDepth;
+    if (occlude || mirrors) {                   // both ask how thick the things on screen are
+        if (occlude) buildDepth(gpu.aoDepth, false, items, fbW, fbH, vx, fbH - vy - vh, vw, vh);
+        buildDepth(gpu.aoBack, true, items, fbW, fbH, vx, fbH - vy - vh, vw, vh);
+        rlEnableFramebuffer(dofTarget->fbo);
+        rlViewport(vx, fbH - vy - vh, vw, vh);
+    }
     if (occlude) {
         const int ss = std::clamp((int)std::lround(canvasScale()), 1, 4);
-        buildOcclusion(s, cam, items, fbW, fbH, std::max(1, fbW / ss), std::max(1, fbH / ss), vx, fbH - vy - vh, vw, vh);
+        buildOcclusion(s, cam, fbW, fbH, std::max(1, fbW / ss), std::max(1, fbH / ss), vx, fbH - vy - vh, vw, vh);
         rlEnableFramebuffer(dofTarget->fbo);
         rlViewport(vx, fbH - vy - vh, vw, vh);
         rlEnableDepthTest();
@@ -7212,7 +7248,7 @@ void renderBody(Scene& s, Camera& camIn, Rectangle vp, const RenderTexture& targ
             drawItem(it, Pass::Lit);
         }
     }
-    if (gpu.hdr && s.screenReflections > 0 && dofTarget && gpu.prefilterNow && !gpu.logDepth)
+    if (mirrors)
         drawScreenReflections(items, *dofTarget, { (float)vx / fbW, (float)(fbH - vy - vh) / fbH, (float)vw / fbW, (float)vh / fbH },
                               std::min(s.screenReflections, 1.f));
     if (occlude) {                                      // what is drawn from here on was not in the depth drawn ahead

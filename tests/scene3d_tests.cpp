@@ -4866,8 +4866,40 @@ static void cinematicQuality() {
         const Vector3 foot{ 0, 0, 0.08f }, open{ 0, 0, 1.6f };
         std::printf("occlusion: foot of the box %d -> %d, open floor %d -> %d\n",
                     lum(off, foot), lum(on, foot), lum(off, open), lum(on, open));
-        CHECK(lum(on, foot) < lum(off, foot) - 25);
+        CHECK(lum(on, foot) < lum(off, foot) - 15);   // by the geometry about a third of the sky is shut out here
         CHECK(std::abs(lum(on, open) - lum(off, open)) <= 3);
+        UnloadImage(off); UnloadImage(on);
+    }
+
+    // The floor under a resting ball is shaded by the underside the camera cannot see, most at the contact.
+    {
+        auto ball = [](float ao) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 3, 5 };
+            s->camera.target = { 0, 0, 0 };
+            s->environmentGenerator = [] { return GenImageColor(64, 32, WHITE); };
+            s->environmentIntensity = 0.5f;
+            s->quality = Quality::Cinematic;
+            s->ambientOcclusion = ao;
+            s->occlusionRadius = 0.8f;
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(40, 0.2f, 40), m)->position = { 0, -0.1f, 0 };
+            s->add(g3d::Geometry::sphere(1), m)->position = { 0, 1, 0 };
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto lum = [](const Image& img, float z) {
+            Camera3D cam{ { 0, 3, 5 }, { 0, 0, 0 }, { 0, 1, 0 }, 45, CAMERA_PERSPECTIVE };
+            const Vector2 q = GetWorldToScreenEx({ 0, 0, z }, cam, W, H);
+            return (int)GetImageColor(img, (int)q.x, (int)q.y).r;
+        };
+        const Image off = ball(0), on = ball(1);
+        std::printf("occlusion: floor by the ball %d -> %d, further out %d -> %d, open %d -> %d\n",
+                    lum(off, 0.4f), lum(on, 0.4f), lum(off, 0.8f), lum(on, 0.8f), lum(off, 2), lum(on, 2));
+        CHECK(lum(on, 0.4f) < lum(off, 0.4f) - 25);
+        CHECK(lum(on, 0.4f) < lum(on, 0.8f) - 6);
+        CHECK(std::abs(lum(on, 2) - lum(off, 2)) <= 4);
         UnloadImage(off); UnloadImage(on);
     }
 
