@@ -57,6 +57,16 @@ differences under 1 ms as noise. Milliseconds added per frame:
 Depth of field takes about four times as many samples in `Cinematic` as it did, which is what makes the discs
 smooth; on the test plate that part costs about 27 ms.
 
+## Hardware
+
+3D needs OpenGL 3.3 and array textures. The lighting shader reads 15 textures, within the 16 that OpenGL guarantees;
+`raymotion_scene3d_tests` fails if it grows past that. If it does not build on a GPU, the render stops with an error
+instead of drawing unlit shapes.
+
+One family is refused outright: NVIDIA's GeForce 8 to 300 chips (NV50 to NVAF) under the open `nouveau` driver. On a
+GeForce 9400 the shader links but hangs the GPU when it draws, until the machine is restarted. 2D films still render
+there. macOS has not been tried.
+
 ## Limits
 
 - **Screen reflections** show only what is on screen, need an environment, and do not work with `logDepth`. What a

@@ -1811,6 +1811,10 @@ Camera cameraAt(const Camera& camera, int t);
 //     if (g3d::project(cam, { 0, 80, 0 }, { 0, 0, 1920, 1080 }, at)) dr::text(..., at, ...);
 bool project(const Camera& camera, Vector3 world, Rectangle viewport, Vector2& out);
 
+// The texture units the lighting program's fragment stage reads (GL guarantees 16, and some GPUs give no more).
+// Builds the 3D programs if they are not built yet; call it while a window is open. For tests.
+int litTextureUnits();
+
 // Flying into a Surface until it is the frame. fillCamera returns `base` moved square in front
 // of the surface (object `o`, anywhere in `scene`; it and its parents are posed for frame t by
 // running their `up`) at the distance where the surface just fills a frame of `aspect` (width / height),

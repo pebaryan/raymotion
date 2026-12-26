@@ -9,6 +9,7 @@
 #include <rlgl.h>
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <climits>
 #include <cstring>
 #include <deque>
@@ -16,6 +17,7 @@
 #include <cstdlib>
 #include <map>
 #include <stdexcept>
+#include <string>
 
 // Defined and exported by raylib 6.2 (rmodels.c) but missing from its public header:
 // poses the bones without CPU skinning, for skinning in our vertex shader.
@@ -42,6 +44,7 @@ constexpr int MAX_ATLAS = 8192;
 constexpr int ENV_SLOT = 13, SHADOW_SLOT = 14, DEPTH_SLOT = 15;   // material maps use units 0..11
 constexpr int PRE_SLOT = 29;                                    // Cinematic: the prefiltered environment
 constexpr int AO_SLOT = 30;                                     // Cinematic: screen-space ambient occlusion
+constexpr int OCEAN_SLOT = 16;                                  // the spectrum sea's cascades, one array texture
 // Volumetric clouds. The lit shader reads the cloud shadow map from unit 11 (a material map slot the
 // engine never fills); the cloud passes, which are not lit, use units 4..8 (raylib's batch owns 0..3).
 constexpr int CLOUD_SLOT = 11, CLOUD_SHAPE_SLOT = 4, CLOUD_DETAIL_SLOT = 5, CLOUD_WEATHER_SLOT = 6, CLOUD_LOW_SLOT = 7, CLOUD_BLUE_SLOT = 8;
@@ -273,23 +276,22 @@ uniform int oceanOn; uniform int oceanCount; uniform int oceanGeo;
 uniform float oceanLambda; uniform float oceanCurve; uniform float oceanTail;
 uniform vec4 oceanPatch; uniform vec4 oceanWarp[4]; uniform float oceanLost[32];
 uniform vec3 oceanRing;                       // the mesh: inner radius, outer radius, radial spacing as a share of the radius
-uniform sampler2D oceanA0; uniform sampler2D oceanB0; uniform sampler2D oceanA1; uniform sampler2D oceanB1;
-uniform sampler2D oceanA2; uniform sampler2D oceanB2; uniform sampler2D oceanA3; uniform sampler2D oceanB3;
+uniform sampler2DArray oceanMaps;       // the cascades: layer 2c is cascade c's A, 2c + 1 its B (one texture unit, not eight)
 const float OCEAN_N = 128.0;
 float oceanLostAt(int c, float lod) {
     float f = clamp(lod, 0.0, 7.0);
     int i = int(floor(f));
     return mix(oceanLost[c * 8 + i], oceanLost[c * 8 + min(i + 1, 7)], f - float(i));
 }
-void oceanCascade(sampler2D A, sampler2D B, int c, vec2 p, float lod, bool shade, inout vec3 hd, inout vec2 g, inout float foam, inout float lost) {
+void oceanCascade(int c, vec2 p, float lod, bool shade, inout vec3 hd, inout vec2 g, inout float foam, inout float lost) {
     vec4 wp = oceanWarp[c];
     float s1 = wp.y * p.y + 1.7 + 2.3 * float(c), s2 = wp.z * p.x + 0.4 + 1.9 * float(c);
     vec2 q = p + wp.x * vec2(sin(s1), sin(s2));
     vec2 uv = q / oceanPatch[c] + 0.5 / OCEAN_N;
-    vec4 va = textureLod(A, uv, lod);
+    vec4 va = textureLod(oceanMaps, vec3(uv, float(2 * c)), lod);
     hd += va.xyz;
     if (shade) {
-        vec2 s = textureLod(B, uv, lod).xy;
+        vec2 s = textureLod(oceanMaps, vec3(uv, float(2 * c + 1)), lod).xy;
         float al = wp.x * wp.y * cos(s1), be = wp.x * wp.z * cos(s2);
         g += vec2(s.x + be * s.y, al * s.x + s.y);
         foam = max(foam, va.w);
@@ -301,19 +303,19 @@ float oceanLod(int c, float size) { return size > 0.0 ? max(log2(2.0 * size * OC
 // The vertices: the cascades the mesh can show, each at the level its ring spacing allows.
 void oceanGeometry(vec2 p, float spacing, out float h, out vec2 d) {
     vec3 hd = vec3(0.0); vec2 g = vec2(0.0); float foam = 0.0, lost = 0.0;
-    if (oceanGeo > 0) oceanCascade(oceanA0, oceanB0, 0, p, oceanLod(0, spacing), false, hd, g, foam, lost);
-    if (oceanGeo > 1 && oceanCount > 1) oceanCascade(oceanA1, oceanB1, 1, p, oceanLod(1, spacing), false, hd, g, foam, lost);
-    if (oceanGeo > 2 && oceanCount > 2) oceanCascade(oceanA2, oceanB2, 2, p, oceanLod(2, spacing), false, hd, g, foam, lost);
-    if (oceanGeo > 3 && oceanCount > 3) oceanCascade(oceanA3, oceanB3, 3, p, oceanLod(3, spacing), false, hd, g, foam, lost);
+    if (oceanGeo > 0) oceanCascade(0, p, oceanLod(0, spacing), false, hd, g, foam, lost);
+    if (oceanGeo > 1 && oceanCount > 1) oceanCascade(1, p, oceanLod(1, spacing), false, hd, g, foam, lost);
+    if (oceanGeo > 2 && oceanCount > 2) oceanCascade(2, p, oceanLod(2, spacing), false, hd, g, foam, lost);
+    if (oceanGeo > 3 && oceanCount > 3) oceanCascade(3, p, oceanLod(3, spacing), false, hd, g, foam, lost);
     h = hd.y; d = hd.xz;
 }
 // The pixels: every cascade at the level of the pixel's footprint `foot` (metres of the lookup plane; 0 = no band limit).
 void oceanFragment(vec2 p, float foot, out float h, out vec2 g, out float foam, out float lost) {
     vec3 hd = vec3(0.0); g = vec2(0.0); foam = 0.0; lost = 0.0;
-    oceanCascade(oceanA0, oceanB0, 0, p, oceanLod(0, foot), true, hd, g, foam, lost);
-    if (oceanCount > 1) oceanCascade(oceanA1, oceanB1, 1, p, oceanLod(1, foot), true, hd, g, foam, lost);
-    if (oceanCount > 2) oceanCascade(oceanA2, oceanB2, 2, p, oceanLod(2, foot), true, hd, g, foam, lost);
-    if (oceanCount > 3) oceanCascade(oceanA3, oceanB3, 3, p, oceanLod(3, foot), true, hd, g, foam, lost);
+    oceanCascade(0, p, oceanLod(0, foot), true, hd, g, foam, lost);
+    if (oceanCount > 1) oceanCascade(1, p, oceanLod(1, foot), true, hd, g, foam, lost);
+    if (oceanCount > 2) oceanCascade(2, p, oceanLod(2, foot), true, hd, g, foam, lost);
+    if (oceanCount > 3) oceanCascade(3, p, oceanLod(3, foot), true, hd, g, foam, lost);
     h = hd.y;
 }
 )";
@@ -327,8 +329,8 @@ const float WATER_IOR = 1.333;
 // Water::reflections and Water::refraction. reflVP is the viewing camera's view-projection: it finds the pixel of
 // a world point. The reflection image was drawn with the scene mirrored about the water level, in the same
 // view, so a point's mirror image lands on the pixel that shows the point's reflection.
-uniform int reflMode; uniform sampler2D reflTex; uniform mat4 reflVP; uniform vec2 reflSize; uniform float reflDistort; uniform float reflDistortFull;   // reflDistortFull: Water::reflectionDistort before the sea's height scales it (wakes and ripples bend a calm mirror at once)
-uniform int refrMode; uniform sampler2D refrColor; uniform sampler2D refrDepth; uniform vec4 refrMap; uniform mat4 refrInvVP;
+uniform int reflMode; uniform mat4 reflVP; uniform vec2 reflSize; uniform float reflDistort; uniform float reflDistortFull;   // reflDistortFull: Water::reflectionDistort before the sea's height scales it (wakes and ripples bend a calm mirror at once)
+uniform int refrMode; uniform vec4 refrMap; uniform mat4 refrInvVP;
 uniform int reflClip;                      // 1 while the mirrored scene is drawn: what lies under the water is cut away
 
 vec2 camUV(vec3 p) {
@@ -1127,12 +1129,19 @@ out vec4 finalColor;
 //@CUTOUT_FS@
 // The planet's own surface (Material::earth, Scene::atmosphere): the lit shader takes the colour, the sea, the night
 // lights and the cloud shadow per pixel from the planet's maps, by the point's longitude and latitude.
-uniform int earthOn; uniform sampler2D earthMap; uniform sampler2D earthLights; uniform sampler2D cloudTex;
+uniform int earthOn;
+// The water's mirror and see-through pictures. An Earth surface is never water and takes no screen reflection,
+// so on an Earth draw these three units carry its maps instead (setMaterial), and the occlusion unit its colour
+// picture (setMaps): the lit shader stays within 16 texture units.
+uniform sampler2D reflTex; uniform sampler2D refrColor; uniform sampler2D refrDepth;
+#define earthMap reflTex
+#define earthLights refrColor
+#define cloudTex refrDepth
 uniform vec3 earthCentre; uniform vec3 axE; uniform vec3 axU; uniform vec3 axS; uniform vec3 earthSun;
 uniform int earthSunLight; uniform vec3 earthTau; uniform float earthRadius; uniform float earthShin; uniform float earthNight;
 uniform float earthPaperStep;          // Scene::cutPaper: metres between contour layers, 0 = off
 uniform float cloudK; uniform float cloudCover; uniform float cloudH; uniform float earthTexel; uniform float earthGlint; uniform float earthAmb; uniform int earthCompare;
-uniform sampler2D earthColour; uniform float earthColourOn;          // the global colour picture (tools/fetch_geo.py earth), when it is there
+uniform float earthColourOn;          // the global colour picture (tools/fetch_geo.py earth), when it is there
 //@EARTH_SHARED@
 
 // A tangent-space normal map without stored tangents: the frame is rebuilt from the screen
@@ -1541,7 +1550,7 @@ void earthSurface(inout vec4 base) {
     vec4 m = textureLod(earthMap, vec2(u, v), lod);
     if (earthColourOn > 0.5) {
         // The picture's colour on the land; it fades out below about 150 m a pixel, where the procedural detail and the data take over.
-        vec3 ne = textureLod(earthColour, vec2(u, v), max(lod - 1.0, 0.0)).rgb;
+        vec3 ne = textureLod(occlusionTex, vec2(u, v), max(lod - 1.0, 0.0)).rgb;
         float neWater = smoothstep(1.05, 1.3, ne.b / max(ne.r, 0.02));
         float w = smoothstep(8.0, 160.0, foot) * (1.0 - smoothstep(0.35, 0.7, m.a)) * (1.0 - neWater);
         vec3 natural = pow(clamp(ne, 0.0, 1.0), vec3(3.2)) * vec3(0.66, 0.70, 0.52);   // the picture's pastels as a land albedo: pale plains to olive, taiga and rain forest darker, desert to tan
@@ -1619,6 +1628,7 @@ void main() {
     vec3 v = normalize(viewPos - fragPos);
     vec3 ng = n;
     if (hasNormalMap >= 1 && shading == 0) n = mapNormal(n, fragPos, fragTexCoord);
+    if (ssrPass != 0 && earthOn == 1) discard;                  // an Earth draw's mirror units hold its maps
     if (ssrPass == 1 && !(wetOn == 1 && wetMat == 1)) discard;
     if (wetOn == 1 && wetMat == 1) {
         weatherSurface(ng, n, albedo, max(length(posDx.xz), length(posDy.xz)));
@@ -2363,12 +2373,13 @@ struct AirGpu {
 
 // The planet's air (Scene::atmosphere): the full-screen pass, the transmittance table, and the planet's maps, all
 // made lazily at the first frame that needs them. Units 24..27 hold them for the lit shader and the pass.
-constexpr int EARTH_MAP_SLOT = 24, EARTH_LIGHTS_SLOT = 25, CLOUD_COVER_SLOT = 26, TRANS_SLOT = 27, EARTH_COLOUR_SLOT = 28;
+constexpr int EARTH_MAP_SLOT = 24, EARTH_LIGHTS_SLOT = 25, CLOUD_COVER_SLOT = 26, TRANS_SLOT = 27;
 struct AtmoGpu {
     Shader pass{};
     unsigned trans = 0, earth = 0, lights = 0, cover = 0, colour = 0;
     bool colourTried = false;            // the global colour picture is looked for once (planet::earthdata)
     std::string transKey, lightsKey, coverKey;
+    unsigned colourBound = 0;            // the Earth's colour picture this frame (the albedo map when there is none)
     bool earthActive = false;            // this frame the lit shader draws Material::earth surfaces from the maps
     float lastBakeMs = 0;
 };
@@ -2398,7 +2409,7 @@ struct Gpu {
     std::map<const splat::Cloud*, SplatGpu> splats;
     std::unique_ptr<Object3D> waterObj;  // the sea's surface, drawn with the transparent objects
     std::unique_ptr<Object3D> oceanObj;  // and the spectrum sea's (Water::spectrum): more rings, out to the horizon
-    struct OceanGpu { unsigned tex[4][2] = {}; uint64_t id = 0; int cascades = 0; } ocean;   // the cascades' textures, and the frame they hold
+    struct OceanGpu { unsigned tex = 0; uint64_t id = 0; int cascades = 0; } ocean;   // the cascades' textures, and the frame they hold
     struct BodyMesh { std::unique_ptr<Object3D> obj; int used = 0; };
     std::map<uint64_t, BodyMesh> bodyMeshes;    // the meshes of Scene::waterBodies, by shape (waterBodyKey)
     SkyLocs S{};
@@ -2529,7 +2540,7 @@ void releaseGpu() {
     unloadDepthTarget(gpu.reflTarget);
     unloadDepthTarget(gpu.refrTarget);
     if (gpu.skyCube.vertexCount) UnloadMesh(gpu.skyCube);
-    for (auto& pair : gpu.ocean.tex) for (unsigned id : pair) if (id) rlUnloadTexture(id);
+    if (gpu.ocean.tex) rlUnloadTexture(gpu.ocean.tex);
     for (auto& [path, tex] : gpu.textures) UnloadTexture(tex);
     for (auto& [token, made] : gpu.generated) UnloadTexture(made.second);
     for (auto& [env, pre] : gpu.prefiltered) rlUnloadTexture(pre);
@@ -2561,6 +2572,34 @@ std::string withDefine(std::string src, const char* name) {
     return src;
 }
 
+// raylib answers a program that does not compile or link with its default shader, which IsShaderValid accepts.
+bool built(const Shader& s) { return IsShaderValid(s) && s.id != rlGetShaderIdDefault(); }
+
+// Texture units one shader stage may read on this GPU.
+int textureUnits() {
+    using GetIntegerv = void (*)(unsigned int, int*);
+    static const GetIntegerv get = (GetIntegerv)rlGetProcAddress("glGetIntegerv");
+    int n = 0;
+    if (get) get(0x8872 /* GL_MAX_TEXTURE_IMAGE_UNITS */, &n);
+    return n;
+}
+
+std::string rendererName() {
+    using GetString = const unsigned char* (*)(unsigned);
+    static const GetString get = (GetString)rlGetProcAddress("glGetString");
+    const unsigned char* s = get ? get(0x1F01 /* GL_RENDERER */) : nullptr;
+    return s ? (const char*)s : "";
+}
+
+// Mesa's nouveau driver on NVIDIA's NV50 family (GeForce 8 to 300; it names them NV50 to NVAF) links the lit
+// shader but faults while drawing it, and the GPU keeps faulting until the machine is restarted (seen on NVAC,
+// a GeForce 9400). Refused before anything is drawn.
+bool cannotDrawLit(const std::string& renderer) {
+    const size_t space = renderer.find_last_of(' ');
+    const std::string chip = space == std::string::npos ? renderer : renderer.substr(space + 1);
+    return chip.size() == 4 && chip.compare(0, 2, "NV") == 0 && std::strchr("589A", chip[2]) && std::isxdigit((unsigned char)chip[3]);
+}
+
 // Compiles the lit and g-buffer programs (with LOG_DEPTH when `logDepth`: Scene::logDepth) and finds every
 // location and sets every fixed uniform that belongs to them. Called by ensureGpu, and again by useLogDepth
 // when a scene wants the other kind of depth. The depth (shadow) program is the same either way: its
@@ -2573,7 +2612,9 @@ void buildLit(bool logDepth) {
     if (gpu.gbuf.id) UnloadShader(gpu.gbuf);
     gpu.lit = LoadShaderFromMemory(litVs.c_str(), litFs.c_str());
     gpu.gbuf = LoadShaderFromMemory(litVs.c_str(), gbufFs.c_str());
-    if (!IsShaderValid(gpu.lit) || !IsShaderValid(gpu.gbuf)) throw std::runtime_error("g3d: shader compilation failed");
+    if (!built(gpu.lit) || !built(gpu.gbuf))
+        throw std::runtime_error("g3d: the lighting shader did not build on this GPU (" + std::to_string(textureUnits()) +
+                                 " texture units per stage); see the shader log above");
     gpu.logDepth = logDepth;
     gpu.logC = GetShaderLocation(gpu.lit, "logC");
     gpu.logCG = GetShaderLocation(gpu.gbuf, "logC");
@@ -2611,6 +2652,10 @@ void buildLit(bool logDepth) {
         SetShaderValue(gpu.lit, gpu.W.refrColor, &colorUnit, SHADER_UNIFORM_INT);
         SetShaderValue(gpu.lit, gpu.W.refrDepth, &depthUnit, SHADER_UNIFORM_INT);
     }
+    {
+        const int oceanUnit = OCEAN_SLOT;
+        for (const Shader* s : { &gpu.lit, &gpu.gbuf }) SetShaderValue(*s, GetShaderLocation(*s, "oceanMaps"), &oceanUnit, SHADER_UNIFORM_INT);
+    }
     gpu.C = { loc("clipPlane"), loc("clipEdge") };
     auto gloc = [](const char* name) { return GetShaderLocation(gpu.gbuf, name); };
     gpu.G = { gloc("objectId"), gloc("lineStyle"), gloc("skinned"), gloc("boneMatrices") };
@@ -2645,6 +2690,9 @@ void buildLit(bool logDepth) {
 
 void ensureGpu() {
     if (gpu.ready) return;
+    if (cannotDrawLit(rendererName()))
+        throw std::runtime_error("g3d: 3D is not supported on this GPU (" + rendererName() +
+                                 " with the nouveau driver): drawing the lighting shader hangs it");
     const std::string head = std::string(SKIN_VS_HEAD) + FIELD_VS;
     const std::string depthFs = spliceShader(DEPTH_FS);
     gpu.depth = LoadShaderFromMemory((head + DEPTH_VS_BODY).c_str(), depthFs.c_str());
@@ -2658,8 +2706,8 @@ void ensureGpu() {
     gpu.particle = LoadShaderFromMemory(nullptr, PARTICLE_FS);
     gpu.sky = LoadShaderFromMemory(nullptr, SKY_FS);
     gpu.splat = LoadShaderFromMemory(SPLAT_VS, SPLAT_FS);
-    if (!IsShaderValid(gpu.depth) || !IsShaderValid(gpu.dof) || !IsShaderValid(gpu.resolve) || !IsShaderValid(gpu.glow) || !IsShaderValid(gpu.prefilter) || !IsShaderValid(gpu.ao) || !IsShaderValid(gpu.line) || !IsShaderValid(gpu.paper) || !IsShaderValid(gpu.particle) ||
-        !IsShaderValid(gpu.sky) || !IsShaderValid(gpu.splat))
+    if (!built(gpu.depth) || !built(gpu.dof) || !built(gpu.resolve) || !built(gpu.glow) || !built(gpu.prefilter) || !built(gpu.ao) || !built(gpu.line) || !built(gpu.paper) || !built(gpu.particle) ||
+        !built(gpu.sky) || !built(gpu.splat))
         throw std::runtime_error("g3d: shader compilation failed");
     gpu.cutoff[1] = GetShaderLocation(gpu.depth, "alphaCutoff");
     gpu.distFade[1] = GetShaderLocation(gpu.depth, "distFade");
@@ -2695,6 +2743,34 @@ void ensureGpu() {
     gpu.ready = true;
     onGraphicsShutdown(releaseGpu);
 }
+
+}  // namespace
+int litTextureUnits() {
+    ensureGpu();
+    using GetProgram = void (*)(unsigned, unsigned, int*);
+    using GetUniform = void (*)(unsigned, unsigned, int, int*, int*, unsigned*, char*);
+    static const GetProgram program = (GetProgram)rlGetProcAddress("glGetProgramiv");
+    static const GetUniform uniform = (GetUniform)rlGetProcAddress("glGetActiveUniform");
+    if (!program || !uniform) return -1;
+    int most = 0;
+    for (unsigned id : { gpu.lit.id, gpu.gbuf.id }) {
+        int count = 0, units = 0;
+        program(id, 0x8B86 /* GL_ACTIVE_UNIFORMS */, &count);
+        for (int i = 0; i < count; i++) {
+            char name[128] = {};
+            int length = 0, size = 0;
+            unsigned type = 0;
+            uniform(id, (unsigned)i, sizeof name, &length, &size, &type, name);
+            // sampler1D to sampler2DShadow, and the array samplers
+            const bool sampler = (type >= 0x8B5D && type <= 0x8B62) || (type >= 0x8DC0 && type <= 0x8DC4);
+            // vat and fieldMaps are read by the vertex stage alone, which has its own 16
+            if (sampler && std::strcmp(name, "vat") != 0 && std::strcmp(name, "fieldMaps") != 0) units += size;
+        }
+        most = std::max(most, units);
+    }
+    return most;
+}
+namespace {
 
 // The scene's depth: logarithmic (Scene::logDepth) or the ordinary perspective one. Switching recompiles
 // the lit and g-buffer programs (a few hundred ms), so a film that mixes the two pays it at each cut.
@@ -3496,6 +3572,12 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.earthOn, &earth, SHADER_UNIFORM_INT);
     const int tileMode = earth ? std::clamp(m.earthTile, 0, 3) : 0;
     SetShaderValue(sh, gpu.earthTile, &tileMode, SHADER_UNIFORM_INT);
+    // the three mirror units carry the Earth's maps on an Earth draw (see the lit shader)
+    const int reflUnit = earth ? EARTH_MAP_SLOT : REFL_SLOT, colorUnit = earth ? EARTH_LIGHTS_SLOT : REFR_COLOR_SLOT,
+              depthUnit = earth ? CLOUD_COVER_SLOT : REFR_DEPTH_SLOT;
+    SetShaderValue(sh, gpu.W.reflTex, &reflUnit, SHADER_UNIFORM_INT);
+    SetShaderValue(sh, gpu.W.refrColor, &colorUnit, SHADER_UNIFORM_INT);
+    SetShaderValue(sh, gpu.W.refrDepth, &depthUnit, SHADER_UNIFORM_INT);
     const float translucency = std::max(m.translucency, 0.f), normalScale = m.normalScale;
     const Vector3 tc = linear(m.translucencyColor);
     const int hasRough = m.roughnessMap.empty() ? 0 : 1, hasNormal = m.normalMap.empty() && !m.dynamicNormalMap ? 0 : m.normalAlphaShade ? 2 : 1;
@@ -3504,7 +3586,7 @@ void setMaterial(const g3d::Material& m) {
     SetShaderValue(sh, gpu.L.hasRoughnessMap, &hasRough, SHADER_UNIFORM_INT);
     SetShaderValue(sh, gpu.L.hasNormalMap, &hasNormal, SHADER_UNIFORM_INT);
     {
-        const int hasOcc = m.occlusionMap.empty() ? 0 : 1, hasEm = m.emissiveMap.empty() ? 0 : 1;
+        const int hasOcc = m.occlusionMap.empty() || earth ? 0 : 1, hasEm = m.emissiveMap.empty() ? 0 : 1;
         SetShaderValue(sh, gpu.hasOcclusionMap, &hasOcc, SHADER_UNIFORM_INT);
         SetShaderValue(sh, gpu.hasEmissiveMap, &hasEm, SHADER_UNIFORM_INT);
     }
@@ -3563,6 +3645,7 @@ void setMaps(Pass pass, const g3d::Material& m, ::Material& mat) {
     mat.maps[MATERIAL_MAP_METALNESS].texture = lit && !m.roughnessMap.empty() ? texture(m.roughnessMap) : whiteTexture();
     mat.maps[MATERIAL_MAP_NORMAL].texture = lit ? normalMapOf(m) : whiteTexture();
     mat.maps[MATERIAL_MAP_OCCLUSION].texture = lit && !m.occlusionMap.empty() ? texture(m.occlusionMap) : whiteTexture();
+    if (lit && m.earth && gpu.atmo.earthActive) mat.maps[MATERIAL_MAP_OCCLUSION].texture.id = gpu.atmo.colourBound;
     mat.maps[MATERIAL_MAP_EMISSION].texture = lit && !m.emissiveMap.empty() ? texture(m.emissiveMap) : whiteTexture();
 }
 
@@ -3679,9 +3762,10 @@ void drawField(const Item& it, Pass pass) {
         lit ? normalMapOf(o.material).id : rlGetTextureIdDefault() };
     for (int map : { MATERIAL_MAP_OCCLUSION, MATERIAL_MAP_EMISSION }) {     // units 4 and 5, as DrawMesh uses
         const std::string& file = map == MATERIAL_MAP_OCCLUSION ? o.material.occlusionMap : o.material.emissiveMap;
-        if (!lit || file.empty()) continue;
+        const bool earthColour = map == MATERIAL_MAP_OCCLUSION && o.material.earth && gpu.atmo.earthActive;
+        if (!lit || (file.empty() && !earthColour)) continue;
         rlActiveTextureSlot(map);
-        rlEnableTexture(texture(file).id);
+        rlEnableTexture(earthColour ? gpu.atmo.colourBound : texture(file).id);
         rlSetUniform(sh.locs[SHADER_LOC_MAP_DIFFUSE + map], &map, SHADER_UNIFORM_INT, 1);
     }
     const int samplerLocs[3] = { sh.locs[SHADER_LOC_MAP_DIFFUSE], sh.locs[SHADER_LOC_MAP_METALNESS], sh.locs[SHADER_LOC_MAP_NORMAL] };
@@ -4119,7 +4203,6 @@ void setWakeUniforms(const Scene& s, double seconds);
 
 // ---- the spectrum sea (Water::spectrum): the cascades as textures on units OCEAN_SLOT.., and the uniforms
 void bindUnit(int slot, unsigned int id);
-constexpr int OCEAN_SLOT = 16;                         // cascade c: A on 16 + 2c, B on 17 + 2c
 constexpr int OCEAN_RINGS = 160, OCEAN_SEGMENTS = 256;  // the mesh
 constexpr float OCEAN_R0 = 0.2f;                        // its inner ring (m)
 
@@ -4128,24 +4211,52 @@ constexpr float OCEAN_R0 = 0.2f;                        // its inner ring (m)
 float seaHorizon(float above) { const double R = Water::kPlanetRadius, h = std::max(above, 0.5f); return (float)std::sqrt(2 * R * h + h * h); }
 float seaReach(const Water& w, float above) { return w.spectrum.curvature ? 1.4f * seaHorizon(above) + 2000.f : 12000.f; }
 
+// The few GL calls raylib has none of: it cannot make array textures.
+struct ArrayGl {
+    void (*gen)(int, unsigned*);
+    void (*bind)(unsigned, unsigned);
+    void (*image)(unsigned, int, int, int, int, int, int, unsigned, unsigned, const void*);
+    void (*subImage)(unsigned, int, int, int, int, int, int, int, unsigned, unsigned, const void*);
+    void (*parameter)(unsigned, unsigned, int);
+    void (*mipmaps)(unsigned);
+};
+const ArrayGl& arrayGl() {
+    static const ArrayGl gl = [] {
+        ArrayGl g{};
+        g.gen = (decltype(g.gen))rlGetProcAddress("glGenTextures");
+        g.bind = (decltype(g.bind))rlGetProcAddress("glBindTexture");
+        g.image = (decltype(g.image))rlGetProcAddress("glTexImage3D");
+        g.subImage = (decltype(g.subImage))rlGetProcAddress("glTexSubImage3D");
+        g.parameter = (decltype(g.parameter))rlGetProcAddress("glTexParameteri");
+        g.mipmaps = (decltype(g.mipmaps))rlGetProcAddress("glGenerateMipmap");
+        if (!g.gen || !g.bind || !g.image || !g.subImage || !g.parameter || !g.mipmaps)
+            throw std::runtime_error("g3d: this GPU driver has no array textures");
+        return g;
+    }();
+    return gl;
+}
+constexpr unsigned TEXTURE_2D_ARRAY = 0x8C1A;
+
 void uploadOcean(const ocean::Frame& f) {
     Gpu::OceanGpu& o = gpu.ocean;
     if (o.id == f.id) return;
+    const ArrayGl& gl = arrayGl();
+    const unsigned rgba = 0x1908, floats = 0x1406;
+    if (!o.tex) {
+        gl.gen(1, &o.tex);
+        gl.bind(TEXTURE_2D_ARRAY, o.tex);
+        gl.image(TEXTURE_2D_ARRAY, 0, 0x8814 /* RGBA32F */, ocean::kN, ocean::kN, 2 * ocean::kMaxCascades, 0, rgba, floats, nullptr);
+        gl.parameter(TEXTURE_2D_ARRAY, 0x2802 /* wrap S */, 0x2901 /* repeat */);
+        gl.parameter(TEXTURE_2D_ARRAY, 0x2803 /* wrap T */, 0x2901);
+        gl.parameter(TEXTURE_2D_ARRAY, 0x2800 /* mag */, 0x2601 /* linear */);
+        gl.parameter(TEXTURE_2D_ARRAY, 0x2801 /* min */, 0x2703 /* linear, linear mips */);
+    } else
+        gl.bind(TEXTURE_2D_ARRAY, o.tex);
     for (int c = 0; c < f.cascades; c++)
-        for (int k = 0; k < 2; k++) {
-            unsigned& id = o.tex[c][k];
-            const std::vector<float>& data = k == 0 ? f.a[c] : f.b[c];
-            if (!id) {
-                id = rlLoadTexture(nullptr, ocean::kN, ocean::kN, RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32A32, 1);
-                rlTextureParameters(id, RL_TEXTURE_WRAP_S, RL_TEXTURE_WRAP_REPEAT);
-                rlTextureParameters(id, RL_TEXTURE_WRAP_T, RL_TEXTURE_WRAP_REPEAT);
-                rlTextureParameters(id, RL_TEXTURE_MAG_FILTER, RL_TEXTURE_FILTER_LINEAR);
-                rlTextureParameters(id, RL_TEXTURE_MIN_FILTER, RL_TEXTURE_FILTER_MIP_LINEAR);
-            }
-            rlUpdateTexture(id, 0, 0, ocean::kN, ocean::kN, RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32A32, data.data());
-            int mips = 0;
-            rlGenTextureMipmaps(id, ocean::kN, ocean::kN, RL_PIXELFORMAT_UNCOMPRESSED_R32G32B32A32, &mips);
-        }
+        for (int k = 0; k < 2; k++)
+            gl.subImage(TEXTURE_2D_ARRAY, 0, 0, 0, 2 * c + k, ocean::kN, ocean::kN, 1, rgba, floats, (k == 0 ? f.a[c] : f.b[c]).data());
+    gl.mipmaps(TEXTURE_2D_ARRAY);
+    gl.bind(TEXTURE_2D_ARRAY, 0);
     o.id = f.id;
     o.cascades = f.cascades;
 }
@@ -4166,11 +4277,6 @@ void setOceanUniforms(const Water& w, const Camera& cam, double seconds) {
     const std::shared_ptr<const ocean::Frame> fr = ocean::frameAt(w, seconds);
     const ocean::Frame& f = *fr;
     uploadOcean(f);
-    for (int c = 0; c < ocean::kMaxCascades; c++)
-        for (int k = 0; k < 2; k++) {
-            const int unit = OCEAN_SLOT + 2 * c + k;
-            SetShaderValue(lit, at(TextFormat("ocean%c%d", k == 0 ? 'A' : 'B', c)), &unit, SHADER_UNIFORM_INT);
-        }
     Vector4 patch{ 1, 1, 1, 1 }, warp[4] = {};
     float lost[32] = {};
     for (int c = 0; c < f.cascades; c++) {
@@ -4207,8 +4313,10 @@ void setOceanUniforms(const Water& w, const Camera& cam, double seconds) {
 
 // Binds (or clears) the cascades' textures for the sea's draw.
 void bindOceanTextures(bool on) {
-    for (int c = 0; c < ocean::kMaxCascades; c++)
-        for (int k = 0; k < 2; k++) bindUnit(OCEAN_SLOT + 2 * c + k, on && c < gpu.ocean.cascades ? gpu.ocean.tex[c][k] : 0);
+    if (!gpu.ocean.tex) return;
+    rlActiveTextureSlot(OCEAN_SLOT);
+    arrayGl().bind(TEXTURE_2D_ARRAY, on ? gpu.ocean.tex : 0);
+    rlActiveTextureSlot(0);
 }
 
 // Everything the lit shader needs of the sea: the waves, the water's fog and the light
@@ -5544,7 +5652,7 @@ void ensureCloudGpu(unsigned callerFbo, int fbW, int fbH) {
     c.march = build(CLOUD_MARCH_FS);
     c.shadow = build(CLOUD_SHADOW_FS);
     c.up = LoadShaderFromMemory(nullptr, CLOUD_UP_FS);
-    if (!IsShaderValid(c.bake) || !IsShaderValid(c.march) || !IsShaderValid(c.shadow) || !IsShaderValid(c.up))
+    if (!built(c.bake) || !built(c.march) || !built(c.shadow) || !built(c.up))
         throw std::runtime_error("g3d: cloud shader compilation failed");
     auto bake = [&](RenderTexture& rt, int w, int h, int mode) {
         rt = LoadRenderTexture(w, h);
@@ -5811,7 +5919,7 @@ void drawBolts(const Scene& s, const Camera& cam, const std::vector<LightningAct
     const Lightning& l = s.lightning;
     if (!gpu.bolt.id) {
         gpu.bolt = LoadShaderFromMemory(BOLT_VS, BOLT_FS);
-        if (!IsShaderValid(gpu.bolt)) throw std::runtime_error("g3d: lightning shader compilation failed");
+        if (!built(gpu.bolt)) throw std::runtime_error("g3d: lightning shader compilation failed");
     }
     rlDrawRenderBatchActive();
     rlEnableFramebuffer(scene.fbo);
@@ -5894,7 +6002,7 @@ void drawRainbow(const Scene& s, const RainbowFrame& rf, const Camera& cam, cons
     if (rf.strength <= 0.002f || cam.orthographic) return;
     if (!gpu.rainbow.id) {
         gpu.rainbow = LoadShaderFromMemory(nullptr, RAINBOW_FS);
-        if (!IsShaderValid(gpu.rainbow)) throw std::runtime_error("g3d: rainbow shader compilation failed");
+        if (!built(gpu.rainbow)) throw std::runtime_error("g3d: rainbow shader compilation failed");
     }
     const Shader& sh = gpu.rainbow;
     const Vector3 look = Vector3Subtract(cam.target, cam.position);
@@ -6117,7 +6225,7 @@ void drawAir(const Scene& s, const Camera& cam, const Shadows& sh, Texture2D env
         const std::string common = std::string(AIR_HEADER_GLSL) + AIR_COMMON_GLSL;
         g.march = LoadShaderFromMemory(nullptr, (common + AIR_MARCH_BODY).c_str());
         g.comp = LoadShaderFromMemory(nullptr, (common + AIR_COMPOSITE_BODY).c_str());
-        if (!IsShaderValid(g.march) || !IsShaderValid(g.comp)) throw std::runtime_error("g3d: volumetric light shader compilation failed");
+        if (!built(g.march) || !built(g.comp)) throw std::runtime_error("g3d: volumetric light shader compilation failed");
     }
     const Volumetric& v = s.volumetric;
     const Vector3 look = Vector3Subtract(cam.target, cam.position);
@@ -6287,7 +6395,7 @@ void ensureAtmosphere(const Scene& s) {
     const Atmosphere& a = s.atmosphere;
     if (!g.pass.id) {
         g.pass = LoadShaderFromMemory(nullptr, (std::string(ATMOSPHERE_FS_A) + EARTH_SHARED_GLSL + ATMOSPHERE_FS_B).c_str());
-        if (!IsShaderValid(g.pass)) throw std::runtime_error("g3d: atmosphere shader compilation failed");
+        if (!built(g.pass)) throw std::runtime_error("g3d: atmosphere shader compilation failed");
     }
     char key[96];
     std::snprintf(key, sizeof key, "%.4f/%.4f/%.4f/%.0f", a.rayleigh, a.mie, a.ozone, a.height);
@@ -6331,7 +6439,6 @@ void setEarthUniforms(const Scene& s) {
     { const float step = s.cutPaper.enabled ? std::max(s.cutPaper.layerStep, 0.f) : 0.f; SetShaderValue(sh, GetShaderLocation(sh, "earthPaperStep"), &step, SHADER_UNIFORM_FLOAT); }
     const float wind = a.seaWind >= 0 ? a.seaWind : (s.weather.enabled ? s.weather.wind.speed : 6.f);
     const float m2 = 0.003f + 0.00512f * wind;                       // Cox and Munk's mean square slope
-    shI(sh, "earthMap", EARTH_MAP_SLOT); shI(sh, "earthLights", EARTH_LIGHTS_SLOT); shI(sh, "cloudTex", CLOUD_COVER_SLOT);
     shV3(sh, "earthCentre", a.frame.centre);
     shV3(sh, "axE", a.frame.east); shV3(sh, "axU", a.frame.up); shV3(sh, "axS", a.frame.south);
     shV3(sh, "earthSun", sun.dir);
@@ -6349,12 +6456,12 @@ void setEarthUniforms(const Scene& s) {
     shF(sh, "earthTexel", (float)(2 * planet::kPi * planet::radius / 4096));
     bindUnit(EARTH_MAP_SLOT, g.earth); bindUnit(EARTH_LIGHTS_SLOT, g.lights); bindUnit(CLOUD_COVER_SLOT, g.cover);
     const bool colourOn = g.colour != 0 && planet::earthdata::enabled();
-    shI(sh, "earthColour", EARTH_COLOUR_SLOT); shF(sh, "earthColourOn", colourOn ? 1.f : 0.f);
-    bindUnit(EARTH_COLOUR_SLOT, colourOn ? g.colour : g.earth);
+    shF(sh, "earthColourOn", colourOn ? 1.f : 0.f);
+    g.colourBound = colourOn ? g.colour : g.earth;             // read through the occlusion unit (setMaps)
     g.earthActive = true;
 }
 void releaseEarthUnits() {
-    for (int slot : { EARTH_MAP_SLOT, EARTH_LIGHTS_SLOT, CLOUD_COVER_SLOT, TRANS_SLOT, EARTH_COLOUR_SLOT }) bindUnit(slot, 0);
+    for (int slot : { EARTH_MAP_SLOT, EARTH_LIGHTS_SLOT, CLOUD_COVER_SLOT, TRANS_SLOT }) bindUnit(slot, 0);
     gpu.atmo.earthActive = false;
 }
 

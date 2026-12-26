@@ -5134,6 +5134,11 @@ int main() try {
     canopyTests();
     devices();
     shutdownGraphics();
+    {   // the lit shader fits the fewest texture units GL allows a GPU to have
+        const int units = g3d::litTextureUnits();
+        std::printf("[scene3d] lit shader: %d texture units\n", units);
+        CHECK(units > 0 && units <= 16);
+    }
     CloseWindow();
     std::error_code ec;
     fs::remove_all(dir, ec);
