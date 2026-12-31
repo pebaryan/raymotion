@@ -79,8 +79,8 @@ there. macOS has not been tried.
 - **Depth of field** works from the picture alone: where a sharp object stands in front of a blurred edge, such as a
   horizon, the edge dips beside it.
 - **Not checked:** shimmer or flicker under a moving camera, and comparison with a reference renderer.
-- **macOS:** the lit shader declares more textures (23) than macOS allows in one shader (16). It was already over
-  the limit before 0.18 (20), and no 3D scene has been rendered on a Mac to see what happens.
+- **macOS:** no 3D scene has been rendered on a Mac. The lit shader now fits the 16 textures macOS allows in one
+  shader (it was over before this), but that has not been tried there.
 
 ## Examples
 
