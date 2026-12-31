@@ -116,6 +116,7 @@ void first(int t) { }
         self.assertIn("unknown media::mix option", check(mix='"{\\"duck\\":-9}"'))
         self.assertIn("duckDb must be a number", check(mix='"{\\"duckDb\\":3}"'))
 
+    @unittest.skipUnless(GL, "needs OpenGL")
     def test_scene_quality_settings(self):
         script = '''void configure(Composition &inout c) { c.name = "q"; c.w = 64; c.h = 32; c.duration = 1; scene(0, 1, "first"); }
 void first(int t) { g3d::Scene3D@ s = g3d::scene(); s.quality("NAME"); s.exposure(STOPS); }
