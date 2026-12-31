@@ -314,7 +314,9 @@ zero-based declaration order among `media::audio` and video cue calls.
 `configure()`, matching the native mutable `AudioClip` fields: `file`, `startFrom`, `endAt`,
 `playbackRate`, `loop`, `volume`, and `volumeFunction`. Use `volumeKeys` for an envelope instead
 of `volumeFunction`; those two dynamic gain forms are mutually exclusive. The index uses the same
-zero-based declaration order as `nestCue`, and must refer to an audio cue.
+zero-based declaration order as `nestCue`, and must refer to an audio cue. It also takes `bus`
+(`voice`, `music` or `effects`), `fadeIn` and `fadeOut`; `media::mix` and `media::captions` set
+ducking, loudness and word-timed captions (see [audio.md](audio.md)).
 `media::videoStyled` and
 `media::videoEnvelopeStyled` also accept the image fit
 mode, alignment, and tint; `media::probe` returns width, height, fps, duration, and audio

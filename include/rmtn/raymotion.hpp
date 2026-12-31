@@ -46,6 +46,8 @@
 #include "code.hpp"
 #include "textfx.hpp"
 #include "subtitles.hpp"
+#include "loudness.hpp"
+#include "audiocheck.hpp"
 #include "audioviz.hpp"
 #include "icons.hpp"
 #include "flags.hpp"

@@ -28,6 +28,7 @@
 #include <vector>
 #include "paths.hpp"
 #include "scene3d.hpp"
+#include "subtitles.hpp"
 #include "timeline.hpp"
 
 namespace rmtn {
@@ -279,7 +280,7 @@ FacePtr svgFace(const std::string& file);
 FacePtr svgFaceFromText(const std::string& svgText);
 
 // A spoken word and when it is said (seconds, from a forced alignment of the voice-over).
-struct TimedWord { std::string text; double start = 0, end = 0; };
+using TimedWord = sub::Word;
 
 // What the face does over time. Blinks come by themselves (seeded, every 2-5 s).
 class FaceTrack {

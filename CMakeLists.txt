@@ -97,6 +97,8 @@ add_library(rmtn_engine STATIC
   src/engine/lightning.cpp
   src/engine/devices.cpp
   src/engine/media.cpp
+  src/engine/loudness.cpp
+  src/engine/audiocheck.cpp
   src/engine/prefab.cpp
   src/engine/diagram_layout.cpp
   src/engine/diagram_parse.cpp
@@ -192,6 +194,38 @@ include(cmake/NativeCpp.cmake)
 # Small runtime host: no showcase compositions need to be compiled to run scripts.
 add_executable(raymotion_script src/script_main.cpp)
 target_link_libraries(raymotion_script PRIVATE rmtn_engine)
+
+# ---------------------------------------------------------------- render server
+# One executable: an HTTP API and a minimal web UI that render uploaded runtime scripts in
+# the background. It is its own renderer (`raymotion_server render ...` runs the CLI), so a
+# script that crashes or hangs takes down its render, not the server.
+option(RAYMOTION_SERVER "Build raymotion_server, the HTTP render server for runtime scripts" ON)
+if(RAYMOTION_SCRIPTING AND RAYMOTION_SERVER)
+  # The web UI is compiled in, so the server is a single file.
+  set(_server_ui_cpp "${CMAKE_CURRENT_BINARY_DIR}/server_ui.cpp")
+  add_custom_command(
+    OUTPUT "${_server_ui_cpp}"
+    COMMAND "${CMAKE_COMMAND}"
+            "-DINPUT=${CMAKE_CURRENT_SOURCE_DIR}/server/web/index.html"
+            "-DOUTPUT=${_server_ui_cpp}" -DSYMBOL=kServerIndexHtml
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/server/web/index.html"
+            "${CMAKE_CURRENT_SOURCE_DIR}/cmake/EmbedFile.cmake"
+    COMMENT "Embedding server/web/index.html"
+    VERBATIM)
+  add_executable(raymotion_server
+    server/main.cpp
+    server/http.cpp
+    server/jobs.cpp
+    server/platform.cpp
+    server/proc.cpp
+    "${_server_ui_cpp}")
+  target_include_directories(raymotion_server PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/server")
+  target_link_libraries(raymotion_server PRIVATE rmtn_engine)
+  if(WIN32)
+    target_link_libraries(raymotion_server PRIVATE ws2_32)
+  endif()
+endif()
 
 if(RAYMOTION_STUDIO)
   include(cmake/Studio.cmake)
@@ -301,6 +335,7 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
   add_test(NAME script_backend_contract COMMAND raymotion_script_tests)
   find_package(Python3 COMPONENTS Interpreter)
   if(Python3_Interpreter_FOUND)
+    add_test(NAME align_words COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_align_words.py")
     if(RAYMOTION_SCRIPTING)
       add_test(NAME script_runtime COMMAND "${Python3_EXECUTABLE}"
         "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_script.py" "$<TARGET_FILE:raymotion_script>")
@@ -309,6 +344,14 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING)
       set_tests_properties(script_runtime PROPERTIES TIMEOUT 120)
       # 900 s, as the weather test: the 3D stills take minutes each under CI's software GL (Mesa llvmpipe).
       set_tests_properties(script_rendering PROPERTIES TIMEOUT 900 LABELS gl)
+    endif()
+    if(RAYMOTION_SCRIPTING AND RAYMOTION_SERVER)
+      add_test(NAME render_server COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_render_server.py" "$<TARGET_FILE:raymotion_server>")
+      set_tests_properties(render_server PROPERTIES TIMEOUT 120)
+      add_test(NAME render_server_rendering COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_render_server.py" "$<TARGET_FILE:raymotion_server>" --gl)
+      set_tests_properties(render_server_rendering PROPERTIES TIMEOUT 300 LABELS gl)
     endif()
   endif()
   if(RAYMOTION_SCRIPTING AND NOT Python3_Interpreter_FOUND)
@@ -347,6 +390,9 @@ if(PROJECT_IS_TOP_LEVEL AND BUILD_TESTING AND RAYMOTION_BUILD_EXAMPLES)
   add_executable(raymotion_subtitle_tests tests/subtitle_tests.cpp)
   target_link_libraries(raymotion_subtitle_tests PRIVATE rmtn_engine)
   add_test(NAME subtitles COMMAND raymotion_subtitle_tests)
+  add_executable(raymotion_audio_tests tests/audio_tests.cpp)
+  target_link_libraries(raymotion_audio_tests PRIVATE rmtn_engine)
+  add_test(NAME audio COMMAND raymotion_audio_tests)
   add_executable(raymotion_icon_tests tests/icon_tests.cpp)
   target_link_libraries(raymotion_icon_tests PRIVATE rmtn_engine)
   add_test(NAME icons COMMAND raymotion_icon_tests)

@@ -1,0 +1,492 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>raymotion render server</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --paper: #101820; --panel: #16212b; --line: #26343f; --ink: #f2f4ff; --dim: #9fb0bd;
+    --teal: #47dad8; --coral: #ff6b5a; --amber: #e4b06c; --green: #7fd68a;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--paper); color: var(--ink); font: 15px/1.5 system-ui, "Segoe UI", Roboto, sans-serif; }
+  header, main { max-width: 1080px; margin: 0 auto; padding-left: 24px; padding-right: 24px; }
+  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 6px 24px; padding-top: 22px; padding-bottom: 6px; }
+  h1 { margin: 0; font-size: 20px; letter-spacing: 0.02em; }
+  h1 span { color: var(--teal); }
+  h2 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: 0.1em; color: var(--dim); }
+  main { display: grid; gap: 28px; padding-top: 14px; padding-bottom: 56px; }
+  #health, .dim { color: var(--dim); }
+  #health { font-size: 13px; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 18px; }
+  code, pre { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; }
+  .drop { display: grid; place-items: center; gap: 4px; padding: 26px 16px; border: 1.5px dashed var(--line); border-radius: 10px; cursor: pointer; text-align: center; }
+  .drop:hover, .drop.over { border-color: var(--teal); background: rgba(71, 218, 216, 0.06); }
+  .drop:focus-within { outline: 2px solid var(--teal); outline-offset: 2px; }
+  .drop input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+  .drop strong { font-size: 16px; }
+  .drop small { color: var(--dim); max-width: 46ch; }
+  .chosen { list-style: none; margin: 10px 0 0; padding: 0; display: grid; gap: 4px; }
+  .chosen li { display: grid; grid-template-columns: 1fr auto auto; gap: 12px; align-items: center; padding: 6px 10px; background: rgba(255, 255, 255, 0.03); border-radius: 8px; font-size: 14px; }
+  .chosen li span:first-child { overflow-wrap: anywhere; }
+  .row { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 14px; }
+  label { display: grid; gap: 4px; font-size: 13px; color: var(--dim); }
+  label.check { display: flex; align-items: center; gap: 8px; align-self: end; padding-bottom: 8px; }
+  input, select, textarea, button { font: inherit; color: var(--ink); }
+  input:not([type=checkbox]), select, textarea { width: 100%; padding: 7px 10px; background: #0d151c; border: 1px solid var(--line); border-radius: 8px; }
+  input:focus, select:focus, textarea:focus, button:focus-visible, a.button:focus-visible, summary:focus-visible { outline: 2px solid var(--teal); outline-offset: 1px; }
+  input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--teal); }
+  textarea { resize: vertical; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 13px; }
+  details { margin-top: 12px; }
+  summary { cursor: pointer; color: var(--dim); font-size: 13px; }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 14px; }
+  button, a.button { padding: 8px 16px; border-radius: 8px; border: 1px solid transparent; cursor: pointer; text-decoration: none; font-size: 14px; }
+  button[type=submit] { background: var(--teal); color: #06222a; font-weight: 600; }
+  button[type=submit]:disabled { opacity: 0.5; cursor: progress; }
+  button.ghost, a.button { background: transparent; border-color: var(--line); color: var(--ink); }
+  button.ghost:hover, a.button:hover { border-color: var(--teal); }
+  .chosen button.ghost { padding: 0 8px; border-color: transparent; color: var(--dim); font-size: 16px; line-height: 1.2; }
+  .error { color: var(--coral); margin: 0; overflow-wrap: anywhere; }
+  .note { margin: 12px 0 0; font-size: 13px; color: var(--dim); }
+  .log { margin: 8px 0 0; padding: 10px 12px; max-height: 260px; overflow: auto; background: #0b1218; border-radius: 8px; font-size: 12px; line-height: 1.45; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .job { display: grid; gap: 10px; margin-bottom: 14px; }
+  .job-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 6px 12px; }
+  .job-head .title { font-size: 15px; overflow-wrap: anywhere; }
+  .job-head .time { margin-left: auto; font-variant-numeric: tabular-nums; font-size: 13px; }
+  .badge { padding: 1px 9px; border-radius: 999px; border: 1px solid var(--line); font-size: 12px; text-transform: uppercase; letter-spacing: 0.06em; color: var(--dim); }
+  .job[data-state=running] .badge { color: var(--teal); border-color: var(--teal); }
+  .job[data-state=queued] .badge { color: var(--amber); border-color: var(--amber); }
+  .job[data-state=done] .badge { color: var(--green); border-color: var(--green); }
+  .job[data-state=failed] .badge { color: var(--coral); border-color: var(--coral); }
+  .bar { height: 6px; border-radius: 3px; background: #0d151c; overflow: hidden; }
+  .fill { height: 100%; width: 0; background: var(--teal); transition: width 0.25s linear; }
+  .job[data-state=done] .fill { background: var(--green); }
+  .job[data-state=failed] .fill, .job[data-state=canceled] .fill { background: var(--dim); }
+  .job-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+  video { display: block; max-width: 100%; max-height: 70vh; margin: 4px auto 0; border-radius: 8px; background: #000; }
+  .auth { display: flex; flex-wrap: wrap; align-items: end; gap: 10px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--line); }
+  .auth label { flex: 1 1 220px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <h1>raymotion <span>render server</span></h1>
+  <div id="health" role="status">connecting</div>
+</header>
+<main>
+  <section class="card" aria-labelledby="new-title">
+    <h2 id="new-title">New render</h2>
+    <form id="form" novalidate>
+      <label class="drop" id="drop">
+        <input type="file" id="files" multiple>
+        <strong>Drop a <code>.as</code> script here</strong>
+        <small>or click to choose files. Add the images, fonts or audio it uses to the same upload; a dropped folder keeps its paths.</small>
+      </label>
+      <ul id="chosen" class="chosen" aria-live="polite"></ul>
+      <div class="row">
+        <label>Composition
+          <input id="composition" list="compositions" placeholder="the only one" autocomplete="off">
+          <datalist id="compositions"></datalist>
+        </label>
+        <label>Format
+          <select id="format">
+            <option value="mp4">MP4 (H.264)</option>
+            <option value="webm">WebM (VP9)</option>
+            <option value="prores">ProRes 4444</option>
+          </select>
+        </label>
+        <label>CRF <input id="crf" type="number" min="1" max="63" placeholder="19"></label>
+        <label>Parallel jobs <input id="jobs" type="number" min="1" max="32" value="1"></label>
+        <label class="check"><input id="draft" type="checkbox"> Draft (half size)</label>
+      </div>
+      <details>
+        <summary>Props (JSON)</summary>
+        <textarea id="props" rows="3" spellcheck="false" placeholder='{"title": "Hello"}'></textarea>
+      </details>
+      <div class="actions">
+        <button type="submit" id="go">Render</button>
+        <button type="button" id="clear" class="ghost" hidden>Clear files</button>
+        <p id="formError" class="error" role="alert"></p>
+      </div>
+      <pre id="formLog" class="log" hidden></pre>
+    </form>
+    <div id="auth" class="auth" hidden>
+      <label>API key <input id="apiKey" type="password" autocomplete="off"></label>
+      <button type="button" id="saveKey">Save</button>
+    </div>
+    <p class="note">A script runs as code on the machine that serves this page. Upload only scripts you trust.</p>
+  </section>
+
+  <section aria-labelledby="jobs-title">
+    <h2 id="jobs-title">Jobs</h2>
+    <p id="empty" class="dim">No renders yet. Upload a script to start one.</p>
+    <div id="list"></div>
+  </section>
+</main>
+
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var state = {
+    files: [],                                   // { file, path }
+    jobs: new Map(),
+    key: localStorage.getItem('raymotion-api-key') || '',
+    timer: 0
+  };
+
+  function authHeaders() { return state.key ? { Authorization: 'Bearer ' + state.key } : {}; }
+  function withKey(url) {
+    if (!state.key) return url;
+    return url + (url.indexOf('?') >= 0 ? '&' : '?') + 'key=' + encodeURIComponent(state.key);
+  }
+
+  async function api(path, options) {
+    var init = Object.assign({}, options, { headers: Object.assign(authHeaders(), options && options.headers) });
+    var res = await fetch(path, init);
+    if (res.status === 401) {
+      $('auth').hidden = false;
+      $('apiKey').focus();
+      throw new Error('This server needs an API key. Enter it below.');
+    }
+    var type = res.headers.get('content-type') || '';
+    var data = type.indexOf('application/json') >= 0 ? await res.json() : await res.text();
+    if (!res.ok) {
+      var error = new Error(data && data.error ? data.error : 'The request failed (' + res.status + ')');
+      error.data = data;
+      throw error;
+    }
+    return data;
+  }
+
+  function formatBytes(n) {
+    if (n < 1024) return n + ' B';
+    if (n < 1048576) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + ' MB';
+    return (n / 1073741824).toFixed(2) + ' GB';
+  }
+
+  function formatDuration(seconds) {
+    if (seconds < 60) return seconds.toFixed(1) + ' s';
+    var minutes = Math.floor(seconds / 60);
+    return minutes + ' min ' + Math.round(seconds - minutes * 60) + ' s';
+  }
+
+  function element(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  // ---------------------------------------------------------------- the upload
+  function addFile(file, path) {
+    path = path || file.name;
+    if (state.files.some(function (f) { return f.path === path; })) return;
+    state.files.push({ file: file, path: path });
+  }
+
+  function renderChosen() {
+    var list = $('chosen');
+    list.textContent = '';
+    state.files.forEach(function (entry) {
+      var row = element('li');
+      row.append(element('span', '', entry.path), element('span', 'dim', formatBytes(entry.file.size)));
+      var remove = element('button', 'ghost', '×');
+      remove.type = 'button';
+      remove.setAttribute('aria-label', 'Remove ' + entry.path);
+      remove.addEventListener('click', function () {
+        state.files = state.files.filter(function (f) { return f !== entry; });
+        renderChosen();
+      });
+      row.append(remove);
+      list.append(row);
+    });
+    $('clear').hidden = state.files.length === 0;
+  }
+
+  // Dropped folders keep their structure, so a script finds "assets/logo.svg" where it expects it.
+  async function entriesFromDrop(dataTransfer) {
+    var out = [];
+    var entries = [];
+    if (dataTransfer.items) {
+      for (var i = 0; i < dataTransfer.items.length; i++) {
+        var entry = dataTransfer.items[i].webkitGetAsEntry && dataTransfer.items[i].webkitGetAsEntry();
+        if (entry) entries.push(entry);
+      }
+    }
+    if (!entries.length) {
+      for (var j = 0; j < dataTransfer.files.length; j++) out.push({ file: dataTransfer.files[j], path: dataTransfer.files[j].name });
+      return out;
+    }
+    async function walk(entry, prefix) {
+      if (entry.isFile) {
+        var file = await new Promise(function (resolve, reject) { entry.file(resolve, reject); });
+        out.push({ file: file, path: prefix + file.name });
+      } else if (entry.isDirectory) {
+        var reader = entry.createReader();
+        for (;;) {
+          var batch = await new Promise(function (resolve, reject) { reader.readEntries(resolve, reject); });
+          if (!batch.length) break;
+          for (var k = 0; k < batch.length; k++) await walk(batch[k], prefix + entry.name + '/');
+        }
+      }
+    }
+    for (var e = 0; e < entries.length; e++) await walk(entries[e], '');
+    return out;
+  }
+
+  var drop = $('drop');
+  drop.addEventListener('dragover', function (event) { event.preventDefault(); drop.classList.add('over'); });
+  drop.addEventListener('dragleave', function () { drop.classList.remove('over'); });
+  drop.addEventListener('drop', async function (event) {
+    event.preventDefault();
+    drop.classList.remove('over');
+    var entries = await entriesFromDrop(event.dataTransfer);
+    entries.forEach(function (entry) { addFile(entry.file, entry.path); });
+    renderChosen();
+  });
+  $('files').addEventListener('change', function (event) {
+    for (var i = 0; i < event.target.files.length; i++) addFile(event.target.files[i], event.target.files[i].name);
+    event.target.value = '';
+    renderChosen();
+  });
+  $('clear').addEventListener('click', function () { state.files = []; renderChosen(); });
+
+  function showFormProblem(message, data) {
+    $('formError').textContent = message;
+    var log = $('formLog');
+    log.hidden = !(data && data.log);
+    log.textContent = data && data.log ? data.log : '';
+    var choices = data && data.compositions;
+    var list = $('compositions');
+    list.textContent = '';
+    if (choices && choices.length) {
+      choices.forEach(function (c) {
+        var option = document.createElement('option');
+        option.value = c.name;
+        option.label = c.name + ' - ' + c.width + '×' + c.height + ', ' + c.seconds + ' s';
+        list.append(option);
+      });
+      if (choices.length > 1) {
+        $('composition').placeholder = 'choose one';
+        $('composition').focus();
+      }
+    }
+  }
+
+  $('form').addEventListener('submit', async function (event) {
+    event.preventDefault();
+    $('formError').textContent = '';
+    $('formLog').hidden = true;
+    if (!state.files.some(function (f) { return f.path.toLowerCase().endsWith('.as'); })) {
+      showFormProblem('Choose a .as script first.');
+      return;
+    }
+    var props = $('props').value.trim();
+    if (props) {
+      try {
+        var parsed = JSON.parse(props);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('not an object');
+      } catch (err) {
+        showFormProblem('Props must be a JSON object.');
+        return;
+      }
+    }
+    var body = new FormData();
+    state.files.forEach(function (entry) {
+      var isScript = entry.path.toLowerCase().endsWith('.as');
+      body.append(isScript ? 'script' : 'asset', entry.file, entry.path);
+    });
+    var composition = $('composition').value.trim();
+    if (composition) body.append('composition', composition);
+    body.append('format', $('format').value);
+    if ($('draft').checked) body.append('draft', '1');
+    if ($('crf').value) body.append('crf', $('crf').value);
+    body.append('jobs', $('jobs').value || '1');
+    if (props) body.append('props', props);
+
+    $('go').disabled = true;
+    try {
+      var job = await api('/api/jobs', { method: 'POST', body: body });
+      state.jobs.set(job.id, job);
+      state.files = [];
+      renderChosen();
+      $('compositions').textContent = '';
+      $('composition').placeholder = 'the only one';
+      drawJobs();
+      refresh();
+    } catch (err) {
+      showFormProblem(err.message, err.data);
+    } finally {
+      $('go').disabled = false;
+    }
+  });
+
+  $('saveKey').addEventListener('click', function () {
+    state.key = $('apiKey').value.trim();
+    localStorage.setItem('raymotion-api-key', state.key);
+    $('auth').hidden = true;
+    $('health').textContent = 'connecting';
+    refresh();
+  });
+
+  // ---------------------------------------------------------------- the jobs
+  function createCard(job) {
+    var card = element('article', 'card job');
+    card.id = 'job-' + job.id;
+    card.dataset.id = job.id;
+
+    var head = element('div', 'job-head');
+    head.append(element('span', 'badge'), element('strong', 'title'), element('span', 'dim meta'), element('span', 'dim time'));
+
+    var bar = element('div', 'bar');
+    bar.setAttribute('role', 'progressbar');
+    bar.setAttribute('aria-valuemin', '0');
+    bar.setAttribute('aria-valuemax', '100');
+    var fill = element('div', 'fill');
+    bar.append(fill);
+
+    var error = element('p', 'error');
+    error.hidden = true;
+
+    var actions = element('div', 'job-actions');
+    var download = element('a', 'button download', 'Download');
+    download.hidden = true;
+    var cancel = element('button', 'ghost cancel', 'Cancel');
+    cancel.type = 'button';
+    cancel.addEventListener('click', function () { act('/api/jobs/' + job.id + '/cancel', 'POST'); });
+    var remove = element('button', 'ghost delete', 'Delete');
+    remove.type = 'button';
+    remove.addEventListener('click', function () { act('/api/jobs/' + job.id, 'DELETE'); });
+    actions.append(download, cancel, remove);
+
+    var video = element('video');
+    video.controls = true;
+    video.preload = 'metadata';
+    video.hidden = true;
+
+    var details = element('details');
+    var summary = element('summary', '', 'Renderer output');
+    var log = element('pre', 'log', '');
+    details.append(summary, log);
+    details.addEventListener('toggle', function () { if (details.open) loadLog(job.id, log); });
+
+    card.append(head, bar, error, actions, video, details);
+    return card;
+  }
+
+  function updateCard(card, job) {
+    card.dataset.state = job.state;
+    card.querySelector('.badge').textContent = job.state;
+    var extra = job.files.length > 1 ? ' + ' + (job.files.length - 1) + ' file' + (job.files.length > 2 ? 's' : '') : '';
+    card.querySelector('.title').textContent = job.script + extra;
+
+    var info = job.compositions.filter(function (c) { return c.name === job.composition; })[0] || job.compositions[0];
+    var meta = job.composition;
+    if (info) meta += ' · ' + info.width + '×' + info.height + ' · ' + info.fps + ' fps · ' + info.seconds + ' s';
+    if (job.options.draft) meta += ' · draft';
+    card.querySelector('.meta').textContent = meta;
+
+    var total = job.progress.total, done = job.progress.done;
+    var fraction = job.state === 'done' ? 1 : total > 0 ? Math.min(1, done / total) : 0;
+    var percent = Math.round(fraction * 100);
+    card.querySelector('.fill').style.width = (fraction * 100).toFixed(1) + '%';
+    card.querySelector('.bar').setAttribute('aria-valuenow', String(percent));
+
+    var time = card.querySelector('.time');
+    var elapsed = job.started_at ? (job.finished_at || Date.now() / 1000) - job.started_at : 0;
+    time.textContent = (job.state === 'running' ? percent + '% · ' + done + '/' + total + ' frames · ' : '') + formatDuration(elapsed);
+
+    var error = card.querySelector('.error');
+    error.hidden = !job.error || job.state === 'canceled';   // a cancel is not a failure
+    error.textContent = job.error || '';
+
+    var active = job.state === 'queued' || job.state === 'running';
+    card.querySelector('.cancel').hidden = !active;
+    card.querySelector('.delete').hidden = active;
+    var video = card.querySelector('video');
+    var download = card.querySelector('.download');
+    if (job.state === 'done' && job.video) {
+      if (!video.getAttribute('src')) video.src = withKey(job.video.url);
+      video.hidden = false;
+      download.href = withKey(job.video.url + '?download=1');
+      download.hidden = false;
+      download.textContent = 'Download ' + formatBytes(job.video.bytes);
+    } else {
+      video.hidden = true;
+      download.hidden = true;
+    }
+
+    var details = card.querySelector('details');
+    if (details.open && active) loadLog(job.id, card.querySelector('pre'));
+  }
+
+  function drawJobs() {
+    var jobs = Array.from(state.jobs.values()).sort(function (a, b) { return b.created_at - a.created_at; });
+    $('empty').hidden = jobs.length > 0;
+    var list = $('list');
+    var cards = Array.from(list.children);
+    var seen = new Set();
+    jobs.forEach(function (job) {
+      seen.add(job.id);
+      var card = $('job-' + job.id);
+      if (!card) {
+        card = createCard(job);
+        var older = cards.filter(function (c) { return (state.jobs.get(c.dataset.id) || {}).created_at < job.created_at; })[0];
+        list.insertBefore(card, older || null);
+        cards.push(card);
+      }
+      updateCard(card, job);
+    });
+    cards.forEach(function (card) { if (!seen.has(card.dataset.id)) card.remove(); });
+  }
+
+  async function loadLog(id, pre) {
+    try {
+      var res = await fetch(withKey('/api/jobs/' + id + '/log'), { headers: authHeaders() });
+      pre.textContent = (await res.text()) || '(no output yet)';
+      pre.scrollTop = pre.scrollHeight;
+    } catch (err) {
+      pre.textContent = 'The log could not be read.';
+    }
+  }
+
+  async function act(path, method) {
+    try {
+      var data = await api(path, { method: method });
+      if (method === 'DELETE') state.jobs.delete(path.split('/').pop());
+      else if (data && data.id) state.jobs.set(data.id, data);
+      drawJobs();
+      refresh();
+    } catch (err) {
+      $('health').textContent = err.message;
+    }
+  }
+
+  async function refresh() {
+    clearTimeout(state.timer);
+    var active = false;
+    try {
+      var results = await Promise.all([api('/api/health'), api('/api/jobs')]);
+      var health = results[0], list = results[1];
+      $('health').textContent = health.jobs.running + ' rendering · ' + health.jobs.queued + ' waiting · ' +
+        health.jobs.total + ' total' + (health.auth ? ' · API key' : '');
+      state.jobs = new Map(list.jobs.map(function (job) { return [job.id, job]; }));
+      active = list.jobs.some(function (job) { return job.state === 'queued' || job.state === 'running'; });
+      drawJobs();
+    } catch (err) {
+      $('health').textContent = err.message;
+    }
+    state.timer = setTimeout(refresh, active ? 1000 : 5000);
+  }
+
+  refresh();
+})();
+</script>
+</body>
+</html>

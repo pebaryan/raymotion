@@ -1,4 +1,5 @@
 // media.cpp -- asset lookup, image/SVG/GIF decoding, ffmpeg video decoding, audio mixing.
+#include "rmtn/loudness.hpp"
 #include "rmtn/media.hpp"
 #include "rmtn/render.hpp"
 #include <rlgl.h>
@@ -767,6 +768,7 @@ AudioClip& audio(TNode* node, const std::string& file, AudioOptions o) {
     clip.startFrom = o.startFrom; clip.endAt = o.endAt;
     clip.playbackRate = o.playbackRate; clip.loop = o.loop;
     clip.volume = o.volume; clip.volumeAt = std::move(o.volumeAt);
+    clip.bus = o.bus; clip.fadeIn = o.fadeIn; clip.fadeOut = o.fadeOut;
     node->audio.push_back(std::move(clip));
     return node->audio.back();
 }
@@ -856,39 +858,120 @@ bool hasAudio(const Comp& c) {
     return false;
 }
 
+namespace {
+
+// Where an occurrence sounds, in samples of the mix, and where its file would end.
+struct Span { long long a = 0, b = 0, wanted = 0; };
+
+Span spanOf(const Occurrence& o, long long srcFrames, double fps, int rate, long long frames) {
+    const AudioClip& clip = *o.clip;
+    const double s0 = clip.startFrom * rate;
+    const double s1 = clip.endAt > 0 ? std::min(clip.endAt * rate, (double)srcFrames) : (double)srcFrames;
+    Span sp;
+    if (s1 <= s0 || o.hi <= o.lo || clip.playbackRate <= 0) return sp;
+    sp.a = std::max((long long)std::ceil((o.origin + o.lo) / fps * rate), 0LL);
+    sp.b = std::min((long long)std::ceil((o.origin + o.hi) / fps * rate), frames);
+    sp.wanted = sp.b;
+    if (!clip.loop) {
+        sp.wanted = (long long)std::ceil(o.origin / fps * rate + (s1 - s0) / clip.playbackRate);
+        sp.b = std::min(sp.b, sp.wanted);
+    }
+    sp.b = std::max(sp.a, sp.b);
+    return sp;
+}
+
+void collectAll(const Comp& c, int rate, std::vector<Occurrence>& occ) {
+    for (const auto& r : c.roots) collect(*r, 0, 0, c.duration, occ);
+    // Warm the audio cache for every distinct clip in parallel before mixing.
+    ffmpeg();                                 // finish the search before spawning tasks
+    std::map<std::pair<std::string, int>, bool> seen;
+    std::vector<std::future<void>> jobs;
+    for (const Occurrence& o : occ)
+        if (seen.emplace(std::make_pair(o.clip->file, rate), true).second)
+            jobs.push_back(std::async(std::launch::async, [f = o.clip->file, rate] { decodeAudio(f, rate); }));
+    for (auto& j : jobs) j.get();             // a decode error surfaces here
+}
+
+// Music's gain under the voice: 1 away from it, duckDb inside it, ramps either side.
+void duck(std::vector<float>& music, const std::vector<float>& voice, const Mix& mix, int rate) {
+    const size_t block = (size_t)std::max(1, rate / 100), n = voice.size() / 2;
+    const double threshold = std::pow(10.0, mix.duckThresholdDb / 20.0);
+    std::vector<std::pair<double, double>> spoken;          // seconds, pauses under duckHold joined
+    for (size_t at = 0; at < n; at += block) {
+        const size_t end = std::min(n, at + block);
+        double sum = 0;
+        for (size_t i = at * 2; i < end * 2; i++) sum += (double)voice[i] * voice[i];
+        if (std::sqrt(sum / ((end - at) * 2)) <= threshold) continue;
+        const double a = (double)at / rate, b = (double)end / rate;
+        if (!spoken.empty() && a - spoken.back().second <= mix.duckHold) spoken.back().second = b;
+        else spoken.push_back({ a, b });
+    }
+    size_t k = 0;
+    for (size_t s = 0; s < n; s++) {
+        const double t = (double)s / rate;
+        while (k < spoken.size() && t > spoken[k].second + mix.duckRelease) k++;
+        double depth = 0;
+        for (size_t j = k; j < spoken.size() && spoken[j].first - mix.duckAttack <= t; j++) {
+            const auto& [a, b] = spoken[j];
+            const double d = t < a ? 1 - (a - t) / std::max(1e-6, mix.duckAttack)
+                           : t > b ? 1 - (t - b) / std::max(1e-6, mix.duckRelease) : 1;
+            depth = std::max(depth, d);
+        }
+        if (depth <= 0) continue;
+        const float g = (float)std::pow(10.0, mix.duckDb * depth / 20.0);
+        music[s * 2] *= g;
+        music[s * 2 + 1] *= g;
+    }
+}
+
+} // namespace
+
+std::vector<PlacedClip> placedClips(const Comp& c, int rate) {
+    const long long frames = (long long)std::ceil((double)c.duration / c.fps * rate);
+    std::vector<Occurrence> occ;
+    collectAll(c, rate, occ);
+    std::vector<PlacedClip> out;
+    for (const Occurrence& o : occ) {
+        const long long srcFrames = (long long)(decodeAudio(o.clip->file, rate).size() / 2);
+        const Span sp = spanOf(o, srcFrames, c.fps, rate, frames);
+        if (sp.b <= sp.a) continue;
+        const AudioClip& clip = *o.clip;
+        const double whole = (double)srcFrames / rate, fileEnd = clip.endAt > 0 ? std::min(clip.endAt, whole) : whole;
+        const double stopped = clip.loop ? fileEnd
+            : std::min(fileEnd, clip.startFrom + ((double)sp.b / rate - o.origin / (double)c.fps) * clip.playbackRate);
+        out.push_back({ &clip, (double)sp.a / rate, (double)sp.b / rate, (double)sp.wanted / rate, stopped, fileEnd });
+    }
+    return out;
+}
+
 std::vector<float> mixAudio(const Comp& c, int rate) {
     const double fps = c.fps;
     const size_t frames = (size_t)std::ceil(c.duration / fps * rate);
     std::vector<float> out(frames * 2, 0.f);
+    // Ducking needs the voice and the music apart; otherwise everything sums straight into out.
+    const bool ducking = c.mix.duckDb < 0;
+    std::vector<float> voice(ducking ? frames * 2 : 0, 0.f), music(ducking ? frames * 2 : 0, 0.f);
+    auto bus = [&](AudioBus b) -> std::vector<float>& {
+        return !ducking || b == AudioBus::Effects ? out : b == AudioBus::Voice ? voice : music;
+    };
     std::vector<Occurrence> occ;
-    for (const auto& r : c.roots) collect(*r, 0, 0, c.duration, occ);
-    {   // Warm the audio cache for every distinct clip in parallel before mixing.
-        ffmpeg();                                 // finish the search before spawning tasks
-        std::map<std::pair<std::string, int>, bool> seen;
-        std::vector<std::future<void>> jobs;
-        for (const Occurrence& o : occ)
-            if (seen.emplace(std::make_pair(o.clip->file, rate), true).second)
-                jobs.push_back(std::async(std::launch::async,
-                                          [f = o.clip->file, rate] { decodeAudio(f, rate); }));
-        for (auto& j : jobs) j.get();             // a decode error surfaces here
-    }
+    collectAll(c, rate, occ);
     for (const Occurrence& o : occ) {
         const AudioClip& clip = *o.clip;
         const std::vector<float>& pcm = decodeAudio(clip.file, rate);
         const long long srcFrames = (long long)(pcm.size() / 2);
+        const Span sp = spanOf(o, srcFrames, fps, rate, (long long)frames);
+        if (sp.b <= sp.a) continue;
         const double s0 = clip.startFrom * rate;
         const double s1 = clip.endAt > 0 ? std::min(clip.endAt * rate, (double)srcFrames) : (double)srcFrames;
-        if (s1 <= s0 || o.hi <= o.lo) continue;
+        const float group = clip.bus == AudioBus::Voice ? c.mix.voice : clip.bus == AudioBus::Music ? c.mix.music : c.mix.effects;
+        std::vector<float>& to = bus(clip.bus);
         // Gain per local frame (one past the end too), linearly interpolated per sample.
         std::vector<float> gain((size_t)(o.hi - o.lo + 1));
         for (int f = o.lo; f <= o.hi; f++)
-            gain[(size_t)(f - o.lo)] = clip.volume * (clip.volumeAt ? clip.volumeAt(f) : 1.f);
+            gain[(size_t)(f - o.lo)] = group * clip.volume * (clip.volumeAt ? clip.volumeAt(f) : 1.f);
         const double originSec = o.origin / fps;
-        long long a = (long long)std::ceil((o.origin + o.lo) / fps * rate);
-        long long b = (long long)std::ceil((o.origin + o.hi) / fps * rate);
-        a = std::max(a, 0LL);
-        b = std::min(b, (long long)frames);
-        for (long long s = a; s < b; s++) {
+        for (long long s = sp.a; s < sp.b; s++) {
             double tau = (double)s / rate - originSec;           // seconds since local frame 0
             double pos = s0 + tau * rate * clip.playbackRate;
             if (pos >= s1) {
@@ -902,16 +985,32 @@ std::vector<float> mixAudio(const Comp& c, int rate) {
             size_t gi = (size_t)std::max(0.0, std::min(fl, (double)(gain.size() - 1)));
             double gu = std::max(0.0, std::min(fl - (double)gi, 1.0));
             double g = gain[gi] + (gain[std::min(gi + 1, gain.size() - 1)] - gain[gi]) * gu;
+            // Equal-power fades from the first and to the last sample that is heard.
+            if (clip.fadeIn > 0) {
+                const double u = (double)(s - sp.a) / rate / clip.fadeIn;
+                if (u < 1) g *= std::sin(u * 1.5707963267948966);
+            }
+            if (clip.fadeOut > 0) {
+                const double u = (double)(sp.b - 1 - s) / rate / clip.fadeOut;
+                if (u < 1) g *= std::sin(u * 1.5707963267948966);
+            }
             for (int ch = 0; ch < 2; ch++) {
                 double v = pcm[(size_t)i * 2 + ch] + (pcm[(size_t)j * 2 + ch] - pcm[(size_t)i * 2 + ch]) * frac;
-                out[(size_t)s * 2 + ch] += (float)(v * g);
+                to[(size_t)s * 2 + ch] += (float)(v * g);
             }
         }
     }
     if (c.music && !c.song.empty()) {
         std::vector<float> song = renderSong(c.song, (double)frames / rate, rate);
-        for (size_t s = 0; s < frames && s < song.size(); s++) { out[s * 2] += song[s] * c.songGain; out[s * 2 + 1] += song[s] * c.songGain; }
+        std::vector<float>& to = bus(AudioBus::Music);
+        const float g = c.songGain * c.mix.music;
+        for (size_t s = 0; s < frames && s < song.size(); s++) { to[s * 2] += song[s] * g; to[s * 2 + 1] += song[s] * g; }
     }
+    if (ducking) {
+        duck(music, voice, c.mix, rate);
+        for (size_t i = 0; i < out.size(); i++) out[i] += voice[i] + music[i];
+    }
+    if (!std::isnan(c.mix.loudness)) normalizeLoudness(out, rate, c.mix.loudness, c.mix.truePeak);
     for (auto& v : out) v = std::max(-1.f, std::min(1.f, v));
     return out;
 }

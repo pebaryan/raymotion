@@ -139,6 +139,62 @@ build/raymotion prefabs                        # list prefabs and their default 
 * `--props` is merged (objects key by key) over the composition's `defaultProps`; the
   composition rebuilds from the result, so props can change its length or size too.
 
+### Render server
+
+`raymotion_server` renders uploaded `.as` scripts in the background: one executable that
+serves a minimal web UI and an HTTP API, and is its own renderer, so a script that
+crashes or hangs takes down only its own render.
+
+```sh
+cmake --build build --config Release --target raymotion_server
+build/raymotion_server --port 8080      # then open http://127.0.0.1:8080
+```
+
+Drop a `.as` script on the page (add the images, fonts or audio it loads to the same
+upload; a dropped folder keeps its paths), choose a format, CRF, parallel jobs or a
+draft, and press Render. Each job shows its progress, plays the result in the page and
+offers a download; Cancel stops a render, Delete removes a job, and "Renderer output"
+shows the renderer's log. Video output needs ffmpeg, like the CLI.
+
+| option | |
+|---|---|
+| `--host ADDR` | address to bind (default `127.0.0.1`) |
+| `--port N` | port (default `8080`; `0` picks a free one and prints it) |
+| `--workdir DIR` | where jobs, logs and videos are kept (default `out/render-server`) |
+| `--workers N` | renders at once (default 1) |
+| `--renderer PATH` | render with another executable instead of this one |
+| `--ffmpeg PATH` | ffmpeg for every render |
+| `--api-key KEY` | require `Authorization: Bearer KEY` (or `?key=KEY`) on `/api` |
+| `--max-upload MB` | largest upload accepted (default 256) |
+
+The API is the same thing without the page:
+
+```sh
+curl -F script=@examples/scripts/hello.as -F format=mp4 -F jobs=2 http://127.0.0.1:8080/api/jobs
+curl http://127.0.0.1:8080/api/jobs/<id>                     # state, progress, compositions, video
+curl http://127.0.0.1:8080/api/jobs/<id>/log                 # renderer output
+curl -OJ "http://127.0.0.1:8080/api/jobs/<id>/video?download=1"
+curl -X POST http://127.0.0.1:8080/api/jobs/<id>/cancel
+curl -X DELETE http://127.0.0.1:8080/api/jobs/<id>
+```
+
+`GET /api/health` reports the renderer, the job counts and whether a key is required,
+and `GET /api/jobs` lists every job. `POST /api/jobs` takes `multipart/form-data` (every
+part with a filename is a file: the `.as` script plus its assets) or `application/json`
+with the script source in `script` and its name in `filename`. Both take the options
+`composition`, `format` (`mp4`, `prores`, `webm`), `crf`, `jobs`, `draft` and `props`.
+The video URL answers HTTP range requests, so a browser can seek it.
+
+Jobs are stored as `job.json` in the work directory: a restart re-queues what was
+waiting and marks what was rendering as failed.
+
+An uploaded script can run any command on the machine that serves the page (a voice
+line's `command`, for one), so keep the server on loopback or set `--api-key`. The API
+refuses requests that a browser sends from another web site, and without a key the server
+answers only to `localhost`, an IP address or the `--host` name, so that a web page cannot
+point its own DNS name at it. Behind a reverse proxy, forward the `Host` header and set a
+key. There is no TLS. `-DRAYMOTION_SERVER=OFF` leaves the server out of the build.
+
 ## Writing a project
 
 ### Runtime scripts
@@ -1125,6 +1181,12 @@ a composition lays out either way.
 burned in, one scene lights words up karaoke style, and the timings are saved to
 `out/captions.srt`.
 
+**Word timings, mix and loudness** (0.17, [docs/audio.md](docs/audio.md)):
+`tools/align_words.py` times every word of a voice-over, `sub::fromWords` builds captions
+from them, `Comp::mix` ducks music under voice and masters to a loudness target with a
+true-peak limiter, and `raymotion audiocheck <name>` lists cut-off or overlapping lines,
+silences and unreadable captions.
+
 ### Audio-reactive visuals
 
 ```cpp
@@ -1709,7 +1771,8 @@ seams, motion and storms, arcs, routes and flying; a rendered globe from two sid
 texture remade per frame, and an overlay shell);
 calendars (day counts both ways, leap years, weekdays, parsing and formatting, the frame
 clock; a page and a month card changing as the day turns);
-Here-There layout checks; and a Python CLI suite (exact sizes, draft scaling, stale-frame
+Here-There layout checks; the render server's HTTP API (uploads, the job lifecycle,
+range requests and restarts, plus real renders under the `gl` label); and a Python CLI suite (exact sizes, draft scaling, stale-frame
 cleanup, a real MP4 render, transparent stills and ProRes/WebM renders with alpha, the
 starter project, props). Tests needing OpenGL carry the `gl`
 label (`ctest -LE gl` skips them on headless machines).

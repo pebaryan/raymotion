@@ -8,6 +8,7 @@
 #include <vector>
 #include <memory>
 #include <functional>
+#include <limits>
 #include <string>
 #include "json.hpp"
 #include "synth.hpp"
@@ -280,7 +281,28 @@ struct Layer {
     MotionBlur motionBlur;                           // samples > 1: the node and its content, blurred
 };
 
+namespace sub { struct Track; }
+
 // ------------------------------------------------------------------ audio
+// Which group a sound belongs to: groups have their own gain, music can duck under voice,
+// and the checks treat a cut-off voice line as a fault. The procedural song is Music.
+enum class AudioBus { Effects, Voice, Music };
+
+// How the soundtrack is mixed. The defaults change nothing.
+struct Mix {
+    float voice = 1, music = 1, effects = 1;     // group gains
+    // Ducking: how far music drops while a Voice clip sounds (dB, e.g. -12; 0: off). It
+    // fades down over `duckAttack` before the voice and back over `duckRelease` after it,
+    // and stays down through pauses shorter than `duckHold` (seconds).
+    float duckDb = 0;
+    double duckAttack = 0.2, duckRelease = 0.5, duckHold = 0.6;
+    float duckThresholdDb = -40;                 // voice quieter than this does not count
+    // Mastering: bring the whole mix to this integrated loudness (LUFS, e.g. -14) and keep
+    // its true peak under `truePeak` (dBTP). NaN: leave the level as mixed.
+    double loudness = std::numeric_limits<double>::quiet_NaN();
+    double truePeak = -1.5;                      // lossy encoding adds a little on top
+};
+
 // A sound played from its node's local frame 0 while the node is active (see media.hpp).
 struct AudioClip {
     std::string file;
@@ -289,6 +311,8 @@ struct AudioClip {
     bool loop = false;
     float volume = 1;
     std::function<float(int t)> volumeAt;    // times `volume`, by node-local frame
+    AudioBus bus = AudioBus::Effects;
+    double fadeIn = 0, fadeOut = 0;          // seconds, at the start and end of what is heard
 };
 
 // ------------------------------------------------------------------ timeline tree
@@ -381,6 +405,10 @@ struct Comp {
     Color background{ 4, 4, 10, 255 };       // cleared before the timeline tree draws
     MotionBlur motionBlur;                   // samples > 1: every frame averages that many moments (not with `render`)
     Song song;                               // procedural soundtrack (used when music=true)
+    // What is said, for sidecar files and checks: `render` writes it as <video>.srt. It is
+    // not drawn by itself (see sub::captions).
+    std::shared_ptr<const sub::Track> subtitles;
+    Mix mix;                                 // group gains, ducking and loudness of the sound
     Nodes roots;
     // Optional custom renderer replacing the timeline tree (multi-pass effects etc.).
     // Called with `target` (w x h) already bound; it may bind its own targets but must

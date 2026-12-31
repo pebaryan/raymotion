@@ -23,6 +23,8 @@ if (Test-Path $scriptExe) {
     New-Item -ItemType Directory -Force (Join-Path $stage "scripts") | Out-Null
     Copy-Item (Join-Path $root "examples/scripts/hello.as") (Join-Path $stage "scripts")
 }
+$serverExe = Join-Path $Build "raymotion_server.exe"
+if (Test-Path $serverExe) { Copy-Item $serverExe $stage }
 Copy-Item -Recurse (Join-Path $root "assets") $stage
 Copy-Item (Join-Path $root "LICENSE") (Join-Path $stage "LICENSE.txt")
 Copy-Item (Join-Path $root "NOTICE") (Join-Path $stage "NOTICE.txt")
@@ -51,6 +53,9 @@ Try it
   raymotion                                   with no arguments, every command and option
   raymotion_script preview hello-script --script scripts/hello.as
                                               a runtime composition: edit it, run it again
+  raymotion_server                            render uploaded scripts from a web page at
+                                              http://127.0.0.1:8080. A script can run any
+                                              command: see the source README before sharing it
 
 Native C++ compositions passed with --script need the original source build and its
 build-tree SDK. This packaged install does not include that SDK and will report that

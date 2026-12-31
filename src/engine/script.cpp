@@ -256,6 +256,7 @@ void apply(Comp& c, const Description& d, const std::shared_ptr<Program>& progra
             options.startFrom = cue.startFrom; options.endAt = cue.endAt;
             options.playbackRate = cue.playbackRate; options.loop = cue.loop;
             options.volume = cue.volume;
+            options.bus = cue.bus; options.fadeIn = cue.fadeIn; options.fadeOut = cue.fadeOut;
             if(!cue.volumeFunction.empty()) { const auto name=cue.volumeFunction; options.volumeAt=[program,name,props,statementBudget](int t){return program->evaluateFloat(name,t,props,statementBudget);}; }
             if(!cue.volumeKeys.empty()) {
                 const auto keys=cue.volumeKeys;
@@ -275,6 +276,9 @@ void apply(Comp& c, const Description& d, const std::shared_ptr<Program>& progra
         Nodes& destination=cue.parentScene>=0?sceneNodes[(size_t)cue.parentScene]->kids:c.roots;
         prefab::use(destination, cue.start, cue.duration, cue.name, cue.props);
     }
+    c.mix=d.mix;
+    c.subtitles.reset();
+    sub::Track said;                       // every caption, for the .srt sidecar and audiocheck
     for(const auto& cue:d.voiceovers) {
         tts::Voice voice=cue.command.empty()?tts::Voice::system():tts::Voice{};
         if(!cue.command.empty()) voice.command=cue.command;
@@ -294,6 +298,10 @@ void apply(Comp& c, const Description& d, const std::shared_ptr<Program>& progra
             };
         }
         spoken.attach(node,c.fps,cue.volume);
+        if(cue.captions) {
+            const int scene=cue.parentScene>=0?sceneNodes[(size_t)cue.parentScene]->start:0;
+            said.append(spoken.track().shifted((double)(scene+cue.start)/c.fps));
+        }
     }
     if(!d.cameraWorlds.empty()) {
         if(d.cameraWorlds.size()!=1)throw std::runtime_error("a script composition supports one cam::world track");
@@ -303,6 +311,25 @@ void apply(Comp& c, const Description& d, const std::shared_ptr<Program>& progra
         else {const auto name=camera.function;const auto callbackProps=props;const int budget=d.statementBudget;const Vector2 frame=camera.track.frame;world=cam::world(c.roots,0,c.duration,[program,name,callbackProps,budget](int t){return program->evaluateShot(name,t,callbackProps,budget);},frame,camera.parallax);}
         world->kids=std::move(children);
     }
+    // After any camera, so captions stay put on the screen.
+    for(const auto& cue:d.captions) {
+        sub::Track track;
+        if(!cue.srt.empty()) track=sub::load(cue.srt);
+        else {
+            sub::CueOptions options;
+            options.maxChars=cue.maxChars; options.maxLines=cue.maxLines;
+            std::vector<sub::Word> words;
+            for(const auto& w:cue.words) {
+                const auto more=sub::loadWords(w.file,w.clip,w.offset);
+                words.insert(words.end(),more.begin(),more.end());
+            }
+            std::stable_sort(words.begin(),words.end(),[](const sub::Word& a,const sub::Word& b){return a.start<b.start;});
+            track=sub::fromWords(words,options);
+        }
+        if(cue.draw) addRoot(c.roots,0,c.duration)->fn=sub::captions(track);
+        said.append(track);
+    }
+    if(!said.cues.empty()) c.subtitles=std::make_shared<const sub::Track>(std::move(said));
 }
 }
 void registerBackend(const std::string& extension, Loader loader) {
