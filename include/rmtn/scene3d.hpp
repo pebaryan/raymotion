@@ -146,6 +146,7 @@ struct Material {
     float reflection = 1.0f;        // scales the sky/environment mirrored in it (not its diffuse
                                     // sky light): glass that reflects a dusk sky under a low sky.lighting
     Color emissive = BLACK;         // added light, unaffected by lighting
+    float emissiveStrength = 1;     // times `emissive`; above 1 it is brighter than white (Cinematic: it blooms)
     float opacity = 1.0f;           // < 1: drawn after opaque objects, back to front
     bool unlit = false;             // flat base colour (no lights, shadows or fog)
     bool doubleSided = false;
@@ -179,6 +180,9 @@ struct Material {
     // `roughnessMap` is glTF's metallic-roughness texture: green multiplies `roughness`,
     // blue multiplies `metalness`. Standard shading only.
     std::string normalMap;
+    // In the mesh's uv, standard shading: `occlusionMap`'s red channel (glTF) dims the light of the sky and
+    // environment, not of lamps and sun; `emissiveMap`'s colour multiplies `emissive`.
+    std::string occlusionMap, emissiveMap;
     DynamicTexturePtr dynamicNormalMap;     // or one made by code (wins over `normalMap`)
     float normalScale = 1;
     // How many times the normal map repeats across the mesh's uv 0..1, per axis: a small tileable
@@ -645,6 +649,10 @@ struct Light {
     bool castShadow = false;
     float shadowExtent = 8;         // directional: half-size of the shadowed area around target
     float shadowBias = 0.02f;       // world units, on top of an automatic slope/texel bias
+    // Directional only. 0: one map over shadowExtent round target. 1..4: that many maps fitted to the camera's view
+    // out to cascadeDistance, sharp near and coarse far (each takes a tile); shadowExtent is then not used.
+    int cascades = 0;
+    float cascadeDistance = 60;
     std::function<void(int t, Light& self)> up;
 
     static Light directional(Vector3 from, Color c = WHITE, float intensity = 1, bool shadow = false);
@@ -1549,6 +1557,7 @@ struct Scene {
     // `environmentFaces`, which wins over `environmentGenerator`.
     std::vector<std::string> environmentFaces;
     std::function<Image()> environmentGenerator;    // used when no file or faces are set; called once
+    std::shared_ptr<const void> environmentMade;    // the renderer's: tells this scene's generated image from a freed scene's
     float environmentIntensity = 1;
     float environmentRotation = 0;  // degrees about +y
     bool showEnvironment = false;   // also draw it as the backdrop
@@ -1588,6 +1597,23 @@ struct Scene {
     // sky's colour (fogMode, fogDensity and fogFromSky are replaced; fogHeight and fogFalloff stay).
     // true keeps the scene's own fog.
     bool ownFog = false;
+    // Classic (the default): colours are clipped to 0..1 as they are drawn. Cinematic: the scene is drawn into a
+    // floating-point image that keeps what is brighter than white, and one filmic (ACES) curve maps it to the
+    // picture at the end. The curve applies to everything in the scene, flat and unlit colours too; `background`
+    // and the 2D content round the scene are left alone. Not applied, the scene drawing as Classic: planet ground
+    // (Material::earth, which has its own exposure) and cutPaper.
+    enum class Quality { Classic, Cinematic };
+    Quality quality = Quality::Classic;
+    float exposure = 0;             // Cinematic: stops added before the curve (-1 halves the light, +1 doubles it)
+    float screenReflections = 0;    // Cinematic: how much of what a smooth surface mirrors is taken from the picture
+                                    // itself, where it is there, instead of the environment (0..1). Needs one.
+    float shadowSoftness = 0;       // Cinematic: the angular width of every light's source in degrees; shadows are
+                                    // sharp at the contact and soften with distance from it (0: the same edge everywhere)
+    float ambientOcclusion = 0;     // Cinematic: how much sky and environment light is taken from corners, gaps and
+                                    // contacts (0: none, 1: as computed); lamps and sun are not dimmed
+    float occlusionRadius = 0.5f;   // ... and how far, in world units, a surface looks for what shuts it in
+    float bloom = 0;                // Cinematic: glow from what is above white after exposure (0: none, 1: all of
+                                    // that excess is spread around it); nothing darker than white glows
     int shadowMapSize = 1024;       // per atlas tile (shrunk if the atlas would pass 8192)
     // Culling (Object3D::cullRadius) keeps an out-of-view subtree whose shadow can fall into
     // view. It assumes shadows land no lower than this y, so it needs only follow the light
@@ -1784,6 +1810,10 @@ Camera cameraAt(const Camera& camera, int t);
 //     Vector2 at;
 //     if (g3d::project(cam, { 0, 80, 0 }, { 0, 0, 1920, 1080 }, at)) dr::text(..., at, ...);
 bool project(const Camera& camera, Vector3 world, Rectangle viewport, Vector2& out);
+
+// The texture units the lighting program's fragment stage reads (GL guarantees 16, and some GPUs give no more).
+// Builds the 3D programs if they are not built yet; call it while a window is open. For tests.
+int litTextureUnits();
 
 // Flying into a Surface until it is the frame. fillCamera returns `base` moved square in front
 // of the surface (object `o`, anywhere in `scene`; it and its parents are posed for frame t by

@@ -627,6 +627,7 @@ void main() {
 // relative difference between their depth and this pixel's. Output: straight sRGB colour and alpha.
 const char* CLOUD_UP_FS = R"(#version 330
 out vec4 finalColor;
+uniform int hdrOut;
 uniform sampler2D lowTex; uniform sampler2D depthTex;
 uniform vec2 lowSize; uniform vec2 vpOrigin; uniform vec2 vpSize; uniform vec2 zNF; uniform float logFar;
 float linz(float d) {
@@ -663,7 +664,7 @@ void main() {
         if (cC.a < 1e-4 && maxA < 0.02) c = vec4(0.0);
     }
     if (c.a < 1e-4) { finalColor = vec4(0.0); return; }
-    vec3 straight = clamp(c.rgb / c.a, 0.0, 1.0);
+    vec3 straight = clamp(c.rgb / c.a, 0.0, hdrOut == 1 ? 1e4 : 1.0);
     finalColor = vec4(pow(straight, vec3(1.0 / 2.2)), min(c.a, 1.0));
 }
 )";

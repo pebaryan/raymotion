@@ -4694,6 +4694,379 @@ static void mapForestTests() {
     }
 }
 
+// Scene::quality: an environment of a known linear value shows what each mode does to what is above white.
+static Image constantSky(float value) {
+    float* p = (float*)MemAlloc(64 * 32 * 4 * sizeof(float));
+    for (int i = 0; i < 64 * 32; i++) { p[4 * i] = p[4 * i + 1] = p[4 * i + 2] = value; p[4 * i + 3] = 1; }
+    return Image{ p, 64, 32, 1, PIXELFORMAT_UNCOMPRESSED_R32G32B32A32 };
+}
+static void cinematicQuality() {
+    using Quality = g3d::Scene::Quality;
+    // Each call frees its scene, so a later one may sit at the same address: it must still get its own sky.
+    auto centre = [](float value, Quality q, float exposure, bool dof = false) {
+        auto s = std::make_shared<g3d::Scene>();
+        s->camera.position = { 0, 0, 5 };
+        s->environmentGenerator = [value] { return constantSky(value); };
+        s->showEnvironment = true;
+        s->quality = q;
+        s->exposure = exposure;
+        if (dof) { s->camera.dof.aperture = 1; s->camera.dof.focusDistance = 5; s->camera.dof.maxBlur = 6; }
+        Comp c = sceneComp(s);
+        const Image img = render(c, 0);
+        const int v = GetImageColor(img, W / 2, H / 2).r;
+        UnloadImage(img);
+        return v;
+    };
+    CHECK(centre(1, Quality::Classic, 0) == 255);
+    CHECK(centre(4, Quality::Classic, 0) == 255);                       // clipped: the same as 1
+    CHECK(std::abs(centre(1, Quality::Cinematic, 0) - 231) <= 3);       // ACES(1) = 0.804, encoded
+    CHECK(std::abs(centre(4, Quality::Cinematic, 0) - 252) <= 3);       // ACES(4) = 0.974
+    CHECK(std::abs(centre(1, Quality::Cinematic, -1) - 206) <= 3);      // ACES(0.5) = 0.616
+    CHECK(std::abs(centre(2, Quality::Cinematic, -1) - 231) <= 3);      // exposure is in stops
+    CHECK(std::abs(centre(4, Quality::Cinematic, 0, true) - 252) <= 3); // through depth of field, still above white
+
+    // The procedural sky is painted deeper than 8 bits: the sun's disc stays far above white, so two stops down it
+    // is still the brightest thing (an 8-bit sky would have clipped it to 1, which shows as ACES(0.25) = 137).
+    auto sun = [](Quality q) {
+        auto s = std::make_shared<g3d::Scene>();
+        s->camera.position = { 0, 0, 5 };
+        s->camera.target = { 0, 0.25f, 0 };                             // look at the sun
+        s->sky.enabled = true;
+        s->sky.sunDirection = { 0, 0.05f, -1 };                         // 3 degrees up: the disc fades out at the horizon itself
+        s->sky.sunColor = WHITE;
+        s->sky.sunSize = 6;
+        s->quality = q;
+        s->exposure = -2;
+        Comp c = sceneComp(s);
+        const Image img = render(c, 0);
+        const int v = GetImageColor(img, W / 2, H / 2).r;
+        std::printf("sun through the %s sky: %d\n", q == Quality::Classic ? "classic" : "cinematic", v);
+        UnloadImage(img);
+        return v;
+    };
+    CHECK(sun(Quality::Classic) == 255);
+    CHECK(sun(Quality::Cinematic) >= 225);                              // ACES(8 / 4 = 2) = 0.915, encoded 245
+    CHECK(sun(Quality::Classic) == 255);                                // and back: the sky target is remade as 8-bit
+
+    // Image lighting is prefiltered: a white matte sphere in a white environment reads as the environment does
+    // (nothing lost, nothing added), and under a sky that is light above and black below the light follows the normal.
+    {
+        auto ball = [](bool halved) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->environmentGenerator = [halved] {
+                Image img = GenImageColor(128, 64, WHITE);
+                if (halved) ImageDrawRectangle(&img, 0, 32, 128, 32, BLACK);
+                return img;
+            };
+            s->environmentIntensity = 1;
+            s->showEnvironment = true;
+            s->quality = Quality::Cinematic;
+            g3d::Material m;
+            m.color = WHITE;
+            m.roughness = 1;
+            s->add(g3d::Geometry::sphere(1.f), m);
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        const Image even = ball(false), halved = ball(true);
+        auto red = [](const Image& img, int dy) { return (int)GetImageColor(img, W / 2, H / 2 + dy).r; };
+        const int back = (int)GetImageColor(even, 4, 4).r;
+        std::printf("image light: white sphere %d %d %d against %d; half sky: top %d middle %d bottom %d\n",
+                    red(even, -20), red(even, 0), red(even, 20), back, red(halved, -20), red(halved, 0), red(halved, 20));
+        for (int dy : { -20, 0, 20 }) CHECK(std::abs(red(even, dy) - back) <= 3);
+        CHECK(red(halved, -20) > red(halved, 0) + 8);
+        CHECK(red(halved, 0) > red(halved, 20) + 8);
+        CHECK(std::abs(red(halved, 0) - 205) <= 12);      // half the sky: linear 0.5 through the curve
+        UnloadImage(even); UnloadImage(halved);
+    }
+
+    // Cinematic materials: GGX highlights, no light lost on rough metal, occlusion and emissive maps.
+    {
+        auto ball = [](const g3d::Material& m, float env, float sun) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->environmentGenerator = [] { return GenImageColor(128, 64, WHITE); };
+            s->environmentIntensity = env;
+            s->quality = Quality::Cinematic;
+            s->add(g3d::Geometry::sphere(1.f, 96, 48), m);
+            if (sun > 0) s->lights.push_back(g3d::Light::directional({ 0, 3, 10 }, WHITE, sun, false));
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto centre = [](const Image& img) { return (int)GetImageColor(img, W / 2, H / 2).r; };
+        g3d::Material metal;
+        metal.color = WHITE; metal.metalness = 1; metal.roughness = 1;
+        Image full = ball(metal, 1, 0);
+        std::printf("materials: rough white metal in white %d\n", centre(full));
+        CHECK(std::abs(centre(full) - 231) <= 4);
+        UnloadImage(full);
+        // The highlight: brighter and narrower on the smoother metal.
+        int peak[2], wide[2];
+        for (int k = 0; k < 2; k++) {
+            metal.roughness = k ? 0.6f : 0.3f;
+            Image img = ball(metal, 0, 0.004f * 4);
+            peak[k] = 0; wide[k] = 0;
+            for (int y = 0; y < H; y++) peak[k] = std::max(peak[k], (int)GetImageColor(img, W / 2, y).r);
+            for (int y = 0; y < H; y++) wide[k] += (int)GetImageColor(img, W / 2, y).r > peak[k] / 2;
+            UnloadImage(img);
+        }
+        std::printf("materials: highlight peak %d/%d, width %d/%d at roughness 0.3/0.6\n", peak[0], peak[1], wide[0], wide[1]);
+        CHECK(peak[0] > peak[1] + 20);
+        CHECK(wide[0] < wide[1]);
+        // Occlusion takes the environment's light away, not the lamp's; the emissive map masks the glow.
+        Image black = GenImageColor(8, 8, BLACK);
+        ExportImage(black, "scene3d_black.png");
+        UnloadImage(black);
+        g3d::Material matte;
+        matte.color = WHITE; matte.roughness = 1; matte.occlusionMap = "scene3d_black.png";
+        Image dark = ball(matte, 1, 0), lamp = ball(matte, 1, 1);
+        std::printf("materials: occluded %d, occluded under a lamp %d\n", centre(dark), centre(lamp));
+        CHECK(centre(dark) < 10);
+        CHECK(centre(lamp) > 150);
+        UnloadImage(dark); UnloadImage(lamp);
+        g3d::Material glow = unlit(BLACK);
+        glow.unlit = false;
+        glow.emissive = WHITE;
+        glow.emissiveStrength = 4;
+        Image lit = ball(glow, 0, 0);
+        glow.emissiveMap = "scene3d_black.png";
+        Image masked = ball(glow, 0, 0);
+        std::printf("materials: emissive at 4 times %d, masked by a black map %d\n", centre(lit), centre(masked));
+        CHECK(centre(lit) >= 248);
+        CHECK(centre(masked) < 10);
+        UnloadImage(lit); UnloadImage(masked);
+        std::remove("scene3d_black.png");
+    }
+
+    // Scene::ambientOcclusion darkens where a box meets the floor, not the open floor, and not what a lamp lights.
+    {
+        auto corner = [](float ao, float sun) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 3, 5 };
+            s->camera.target = { 0, 0, 0 };
+            s->environmentGenerator = [] { return GenImageColor(64, 32, WHITE); };
+            s->environmentIntensity = 0.5f;
+            s->quality = Quality::Cinematic;
+            s->ambientOcclusion = ao;
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(40, 0.2f, 40), m)->position = { 0, -0.1f, 0 };
+            s->add(g3d::Geometry::box(2, 2, 2), m)->position = { 0, 1, -1 };    // its front face stands at z 0
+            if (sun > 0) s->lights.push_back(g3d::Light::directional({ 0, 5, 5 }, WHITE, sun, false));
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto lum = [](const Image& img, Vector3 p) {
+            Camera3D cam{ { 0, 3, 5 }, { 0, 0, 0 }, { 0, 1, 0 }, 45, CAMERA_PERSPECTIVE };
+            const Vector2 q = GetWorldToScreenEx(p, cam, W, H);
+            return (int)GetImageColor(img, (int)q.x, (int)q.y).r;
+        };
+        const Image off = corner(0, 0), on = corner(1, 0);
+        const Vector3 foot{ 0, 0, 0.08f }, open{ 0, 0, 1.6f };
+        std::printf("occlusion: foot of the box %d -> %d, open floor %d -> %d\n",
+                    lum(off, foot), lum(on, foot), lum(off, open), lum(on, open));
+        CHECK(lum(on, foot) < lum(off, foot) - 15);   // by the geometry about a third of the sky is shut out here
+        CHECK(std::abs(lum(on, open) - lum(off, open)) <= 3);
+        UnloadImage(off); UnloadImage(on);
+    }
+
+    // The floor under a resting ball is shaded by the underside the camera cannot see, most at the contact.
+    {
+        auto ball = [](float ao) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 3, 5 };
+            s->camera.target = { 0, 0, 0 };
+            s->environmentGenerator = [] { return GenImageColor(64, 32, WHITE); };
+            s->environmentIntensity = 0.5f;
+            s->quality = Quality::Cinematic;
+            s->ambientOcclusion = ao;
+            s->occlusionRadius = 0.8f;
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(40, 0.2f, 40), m)->position = { 0, -0.1f, 0 };
+            s->add(g3d::Geometry::sphere(1), m)->position = { 0, 1, 0 };
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto lum = [](const Image& img, float z) {
+            Camera3D cam{ { 0, 3, 5 }, { 0, 0, 0 }, { 0, 1, 0 }, 45, CAMERA_PERSPECTIVE };
+            const Vector2 q = GetWorldToScreenEx({ 0, 0, z }, cam, W, H);
+            return (int)GetImageColor(img, (int)q.x, (int)q.y).r;
+        };
+        const Image off = ball(0), on = ball(1);
+        std::printf("occlusion: floor by the ball %d -> %d, further out %d -> %d, open %d -> %d\n",
+                    lum(off, 0.4f), lum(on, 0.4f), lum(off, 0.8f), lum(on, 0.8f), lum(off, 2), lum(on, 2));
+        CHECK(lum(on, 0.4f) < lum(off, 0.4f) - 25);
+        CHECK(lum(on, 0.4f) < lum(on, 0.8f) - 6);
+        CHECK(std::abs(lum(on, 2) - lum(off, 2)) <= 4);
+        UnloadImage(off); UnloadImage(on);
+    }
+
+    // Soft shadows are sharp near the contact and wider far from it; cascades reach past shadowExtent.
+    {
+        auto plates = [](float softness) {                       // seen from above: two shadows, the casters unseen
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 10, 0.001f };
+            s->camera.target = { 0, 0, 0 };
+            s->camera.orthographic = true;
+            s->camera.orthoHeight = 10;
+            s->quality = Quality::Cinematic;
+            s->shadowSoftness = softness;
+            s->shadowMapSize = 1024;
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(40, 0.2f, 40), m)->position = { 0, -0.1f, 0 };
+            g3d::Material caster = m;
+            caster.shadowOnly = true;
+            s->add(g3d::Geometry::box(3, 0.05f, 3), caster)->position = { -3.5f, 0.3f, 0 };
+            s->add(g3d::Geometry::box(3, 0.05f, 3), caster)->position = { 3.5f, 5, 0 };
+            s->lights.push_back(g3d::Light::directional({ 0, 12, 0.05f }, WHITE, 1.5f, true));
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto between = [](const Image& img, int from, int to) {  // pixels neither lit nor in full shadow, on the middle row
+            const int lit = (int)GetImageColor(img, W / 2, H / 2).r;
+            int n = 0, darkest = lit;
+            for (int x = from; x < to; x++) darkest = std::min(darkest, (int)GetImageColor(img, x, H / 2).r);
+            for (int x = from; x < to; x++) {
+                const int v = (int)GetImageColor(img, x, H / 2).r;
+                n += v > darkest + (lit - darkest) / 8 && v < lit - (lit - darkest) / 8;
+            }
+            return n;
+        };
+        const Image hard = plates(0), soft = plates(8);
+        const int hardHigh = between(hard, 0, W / 2), hardLow = between(hard, W / 2, W),      // the view is mirrored in x
+                  softHigh = between(soft, 0, W / 2), softLow = between(soft, W / 2, W);
+        std::printf("shadows: edge pixels low/high plate %d/%d hard, %d/%d soft\n", hardLow, hardHigh, softLow, softHigh);
+        CHECK(softHigh >= hardHigh + 6);
+        CHECK(softHigh >= softLow + 6);
+        CHECK(softLow <= hardLow + 4);
+        UnloadImage(hard); UnloadImage(soft);
+
+        auto far = [](int cascades) {                            // a shadow 30 units from the light's target
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 8, -22 };
+            s->camera.target = { 0, 0, -30 };
+            g3d::Material m;
+            m.color = WHITE; m.roughness = 1;
+            s->add(g3d::Geometry::box(200, 0.2f, 200), m)->position = { 0, -0.1f, 0 };
+            g3d::Material caster = m;
+            caster.shadowOnly = true;
+            s->add(g3d::Geometry::box(3, 0.2f, 3), caster)->position = { 0, 2, -30 };
+            g3d::Light sun = g3d::Light::directional({ 0, 12, 0.05f }, WHITE, 1.2f, true);
+            sun.shadowExtent = 3;
+            sun.cascades = cascades;
+            sun.cascadeDistance = 50;
+            s->lights.push_back(sun);
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        const Image one = far(0), three = far(3);
+        const int lit = (int)GetImageColor(one, W / 2, H / 2).r, shaded = (int)GetImageColor(three, W / 2, H / 2).r;
+        std::printf("shadows: 30 units from the target %d with one map, %d with cascades\n", lit, shaded);
+        CHECK(shaded < lit - 40);
+        CHECK(std::abs((int)GetImageColor(one, 6, H / 2).r - (int)GetImageColor(three, 6, H / 2).r) <= 3);   // open floor alike
+        UnloadImage(one); UnloadImage(three);
+    }
+
+    // Scene::screenReflections: a smooth floor mirrors the box standing on it, not only the white environment.
+    {
+        auto floorWith = [](float reflections, float roughness) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 2, 6 };
+            s->camera.target = { 0, 0.5f, 0 };
+            s->environmentGenerator = [] { return GenImageColor(64, 32, WHITE); };
+            s->environmentIntensity = 1;
+            s->quality = Quality::Cinematic;
+            s->screenReflections = reflections;
+            g3d::Material floor;
+            floor.color = WHITE; floor.metalness = 1; floor.roughness = roughness;
+            s->add(g3d::Geometry::box(30, 0.2f, 30), floor)->position = { 0, -0.1f, 0 };
+            s->add(g3d::Geometry::box(1.5f, 1.5f, 1.5f), unlit({ 200, 20, 20, 255 }))->position = { 0, 0.75f, 0 };
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto at = [](const Image& img, Vector3 p) {
+            Camera3D cam{ { 0, 2, 6 }, { 0, 0.5f, 0 }, { 0, 1, 0 }, 45, CAMERA_PERSPECTIVE };
+            const Vector2 q = GetWorldToScreenEx(p, cam, W, H);
+            return GetImageColor(img, (int)q.x, (int)q.y);
+        };
+        const Image off = floorWith(0, 0.05f), on = floorWith(1, 0.05f), rough = floorWith(1, 0.9f), roughOff = floorWith(0, 0.9f);
+        const Vector3 before{ 0, 0, 1.2f }, aside{ 3, 0, 1.2f };
+        std::printf("reflections: floor before the box green %d -> %d, aside %d -> %d, rough %d -> %d\n",
+                    at(off, before).g, at(on, before).g, at(off, aside).g, at(on, aside).g, at(roughOff, before).g, at(rough, before).g);
+        CHECK(at(on, before).g < at(off, before).g - 60);      // red, mirrored, where white was
+        CHECK(at(on, before).r > at(on, before).g + 40);
+        CHECK(std::abs((int)at(on, aside).g - (int)at(off, aside).g) <= 3);
+        CHECK(std::abs((int)at(rough, before).g - (int)at(roughOff, before).g) <= 3);
+        UnloadImage(off); UnloadImage(on); UnloadImage(rough); UnloadImage(roughOff);
+    }
+
+    // Scene::bloom spreads only what is above white, and Cinematic depth of field averages light: a small, very
+    // bright box glows round itself, and out of focus it becomes a bright disc instead of fading away.
+    {
+        // A small white matte box driven far above white by a strong light.
+        auto bright = [](float bloom, float intensity, bool dof = false) {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->quality = Quality::Cinematic;
+            s->bloom = bloom;
+            g3d::Material m;
+            m.color = WHITE;
+            m.roughness = 1;
+            s->add(g3d::Geometry::box(0.2f, 0.2f, 0.2f), m);
+            s->lights.push_back(g3d::Light::directional({ 0, 0, 10 }, WHITE, intensity, false));
+            if (dof) { s->camera.dof.aperture = 1; s->camera.dof.focusDistance = 2; s->camera.dof.maxBlur = 24; }
+            Comp c = sceneComp(s);
+            return render(c, 0);
+        };
+        auto ring = [](const Image& img) { return (int)GetImageColor(img, W / 2 + 14, H / 2).r; };   // beside the box
+        Image none = bright(0, 40), glow = bright(1, 40), dim = bright(1, 0.5f);
+        std::printf("bloom: beside the box %d without, %d with, %d under a dim light\n", ring(none), ring(glow), ring(dim));
+        CHECK(ring(none) == 0);
+        CHECK(ring(glow) > 20);
+        CHECK(ring(dim) == 0);                                          // nothing under white glows
+        CHECK(GetImageColor(glow, 4, 4).r < ring(glow));                // and it falls off with distance
+        UnloadImage(none); UnloadImage(glow); UnloadImage(dim);
+        // Out of focus: the light is averaged as light, so the disc stays bright past the box's own edge. (Averaging
+        // encoded values, a box at 40 would fade like one at 1.)
+        Image soft = bright(0, 40, true), white = bright(0, 1.2f, true);
+        std::printf("bokeh: beside the box %d at 40 times, %d at 1.2 times\n", ring(soft), ring(white));
+        CHECK(ring(soft) > ring(white) + 60);
+        UnloadImage(soft); UnloadImage(white);
+        // Supersampled, with bloom: the whole frame is still written (the bloom passes must not lose the 2D scale).
+        {
+            auto s = std::make_shared<g3d::Scene>();
+            s->camera.position = { 0, 0, 5 };
+            s->environmentGenerator = [] { return constantSky(1); };
+            s->showEnvironment = true;
+            s->quality = Quality::Cinematic;
+            s->bloom = 0.5f;
+            Comp c = sceneComp(s);
+            const Image img = render(c, 0, 2);
+            for (Vector2 at : { Vector2{ 1, 1 }, Vector2{ W - 2.f, 1 }, Vector2{ 1, H - 2.f }, Vector2{ W - 2.f, H - 2.f } })
+                CHECK(std::abs((int)GetImageColor(img, (int)at.x, (int)at.y).r - 231) <= 3);
+            UnloadImage(img);
+        }
+    }
+
+    // What the scene does not cover keeps its colour: `background` is not put through the curve.
+    for (Quality q : { Quality::Classic, Quality::Cinematic }) {
+        auto s = std::make_shared<g3d::Scene>();
+        s->camera.position = { 0, 0, 5 };
+        s->quality = q;
+        s->add(g3d::Geometry::box(1, 1, 1), unlit(WHITE));
+        Comp c = sceneComp(s, Color{ 40, 90, 160, 255 });
+        const Image img = render(c, 0);
+        CHECK(close(GetImageColor(img, 2, 2), Color{ 40, 90, 160, 255 }, 0));
+        const int box = GetImageColor(img, W / 2, H / 2).r;
+        CHECK(q == Quality::Classic ? box == 255 : std::abs(box - 231) <= 3);
+        CHECK(allOpaque(img));
+        UnloadImage(img);
+    }
+}
+
 int main() try {
     SetTraceLogLevel(LOG_WARNING);
     SetConfigFlags(FLAG_WINDOW_HIDDEN);
@@ -4744,6 +5117,7 @@ int main() try {
     environmentPoles(dir);
     cubeSkybox(dir);
     skyAndFog();
+    cinematicQuality();
     depthOfField();
     determinism();
     toonShading();
@@ -4760,6 +5134,11 @@ int main() try {
     canopyTests();
     devices();
     shutdownGraphics();
+    {   // the lit shader fits the fewest texture units GL allows a GPU to have
+        const int units = g3d::litTextureUnits();
+        std::printf("[scene3d] lit shader: %d texture units\n", units);
+        CHECK(units > 0 && units <= 16);
+    }
     CloseWindow();
     std::error_code ec;
     fs::remove_all(dir, ec);
