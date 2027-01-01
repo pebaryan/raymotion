@@ -165,3 +165,5 @@ Keyed effects, off against on, from sweep frames with the caption area masked (m
 ## 9. Decision
 
 **Revise, or approve after the owner watches.** 20/36 authoredness, 13/18 craft: authoredness 20 is under the release bar of 22. Not release-ready: the owner has not watched it.
+
+Owner, 2027-01-01, after being told which files the three reels are: "it's ok", then "release 0.18" (the engine). Whether they watched the reels was not stated, so the scores and decision above are unchanged.
